@@ -276,21 +276,51 @@ function tooltipEl(text: string): HTMLElement {
   return span;
 }
 
-function makePinIcon(color: string, label: string, selected: boolean) {
+const REDLOOKUP_BLIP_IMG_BASE =
+  'https://raw.githubusercontent.com/BryceCanyonCounty/rdr3-nativedb-data/master/blips/images';
+
+function safeBlipImageUrl(sprite?: string): string | null {
+  if (!sprite || !/^[a-z0-9_]+$/i.test(sprite)) return null;
+  return `${REDLOOKUP_BLIP_IMG_BASE}/${sprite.toLowerCase()}.png`;
+}
+
+function makePinIcon(color: string, label: string, selected: boolean, sprite?: string) {
   const pin = document.createElement('div');
   pin.className = selected ? 'scout-pin sel' : 'scout-pin';
   pin.style.setProperty('--pin', safeColor(color));
-  const dot = document.createElement('span');
-  dot.className = 'dot';
+
+  const imgUrl = safeBlipImageUrl(sprite);
+  if (imgUrl) {
+    const badge = document.createElement('span');
+    badge.className = 'blip-badge';
+    const img = document.createElement('img');
+    img.className = 'blip-img';
+    img.src = imgUrl;
+    img.alt = sprite || '';
+    img.draggable = false;
+    img.onerror = () => {
+      badge.remove();
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      pin.prepend(dot);
+    };
+    badge.appendChild(img);
+    pin.appendChild(badge);
+  } else {
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    pin.appendChild(dot);
+  }
+
   const lbl = document.createElement('span');
   lbl.className = 'lbl';
   lbl.textContent = label;
-  pin.append(dot, lbl);
+  pin.appendChild(lbl);
   return L.divIcon({
     className: 'scout-map-pin-wrap',
     html: pin,
-    iconSize: [20, 20],
-    iconAnchor: [10, 10],
+    iconSize: [26, 26],
+    iconAnchor: [13, 13],
   });
 }
 
@@ -338,11 +368,11 @@ function renderOverlays() {
   for (const feat of mapFeatures.value) {
     const isSel = feat.id === mapStudioState.selectedId;
 
-    // 1. BLIP MARKER (60fps Draggable)
+    // 1. BLIP MARKER (60fps Draggable with real RedLookup RDR3 blip sprite!)
     if (feat.kind === 'blip') {
       const marker = L.marker(gameToLatLng(feat.x, feat.y), {
         draggable: true,
-        icon: makePinIcon(feat.color, feat.label, isSel),
+        icon: makePinIcon(feat.color, feat.label, isSel, feat.sprite),
       });
       marker.on('click', (ev) => {
         L.DomEvent.stopPropagation(ev);
@@ -1926,6 +1956,28 @@ onBeforeUnmount(() => {
   border-radius: 6px;
 }
 :deep(.scout-pin) { display: inline-flex; align-items: center; gap: 5px; }
+:deep(.scout-pin .blip-badge) {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: rgba(16, 14, 13, 0.92);
+  border: 2px solid var(--pin, #e76b6b);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.85);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+:deep(.scout-pin.sel .blip-badge) {
+  box-shadow: 0 0 0 3px #ffffff, 0 2px 12px rgba(0, 0, 0, 0.9);
+}
+:deep(.scout-pin .blip-img) {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.85));
+}
 :deep(.scout-pin .dot) {
   width: 15px;
   height: 15px;

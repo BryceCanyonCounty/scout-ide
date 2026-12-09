@@ -4042,6 +4042,24 @@ onBeforeUnmount(() => {
 
       <div class="tb-right" data-tauri-drag-region>
         <button
+          class="tb-srv-btn"
+          :class="{ running: hmrStatus?.fxserver_running }"
+          :title="hmrStatus?.fxserver_running ? 'Stop local FXServer' : 'Start local FXServer'"
+          @click="toggleFxServer(); bottomPanelOpen = true; bottomTab = 'hmr'"
+        >
+          <Square v-if="hmrStatus?.fxserver_running" :size="11" />
+          <Server v-else :size="12" />
+          <span>{{ hmrStatus?.fxserver_running ? 'Stop Server' : 'Server' }}</span>
+        </button>
+        <button
+          class="tb-srv-btn"
+          title="Launch RedM client on your desktop"
+          @click="launchRedmClient"
+        >
+          <MonitorPlay :size="12" />
+          <span>RedM</span>
+        </button>
+        <button
           class="run-btn"
           :class="{ busy: simulating }"
           :disabled="simulating || !canSimulateActive"
@@ -5035,6 +5053,7 @@ onBeforeUnmount(() => {
             @open-files="openStudioFiles"
             @open-disk-file="openFileByPath($event)"
             @save-disk-file="handleSaveStudioDiskFile"
+            @select-symbol="selectedEntry = $event; rightTab = 'inspector'; rightDockOpen = true"
             @load-server-map="loadAllServerMapFeatures"
             @bind="bindStudioResource($event)"
             @save="saveStudioResource"
@@ -5595,6 +5614,22 @@ onBeforeUnmount(() => {
   height: 100%;
 }
 .tb-right { justify-content: flex-end; gap: 6px; min-width: max-content; }
+.tb-srv-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--text2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tb-srv-btn:hover { background: var(--chip); color: var(--text); border-color: var(--acc-border); }
+.tb-srv-btn.running { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok); }
 .tb-mascot {
   display: inline-flex;
   align-items: center;

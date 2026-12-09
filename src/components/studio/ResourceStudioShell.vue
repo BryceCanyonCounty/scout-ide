@@ -21,7 +21,17 @@ import {
   Save,
 } from 'lucide-vue-next';
 import { flowStudioState } from '@/components/flow/flowModel';
-import { backend, friendlyError, type ResourceInfo } from '@/composables/useBackend';
+import CodeMirrorEditor from '@/components/editor/CodeMirrorEditor.vue';
+import FileTreeNode from '@/components/layout/FileTreeNode.vue';
+import {
+  backend,
+  friendlyError,
+  type Diagnostic,
+  type FileNode,
+  type RedLookupEntry,
+  type ResourceInfo,
+  type SymbolResolution,
+} from '@/composables/useBackend';
 import {
   RESOURCE_PARTS,
   partCounts,
@@ -63,6 +73,7 @@ const emit = defineEmits<{
   (e: 'open-files', files: Array<{ path: string; name: string; content: string; context: string }>): void;
   (e: 'open-disk-file', path: string): void;
   (e: 'save-disk-file', payload: { path: string; content: string }): void;
+  (e: 'select-symbol', entry: RedLookupEntry): void;
   (e: 'load-server-map'): void;
   (e: 'bind', resource: ResourceInfo): void;
   (e: 'save'): void;
@@ -191,11 +202,59 @@ const code = computed(() => partCode(props.part));
 const codeLines = computed(() => code.value.code.split('\n'));
 const copied = ref(false);
 
-// Real editable file backing the Studio Split / Code pane when working on an existing resource
+// Real editable file & legit FileTreeNode explorer backing Studio when working on an existing resource
+const resourceTree = ref<FileNode[]>([]);
 const activeDiskFilePath = ref<string>('');
 const activeDiskContent = ref<string>('');
 const activeDiskSavedContent = ref<string>('');
+const diskDiagnostics = ref<Diagnostic[]>([]);
+const diskSymbols = ref<SymbolResolution[]>([]);
 const diskFileDirty = computed(() => activeDiskContent.value !== activeDiskSavedContent.value);
+let inspectTimer: number | null = null;
+
+async function refreshResourceTree() {
+  if (!resourcePath.value) {
+    resourceTree.value = [];
+    return;
+  }
+  try {
+    resourceTree.value = await backend.listDirectory(resourcePath.value, 3);
+  } catch {
+    resourceTree.value = [];
+  }
+}
+
+async function inspectActiveDiskFile(path: string, content: string) {
+  if (!path || !path.toLowerCase().endsWith('.lua')) {
+    diskDiagnostics.value = [];
+    diskSymbols.value = [];
+    return;
+  }
+  try {
+    const res = await backend.inspectLuaFile(path, content);
+    diskDiagnostics.value = res.diagnostics;
+    diskSymbols.value = res.symbols;
+  } catch {
+    diskDiagnostics.value = [];
+    diskSymbols.value = [];
+  }
+}
+
+function scheduleInspectDiskFile() {
+  if (inspectTimer) window.clearTimeout(inspectTimer);
+  inspectTimer = window.setTimeout(() => {
+    void inspectActiveDiskFile(activeDiskFilePath.value, activeDiskContent.value);
+  }, 220);
+}
+
+function openTreeFileInStudio(node: FileNode) {
+  if (node.is_dir) return;
+  activeDiskFilePath.value = node.path;
+  void loadDiskFileIntoPane(node.path);
+  if (props.viewMode === 'visual') {
+    emit('update:viewMode', 'split');
+  }
+}
 
 function pickBestDiskFileForPart(partId: ResourcePartId): string {
   const list = props.resourceFiles ?? [];
@@ -230,11 +289,28 @@ async function loadDiskFileIntoPane(path: string) {
     const text = await backend.readFile(path);
     activeDiskContent.value = text;
     activeDiskSavedContent.value = text;
+    void inspectActiveDiskFile(path, text);
   } catch {
     activeDiskContent.value = '';
     activeDiskSavedContent.value = '';
+    diskDiagnostics.value = [];
+    diskSymbols.value = [];
   }
 }
+
+watch(activeDiskContent, () => {
+  if (hasRealDiskFiles.value && activeDiskFilePath.value) {
+    scheduleInspectDiskFile();
+  }
+});
+
+watch(
+  [resourcePath, () => props.diskRevision],
+  () => {
+    void refreshResourceTree();
+  },
+  { immediate: true }
+);
 
 function saveActiveDiskFile() {
   if (!activeDiskFilePath.value) return;
@@ -486,21 +562,20 @@ function openAsFiles() {
           <span v-if="partCounts[p.id] !== null" class="st-count">{{ partCounts[p.id] }}</span>
         </button>
 
-        <div v-if="resourceFiles?.length" class="st-files-sec">
-          <div class="st-parts-label">Files on disk <span>({{ resourceFiles.length }})</span></div>
-          <div class="st-files-list">
-            <button
-              v-for="rf in resourceFiles.slice(0, 14)"
-              :key="rf.path"
-              type="button"
-              class="st-file-row"
-              :title="`Open ${rf.relPath} in editor`"
-              @click="emit('open-disk-file', rf.path)"
-            >
-              <FileCode2 :size="12" aria-hidden="true" />
-              <span class="st-file-rel">{{ rf.relPath }}</span>
-              <span class="st-file-ctx">{{ rf.context.slice(0, 3).toUpperCase() }}</span>
-            </button>
+        <div v-if="resourceTree.length" class="st-files-sec">
+          <div class="st-parts-label">Explorer <span>({{ resourceFiles?.length ?? resourceTree.length }})</span></div>
+          <div class="st-tree-wrap">
+            <FileTreeNode
+              v-for="node in resourceTree"
+              :key="node.path"
+              :node="node"
+              :active-path="activeDiskFilePath"
+              :depth="0"
+              @open-file="openTreeFileInStudio"
+              @create-in="() => {}"
+              @delete-node="() => {}"
+              @context-menu="() => {}"
+            />
           </div>
         </div>
 
@@ -562,13 +637,15 @@ function openAsFiles() {
           </button>
         </div>
         <div v-if="hasRealDiskFiles" class="st-code-body real-edit">
-          <textarea
+          <CodeMirrorEditor
             v-model="activeDiskContent"
-            class="st-real-editor"
-            spellcheck="false"
-            aria-label="Edit resource file"
-            @keydown.ctrl.s.prevent.stop="saveActiveDiskFile"
-          ></textarea>
+            :file-path="activeDiskFilePath"
+            :diagnostics="diskDiagnostics"
+            :symbols="diskSymbols"
+            :word-wrap="true"
+            @save="saveActiveDiskFile"
+            @select-symbol="emit('select-symbol', $event)"
+          />
         </div>
         <div v-else class="st-code-body">
           <div class="st-gutter">
@@ -594,8 +671,9 @@ function openAsFiles() {
 }
 .st-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 10px;
   padding: 7px 12px;
   background: var(--bar);
   border-bottom: 1px solid var(--line);
@@ -605,7 +683,7 @@ function openAsFiles() {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1;
+  flex: 1 1 320px;
   min-width: 0;
 }
 .st-kicker {
@@ -640,6 +718,7 @@ function openAsFiles() {
   background: var(--code);
   color: var(--text2);
   font-size: 11.5px;
+  flex-shrink: 0;
 }
 .st-approach {
   display: inline-flex;
@@ -648,6 +727,7 @@ function openAsFiles() {
   border-radius: 9px;
   background: var(--code);
   border: 1px solid var(--line);
+  flex-shrink: 0;
 }
 .st-approach button {
   display: inline-flex;
@@ -671,15 +751,16 @@ function openAsFiles() {
   color: var(--text);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), inset 0 0 0 1px var(--line2);
 }
-.st-actions { display: flex; gap: 6px; flex: 1; justify-content: flex-end; }
+.st-actions { display: flex; gap: 6px; flex: 0 1 auto; justify-content: flex-end; flex-shrink: 0; }
 
 /* ---------- Resource switcher: always obvious WHICH resource you're editing ---------- */
-.res-anchor { position: relative; min-width: 0; }
+.res-anchor { position: relative; flex: 0 1 220px; min-width: 130px; max-width: 240px; }
 .res-switch {
   display: flex;
   align-items: center;
-  gap: 9px;
-  max-width: 300px;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
   padding: 3px 9px 3px 4px;
   border-radius: 10px;
   border: 1px solid var(--line2);
@@ -687,6 +768,7 @@ function openAsFiles() {
   color: var(--text);
   cursor: pointer;
   text-align: left;
+  overflow: hidden;
 }
 .res-switch:hover,
 .res-switch.open { border-color: var(--acc-border); box-shadow: 0 0 0 3px var(--acc-soft); }
@@ -1080,20 +1162,19 @@ function openAsFiles() {
 .st-code-body.real-edit {
   padding: 0;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
-.st-real-editor {
-  width: 100%;
-  height: 100%;
-  resize: none;
-  border: none;
-  outline: none;
-  background: var(--code);
-  color: var(--text);
-  font-family: var(--mono);
-  font-size: 12px;
-  line-height: 1.6;
-  padding: 12px 14px;
-  tab-size: 4;
+.st-code-body.real-edit > * {
+  flex: 1;
+  min-height: 0;
+}
+.st-tree-wrap {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 .st-live { display: inline-flex; align-items: center; font-size: 10.5px; color: var(--ok); }
 .st-icon {
