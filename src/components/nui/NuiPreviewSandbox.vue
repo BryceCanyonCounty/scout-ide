@@ -30,10 +30,15 @@ import {
   type NuiNetworkEntry,
   type NuiWidget,
 } from './nuiDesignerModel';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { isTauriRuntime } from '@/composables/useBackend';
 
 const props = defineProps<{
   resourceName: string;
   htmlContent: string;
+  /** Where `htmlContent` is saved, so the files it links to can be loaded. */
+  htmlPath?: string | null;
+  workspaceRoot?: string | null;
   reloadNonce: number;
 }>();
 
@@ -212,9 +217,8 @@ const compiledDesignHtml = computed(() =>
 const showingOwnFile = computed(() => !designDirty.value && Boolean(props.htmlContent?.trim()));
 
 /**
- * Files the page links to that this preview cannot load. The page is shown from a string, so a
- * relative path such as `style.css`, an absolute path such as `/app.js`, and game-only addresses
- * (`nui://...`, `https://cfx-nui-<resource>/...`) all have nothing to load from.
+ * Files the page links to: relative paths such as `style.css`, absolute paths such as `/app.js`,
+ * and game-only addresses (`nui://...`, `https://cfx-nui-<resource>/...`). Web addresses are left out.
  */
 function findLinkedFiles(html: string): string[] {
   const found = new Set<string>();
@@ -236,13 +240,25 @@ function findLinkedFiles(html: string): string[] {
   return Array.from(found);
 }
 
-const linkedFiles = computed(() => (showingOwnFile.value ? findLinkedFiles(props.htmlContent) : []));
+const isGameOnlyAddress = (url: string) => /^(?:nui:|(?:https?:)?\/\/cfx-nui-)/i.test(url);
+
+// True when the files next to the page are loaded too (the page is saved in the open folder).
+const servesFolder = ref(false);
+
+const linkedFiles = computed(() => {
+  if (!showingOwnFile.value) return [];
+  const files = findLinkedFiles(props.htmlContent);
+  return servesFolder.value ? files.filter(isGameOnlyAddress) : files;
+});
 const linkedFilesNote = computed(() => {
   const files = linkedFiles.value;
   if (files.length === 0) return '';
   const shown = files.slice(0, 3).join(', ');
   const more = files.length > 3 ? ` and ${files.length - 3} more` : '';
-  return `This preview shows a single file. Linked files are not loaded: ${shown}${more}.`;
+  if (servesFolder.value) {
+    return `These addresses work in RedM but not in this preview: ${shown}${more}. Link the file with a relative path, such as css/style.css, to see it here.`;
+  }
+  return `This page is not saved in your folder, so the files it links to are not loaded: ${shown}${more}.`;
 });
 
 /**
@@ -319,6 +335,46 @@ watch(
     frameKey.value++;
   }
 );
+
+/**
+ * In the desktop app the page is served from its own address (scout-preview), next to the files
+ * it links to and under its own relaxed security rules, so the IDE window can keep strict ones.
+ * A page shown from a string (`srcdoc`) would inherit the IDE's rules and break. The browser build
+ * has no such address and keeps using `srcdoc`.
+ */
+const useOwnAddress = isTauriRuntime();
+const frameSrc = ref('');
+let publishSeq = 0;
+
+function previewUrl(pagePath: string, version: number): string {
+  // The base is `http://scout-preview.localhost/` on Windows and `scout-preview://localhost/` elsewhere.
+  const base = convertFileSrc('', 'scout-preview').replace(/\/?$/, '/');
+  const path = pagePath.split('/').map(encodeURIComponent).join('/');
+  return `${base}${path}?v=${version}`;
+}
+
+async function publishPage() {
+  if (!useOwnAddress) return;
+  const seq = ++publishSeq;
+  try {
+    const target = await invoke<{ pagePath: string; servesFolder: boolean }>('set_interface_preview_cmd', {
+      workspaceRoot: props.workspaceRoot ?? null,
+      htmlPath: showingOwnFile.value ? props.htmlPath ?? null : null,
+      html: srcDoc.value,
+    });
+    if (seq !== publishSeq) return;
+    servesFolder.value = target.servesFolder;
+    frameSrc.value = previewUrl(target.pagePath, seq);
+  } catch (err) {
+    if (seq !== publishSeq) return;
+    servesFolder.value = false;
+    frameSrc.value = '';
+    announce(`The preview could not be shown: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+// Reload (frameKey) needs no new publish: the new frame loads the same address afresh.
+watch([srcDoc, () => props.htmlPath, () => props.workspaceRoot], publishPage, { immediate: true });
 
 const filteredNetworkLog = computed(() => {
   const q = networkFilter.value.trim().toLowerCase();
@@ -605,6 +661,17 @@ onBeforeUnmount(() => {
     <div v-else class="nui-body">
       <div class="stage-wrap" :class="`bg-${backdrop}`">
         <iframe
+          v-if="useOwnAddress"
+          :key="`own-${frameKey}`"
+          ref="iframeRef"
+          :src="frameSrc || 'about:blank'"
+          sandbox="allow-scripts"
+          title="Interface preview"
+          class="nui-frame"
+          :class="`vp-${viewport}`"
+        ></iframe>
+        <iframe
+          v-else
           :key="frameKey"
           ref="iframeRef"
           :srcdoc="srcDoc"
