@@ -113,7 +113,8 @@ import {
   type ResourcePartId,
 } from '@/composables/useResourceProject';
 import { type MapFeature } from '@/components/map/mapStudioModel';
-import { flowNodes, flowStudioState, sqlTables } from '@/components/flow/flowModel';
+import { flowEdges, flowNodes, flowStudioState, sqlTables } from '@/components/flow/flowModel';
+import { buildFlowFromResource, parseSqlTables } from '@/components/flow/luaFlowImport';
 import GitReleaseTab, { type GitView } from '@/components/release/GitReleaseTab.vue';
 import Rdr3WorldMapTab from '@/components/map/Rdr3WorldMapTab.vue';
 import {
@@ -539,6 +540,44 @@ async function handlePatchCodeFromMap(payload: {
   await patchFeatureOnDisk(payload);
 }
 
+/** Re-reads the bound resource's Lua/SQL so Logic and Database always match the files on disk. */
+async function refreshStudioLogicFromDisk() {
+  if (!resourcePath.value || !workspaceRoot.value) return;
+  try {
+    const rPrefix = resourcePath.value.replace(/\\/g, '/').toLowerCase() + '/';
+    const files = (await backend.listWorkspaceFiles(workspaceRoot.value, 4000)).filter((f) =>
+      f.path.replace(/\\/g, '/').toLowerCase().startsWith(rPrefix)
+    );
+    const lua: Array<{ path: string; name: string; content: string }> = [];
+    const sqlSrc: string[] = [];
+    for (const f of files.slice(0, 40)) {
+      const lower = f.name.toLowerCase();
+      if (lower === 'fxmanifest.lua') continue;
+      if (lower.endsWith('.lua') || lower.endsWith('.sql')) {
+        try {
+          const content = await backend.readFile(f.path);
+          if (lower.endsWith('.lua')) lua.push({ path: f.path, name: f.name, content });
+          sqlSrc.push(content);
+        } catch {
+          // skip unreadable
+        }
+      }
+    }
+    const logic = buildFlowFromResource(lua);
+    flowNodes.value = logic.nodes;
+    flowEdges.value = logic.edges;
+    const tables = sqlSrc.flatMap((s) => parseSqlTables(s));
+    if (tables.length) sqlTables.value = tables;
+  } catch {
+    // keep what is on screen
+  }
+}
+
+function openFlowSource(payload: { filePath: string; line: number }) {
+  studioPreferredFile.value = payload.filePath;
+  studioView.value = 'split';
+}
+
 async function handleSaveStudioDiskFile(payload: { path: string; content: string }) {
   try {
     await backend.saveFile(payload.path, payload.content);
@@ -561,6 +600,7 @@ async function handleSaveStudioDiskFile(payload: { path: string; content: string
       const fileName = payload.path.split(/[\\/]/).pop() || payload.path;
       const fresh = parseSpatialFeaturesFromLua(payload.content, payload.path, fileName);
       mapFeatures.value = [...kept, ...fresh];
+      void refreshStudioLogicFromDisk();
       markStudioClean();
       if (autoHmrOnSave.value) {
         try {
@@ -1989,6 +2029,8 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
   boundResourceHtml.value = '';
   // Pull this resource's real blips, zones & HTML UI into Studio — visual studio edits the same files as code.
   let imported: MapFeature[] = [];
+  let importedLogic: ReturnType<typeof buildFlowFromResource> | null = null;
+  let importedTables: ReturnType<typeof parseSqlTables> = [];
   if (workspaceRoot.value) {
     try {
       const files = await backend.listWorkspaceFiles(workspaceRoot.value, 4000);
@@ -1997,14 +2039,27 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
       const luaFiles = resFiles
         .filter((f) => f.name.toLowerCase().endsWith('.lua') && f.name.toLowerCase() !== 'fxmanifest.lua')
         .slice(0, 30);
+      const luaContents: Array<{ path: string; name: string; content: string }> = [];
       for (const f of luaFiles) {
         try {
           const src = await backend.readFile(f.path);
+          luaContents.push({ path: f.path, name: f.name, content: src });
           imported = imported.concat(parseSpatialFeaturesFromLua(src, f.path, f.name));
         } catch {
           // skip unreadable files
         }
       }
+      // Logic & Database come straight from the script's real code, so every part is live-linked.
+      const sqlSources = [...luaContents.map((l) => l.content)];
+      for (const sf of resFiles.filter((f) => f.name.toLowerCase().endsWith('.sql')).slice(0, 10)) {
+        try {
+          sqlSources.push(await backend.readFile(sf.path));
+        } catch {
+          // skip unreadable sql
+        }
+      }
+      importedLogic = buildFlowFromResource(luaContents);
+      importedTables = sqlSources.flatMap((s) => parseSqlTables(s));
       const htmlFile =
         resFiles.find((f) => /(?:^|[\\/])index\.html$/i.test(f.path)) ??
         resFiles.find((f) => f.name.toLowerCase().endsWith('.html'));
@@ -2028,6 +2083,13 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
     mapFeatures.value = [...savedFeatures, ...fresh];
   } else {
     mapFeatures.value = imported;
+  }
+  if (importedLogic && (!designLoaded || flowNodes.value.length === 0)) {
+    flowNodes.value = importedLogic.nodes;
+    flowEdges.value = importedLogic.edges;
+  }
+  if (importedTables.length && (!designLoaded || sqlTables.value.length === 0)) {
+    sqlTables.value = importedTables;
   }
   // What was just loaded is the starting point, not unsaved work.
   markStudioClean();
@@ -2734,6 +2796,7 @@ async function saveTab(tab: OpenTab | null | undefined, opts: { quiet?: boolean 
           );
           const fresh = parseSpatialFeaturesFromLua(text, tab.path, tab.name);
           mapFeatures.value = [...kept, ...fresh];
+          void refreshStudioLogicFromDisk();
           markStudioClean();
         }
       }
@@ -3548,6 +3611,13 @@ function onGlobalKeydown(ev: KeyboardEvent) {
     }
   } else if (matchesShortcut(ev, 'toggleSidebar')) {
     ev.preventDefault();
+    if (inVisualStudio.value) {
+      // Visual has no side panel: open the project beside the code instead.
+      studioView.value = 'split';
+      leftView.value = 'explorer';
+      leftSidebarOpen.value = true;
+      return;
+    }
     leftSidebarOpen.value = !leftSidebarOpen.value;
   } else if (matchesShortcut(ev, 'toggleConsole')) {
     ev.preventDefault();
@@ -5285,6 +5355,7 @@ onBeforeUnmount(() => {
               v-else-if="studioPart === 'logic' || studioPart === 'database'"
               embedded
               :resource-name="resourceName || 'scout_resource'"
+              @open-source="openFlowSource"
               @open-generated-file="openGeneratedFileTab"
               @wire-manifest="wireManifestAutomatically({ dbDriver: $event.dbDriver, includeNui: $event.includeNui, includeFlow: true })"
               @toast="showToast"

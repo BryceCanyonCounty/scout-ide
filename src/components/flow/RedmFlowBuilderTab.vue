@@ -55,6 +55,7 @@ const emit = defineEmits<{
   (e: 'open-generated-file', payload: { path: string; name: string; content: string; context: string }): void;
   (e: 'wire-manifest', payload: { dbDriver: 'oxmysql' | 'feathersql'; includeNui?: boolean }): void;
   (e: 'toast', msg: string): void;
+  (e: 'open-source', payload: { filePath: string; line: number }): void;
 }>();
 
 const NODE_W = 224;
@@ -1151,6 +1152,20 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="fi-body">
+            <div
+              v-if="(selectedNode as any).source"
+              class="fi-source"
+            >
+              <span class="mono">{{ (selectedNode as any).source.fileName }}:{{ (selectedNode as any).source.line }}</span>
+              <button
+                type="button"
+                class="fi-src-btn"
+                title="Open this line next to the visual view"
+                @click="emit('open-source', { filePath: (selectedNode as any).source.filePath, line: (selectedNode as any).source.line })"
+              >
+                Open in code
+              </button>
+            </div>
             <label class="fld">
               <span>Name shown on the step</span>
               <input v-model="selectedNode.title" />
@@ -1463,6 +1478,30 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.fi-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border-radius: 7px;
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-line);
+  color: var(--ok);
+  font-size: 11px;
+}
+.fi-src-btn {
+  border: 1px solid var(--ok-line);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fi-src-btn:hover { border-color: var(--acc-border); }
 .flow-studio {
   display: flex;
   flex-direction: column;
