@@ -29,7 +29,8 @@ import {
 export const resourceName = ref('scout_frontier_job');
 export const author = ref('RedLookup Dev');
 export const description = ref('Assembled end-to-end with Scout IDE (Map + Flow/SQL + Visual NUI)');
-export const framework = ref<'vorp' | 'feather' | 'bcc' | 'rsg' | 'standalone'>('vorp');
+// Feather is the house default: anything that has to pick a framework picks Feather.
+export const framework = ref<'vorp' | 'feather' | 'bcc' | 'rsg' | 'standalone'>('feather');
 export const includeMap = ref(true);
 export const includeFlowSql = ref(true);
 export const includeNui = ref(true);
@@ -195,13 +196,13 @@ export const generatedPromptLua = computed(() => {
 export const assembledFiles = computed(() => {
   const res = resourceName.value.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'scout_resource';
   const fwTarget: RedmFrameworkTarget =
-    framework.value === 'feather'
-      ? 'feather'
+    framework.value === 'vorp'
+      ? 'vorp'
       : framework.value === 'bcc'
         ? 'bcc'
         : framework.value === 'rsg'
           ? 'rsg'
-          : 'vorp';
+          : 'feather';
   const compiledFlow = compileFlowToLua(flowNodes.value, fwTarget, dbDriver.value, res);
   const fwDep =
     framework.value === 'vorp'
@@ -318,7 +319,7 @@ export const assembledFiles = computed(() => {
         framework.value === 'vorp'
           ? 'local Core = exports.vorp_core:GetCore()'
           : framework.value === 'feather'
-            ? "local FeatherCore = exports['feather-core'].initiate()"
+            ? "local ready = exports['feather-core']:AwaitReady(10000)\nif not ready.ok then error(ready.message) end"
             : framework.value === 'rsg'
               ? "local RSGCore = exports['rsg-core']:GetCoreObject()"
               : '-- Standalone RedM Server',
@@ -366,12 +367,12 @@ export interface ResourcePartDef {
 }
 
 export const RESOURCE_PARTS: ResourcePartDef[] = [
-  { id: 'overview', label: 'Overview', hint: 'Identity, files & export', compilesTo: 'fxmanifest.lua' },
-  { id: 'map', label: 'Map & Zones', hint: 'Blips, PolyZones, circle & box zones', compilesTo: 'config.lua · client/main.lua' },
+  { id: 'overview', label: 'Overview', hint: 'Name, framework & files', compilesTo: 'fxmanifest.lua' },
+  { id: 'map', label: 'Map & Zones', hint: 'Blips & zones on the map', compilesTo: 'config.lua · client/main.lua' },
   { id: 'logic', label: 'Logic', hint: 'Events, conditions & actions', compilesTo: 'client/main.lua · server/main.lua' },
-  { id: 'database', label: 'Database', hint: 'Tables for oxmysql / FeatherSQL', compilesTo: 'sql/install.sql · server/main.lua' },
-  { id: 'interface', label: 'Interface', hint: 'NUI designer & live preview', compilesTo: 'html/index.html · client/main.lua' },
-  { id: 'prompts', label: 'Prompts', hint: 'RDR2 action prompts', compilesTo: 'client/main.lua' },
+  { id: 'database', label: 'Database', hint: 'Tables & saved data', compilesTo: 'sql/install.sql · server/main.lua' },
+  { id: 'interface', label: 'Interface', hint: 'In-game menus & HUD', compilesTo: 'html/index.html · client/main.lua' },
+  { id: 'prompts', label: 'Prompts', hint: 'On-screen key prompts', compilesTo: 'client/main.lua' },
   { id: 'assets', label: 'Assets', hint: 'Peds, wagons, props & blips', compilesTo: 'spawn snippets' },
 ];
 
@@ -408,7 +409,7 @@ export function partCode(part: ResourcePartId): { file: string; code: string } {
   }
   if (part === 'logic') {
     const fwTarget: RedmFrameworkTarget =
-      framework.value === 'standalone' ? 'vorp' : (framework.value as RedmFrameworkTarget);
+      framework.value === 'standalone' ? 'feather' : (framework.value as RedmFrameworkTarget);
     const c = compileFlowToLua(flowNodes.value, fwTarget, dbDriver.value, f.res);
     return {
       file: 'client/main.lua + server/main.lua · logic',
@@ -476,8 +477,8 @@ export function resetStudioParts() {
 
 export function inferFramework(deps: string[]): 'vorp' | 'feather' | 'bcc' | 'rsg' | 'standalone' {
   const d = deps.map((x) => x.toLowerCase());
-  if (d.some((x) => x.includes('vorp'))) return 'vorp';
   if (d.some((x) => x.includes('feather-core') || x === 'feather')) return 'feather';
+  if (d.some((x) => x.includes('vorp'))) return 'vorp';
   if (d.some((x) => x.includes('rsg'))) return 'rsg';
   if (d.some((x) => x.includes('bcc'))) return 'bcc';
   return 'standalone';

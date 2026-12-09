@@ -37,13 +37,23 @@ jobs:
         run: cargo test
 
       - name: Build Tauri v2 Windows Installers (NSIS + MSI)
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Signs the installers so the app's built-in updater will accept them.
+          # Repository secrets; the matching public key is in src-tauri/tauri.conf.json.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
           releaseName: 'Scout IDE v__VERSION__'
+          # Shown to users as "What's new" in the update popup. Edit it on the draft
+          # release before publishing.
           releaseBody: 'Standalone Windows installers (NSIS `.exe` + `.msi`) for Scout IDE by BCC Scripts (RedLookup Family).'
+          # Installed copies only see an update once this draft is published.
           releaseDraft: true
           prerelease: false
+          # Uploads latest.json, the file installed copies read to find a new version.
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
           args: --bundles nsis,msi -- --features custom-protocol

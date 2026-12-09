@@ -5,8 +5,8 @@ import {
   MapPin,
   Workflow,
   Database,
-  MonitorPlay,
-  KeyRound,
+  PanelsTopLeft,
+  Keyboard,
   Boxes,
   Sparkles,
   FileCode2,
@@ -17,7 +17,6 @@ import {
   Code2,
   Package,
   ChevronDown,
-  ChevronRight,
   Plus,
   Save,
 } from 'lucide-vue-next';
@@ -122,8 +121,8 @@ const ICONS: Record<ResourcePartId, unknown> = {
   map: MapPin,
   logic: Workflow,
   database: Database,
-  interface: MonitorPlay,
-  prompts: KeyRound,
+  interface: PanelsTopLeft,
+  prompts: Keyboard,
   assets: Boxes,
 };
 
@@ -220,8 +219,8 @@ function openAsFiles() {
         </span>
 
         <select v-model="framework" class="st-select" aria-label="Framework" title="Framework this resource targets">
-          <option value="vorp">VORP</option>
           <option value="feather">Feather</option>
+          <option value="vorp">VORP</option>
           <option value="bcc">BCC</option>
           <option value="rsg">RSG</option>
           <option value="standalone">Standalone</option>
@@ -232,22 +231,20 @@ function openAsFiles() {
         </select>
       </div>
 
-      <div class="st-approach" :class="{ disabled: !supportsCodeView }" role="tablist" aria-label="How do you want to build?">
+      <div v-if="supportsCodeView" class="st-approach" role="tablist" aria-label="How do you want to build?">
         <button :class="{ active: effectiveView === 'visual' }" title="Build visually" @click="emit('update:viewMode', 'visual')">
           <Eye :size="13" /> Visual
         </button>
         <button
           :class="{ active: effectiveView === 'split' }"
-          :disabled="!supportsCodeView"
-          :title="supportsCodeView ? 'Visual + live code side by side' : 'This part already shows its code inline'"
+          title="Visual and its live code, side by side"
           @click="emit('update:viewMode', 'split')"
         >
           <Columns2 :size="13" /> Split
         </button>
         <button
           :class="{ active: effectiveView === 'code' }"
-          :disabled="!supportsCodeView"
-          :title="supportsCodeView ? 'See the exact code this part produces' : 'This part already shows its code inline'"
+          title="See the exact code this part produces"
           @click="emit('update:viewMode', 'code')"
         >
           <Code2 :size="13" /> Code
@@ -258,8 +255,8 @@ function openAsFiles() {
         <button class="st-btn ai" title="Ask Scout AI to work on this part" @click="emit('ask-scout', part)">
           <Sparkles :size="13" /> Ask Scout
         </button>
-        <button class="st-btn" title="Open the compiled resource files in the editor to hand-code them" @click="openAsFiles">
-          <FileCode2 :size="13" /> Open as Code
+        <button class="st-btn" title="Open this resource's generated files in the editor to hand-code them" @click="openAsFiles">
+          <FileCode2 :size="13" /> Open Files
         </button>
         <button
           class="st-btn save"
@@ -294,19 +291,18 @@ function openAsFiles() {
         </button>
 
         <div class="st-flow-note">
-          <span class="dot"></span>
-          All parts compile into <strong>{{ fileCount }} files</strong> of one resource. Edit visually, ask Scout, or open as code — it's the same project.
+          <div class="st-note-row">
+            <span class="st-note-k">{{ activeDef.label }} writes to</span>
+            <span class="st-note-v">{{ activeDef.compilesTo }}</span>
+          </div>
+          <div class="st-note-foot">
+            <span class="dot"></span>{{ fileCount }} files, one resource. Build visually, ask Scout, or open the files — it's all the same project.
+          </div>
         </div>
       </nav>
 
       <!-- Visual stage (kept mounted in Code view so maps / canvases never reset) -->
       <section v-show="effectiveView !== 'code'" class="st-stage">
-        <div class="st-crumb">
-          <span class="st-crumb-res"><Package :size="12" /> {{ resourceName }}</span>
-          <ChevronRight :size="12" class="st-crumb-sep" />
-          <span class="st-crumb-part">{{ activeDef.label }}</span>
-          <span class="st-crumb-to">compiles to {{ activeDef.compilesTo }}</span>
-        </div>
         <div class="st-stage-body">
           <slot />
         </div>
@@ -715,6 +711,10 @@ function openAsFiles() {
   color: var(--muted);
 }
 .st-flow-note strong { color: var(--text); }
+.st-note-row { display: flex; flex-direction: column; gap: 2px; }
+.st-note-k { font-size: 10px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--faint); }
+.st-note-v { font-family: var(--mono); font-size: 11px; color: var(--text); overflow-wrap: anywhere; }
+.st-note-foot { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
 .dot {
   display: inline-block;
   width: 6px;

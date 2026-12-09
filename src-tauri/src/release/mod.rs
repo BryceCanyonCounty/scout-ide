@@ -210,6 +210,248 @@ pub fn git_commit(workspace_root: &Path, message: &str) -> Result<String> {
     Ok(out.trim().to_string())
 }
 
+// ---------- Git & GitHub setup (init, identity, remote, push / pull) ----------
+
+/// Everything the "Connect to GitHub" checklist needs to show what is done and what is still missing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GitSetupInfo {
+    pub git_installed: bool,
+    pub git_version: String,
+    pub is_git_repo: bool,
+    pub branch: String,
+    pub user_name: String,
+    pub user_email: String,
+    pub remote_url: String,
+    pub has_commits: bool,
+    pub has_upstream: bool,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// Trimmed stdout of a git command, or an empty string when it fails.
+fn git_out(cwd: &Path, args: &[&str]) -> String {
+    match run_git(cwd, args) {
+        Ok((true, out, _)) => out.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Like `run_git`, for commands that talk to a remote. Never blocks on a hidden terminal prompt:
+/// sign-in is left to the user's own Git credential helper (Git Credential Manager opens its own window),
+/// so Scout never sees, asks for, or stores a password or token.
+fn run_git_network(cwd: &Path, args: &[&str]) -> Result<(bool, String, String)> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().with_context(|| "git CLI not found on PATH")?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    ))
+}
+
+pub fn git_setup_info(workspace_root: &Path) -> Result<GitSetupInfo> {
+    if !workspace_root.is_dir() {
+        return Err(anyhow!("Workspace directory does not exist"));
+    }
+    let mut info = GitSetupInfo::default();
+
+    match run_git(workspace_root, &["--version"]) {
+        Ok((true, out, _)) => {
+            info.git_installed = true;
+            info.git_version = out.trim().trim_start_matches("git version ").to_string();
+        }
+        _ => return Ok(info),
+    }
+
+    info.user_name = git_out(workspace_root, &["config", "user.name"]);
+    info.user_email = git_out(workspace_root, &["config", "user.email"]);
+
+    if git_out(workspace_root, &["rev-parse", "--is-inside-work-tree"]) != "true" {
+        return Ok(info);
+    }
+    info.is_git_repo = true;
+    info.has_commits = matches!(
+        run_git(workspace_root, &["rev-parse", "--verify", "HEAD"]),
+        Ok((true, _, _))
+    );
+    // `symbolic-ref` also works before the first commit, when `rev-parse HEAD` cannot.
+    info.branch = git_out(workspace_root, &["symbolic-ref", "--short", "HEAD"]);
+    info.remote_url = git_out(workspace_root, &["remote", "get-url", "origin"]);
+
+    let counts = git_out(
+        workspace_root,
+        &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
+    );
+    let mut parts = counts.split_whitespace();
+    if let (Some(behind), Some(ahead)) = (parts.next(), parts.next()) {
+        info.has_upstream = true;
+        info.behind = behind.parse().unwrap_or(0);
+        info.ahead = ahead.parse().unwrap_or(0);
+    }
+    Ok(info)
+}
+
+pub fn git_init(workspace_root: &Path) -> Result<String> {
+    if !workspace_root.is_dir() {
+        return Err(anyhow!("Workspace directory does not exist"));
+    }
+    let (ok, _, _) = run_git(workspace_root, &["init", "-b", "main"])?;
+    if !ok {
+        // Git older than 2.28 has no `-b`: init, then point HEAD at main.
+        let (ok2, _, err2) = run_git(workspace_root, &["init"])?;
+        if !ok2 {
+            return Err(anyhow!("Could not start a repository here: {}", err2.trim()));
+        }
+        let _ = run_git(workspace_root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    }
+    Ok("main".to_string())
+}
+
+/// Saves the commit author for THIS repository only — the user's machine-wide Git config is left alone.
+pub fn git_set_identity(workspace_root: &Path, name: &str, email: &str) -> Result<()> {
+    let name = name.trim();
+    let email = email.trim();
+    let bad = |v: &str| v.is_empty() || v.starts_with('-') || v.chars().any(|c| c.is_control());
+    if bad(name) {
+        return Err(anyhow!("Enter the name you want on your commits."));
+    }
+    if bad(email) || !email.contains('@') || email.contains(char::is_whitespace) {
+        return Err(anyhow!("Enter a valid email address for your commits."));
+    }
+    for (key, value) in [("user.name", name), ("user.email", email)] {
+        let (ok, _, err) = run_git(workspace_root, &["config", key, value])?;
+        if !ok {
+            return Err(anyhow!("Could not save {}: {}", key, err.trim()));
+        }
+    }
+    Ok(())
+}
+
+/// Accepts `https://…`, `ssh://…`, `git@host:owner/repo`, or the `owner/repo` shorthand (GitHub).
+fn normalize_remote_url(raw: &str) -> Result<String> {
+    let url = raw.trim();
+    let hint = "Use an address like https://github.com/you/your-repo.git — or just you/your-repo.";
+    if url.is_empty() {
+        return Err(anyhow!("Enter your repository address. {}", hint));
+    }
+    if url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(anyhow!("That doesn't look like a repository address. {}", hint));
+    }
+    if url.starts_with("https://") || url.starts_with("ssh://") || url.starts_with("git@") {
+        return Ok(url.to_string());
+    }
+    let shorthand = Regex::new(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")?;
+    if shorthand.is_match(url) {
+        return Ok(format!(
+            "https://github.com/{}.git",
+            url.trim_end_matches(".git")
+        ));
+    }
+    Err(anyhow!("That doesn't look like a repository address. {}", hint))
+}
+
+pub fn git_set_remote(workspace_root: &Path, url: &str) -> Result<String> {
+    let url = normalize_remote_url(url)?;
+    let has_origin = matches!(
+        run_git(workspace_root, &["remote", "get-url", "origin"]),
+        Ok((true, _, _))
+    );
+    let (ok, _, err) = if has_origin {
+        run_git(workspace_root, &["remote", "set-url", "origin", &url])?
+    } else {
+        run_git(workspace_root, &["remote", "add", "origin", &url])?
+    };
+    if !ok {
+        return Err(anyhow!("Could not connect the repository: {}", err.trim()));
+    }
+    Ok(url)
+}
+
+/// Turns Git's network errors into something a person can act on.
+fn friendly_sync_error(action: &str, stderr: &str) -> anyhow::Error {
+    let lower = stderr.to_lowercase();
+    if lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("permission denied")
+        || lower.contains("403")
+    {
+        return anyhow!(
+            "GitHub needs you to sign in. Git for Windows includes a sign-in helper (Git Credential Manager) — run `git push` once in a terminal, or `gh auth login`, then try again."
+        );
+    }
+    if lower.contains("repository not found") || lower.contains("does not appear to be a git repository") {
+        return anyhow!(
+            "GitHub couldn't find that repository. Check the address, and that your account has access to it."
+        );
+    }
+    if lower.contains("fetch first") || lower.contains("non-fast-forward") || lower.contains("[rejected]") {
+        return anyhow!("GitHub has commits you don't have yet. Pull first, then push again.");
+    }
+    if lower.contains("not possible to fast-forward") || lower.contains("divergent") {
+        return anyhow!(
+            "Your commits and GitHub's have gone separate ways. Combine them in a terminal with `git pull --rebase`, then come back."
+        );
+    }
+    if lower.contains("couldn't find remote ref") || lower.contains("could not find remote ref") {
+        return anyhow!("GitHub doesn't have this branch yet — push first.");
+    }
+    if lower.contains("could not resolve host") || lower.contains("unable to access") {
+        return anyhow!("Couldn't reach GitHub. Check your internet connection and try again.");
+    }
+    let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("unknown error");
+    anyhow!("{} failed: {}", action, last.trim())
+}
+
+fn sync_preflight(workspace_root: &Path) -> Result<String> {
+    if git_out(workspace_root, &["remote", "get-url", "origin"]).is_empty() {
+        return Err(anyhow!("Connect a GitHub repository first."));
+    }
+    let branch = git_out(workspace_root, &["symbolic-ref", "--short", "HEAD"]);
+    if branch.is_empty() {
+        return Err(anyhow!("You're not on a branch right now, so there is nothing to sync."));
+    }
+    Ok(branch)
+}
+
+pub fn git_push(workspace_root: &Path) -> Result<String> {
+    let branch = sync_preflight(workspace_root)?;
+    if !matches!(
+        run_git(workspace_root, &["rev-parse", "--verify", "HEAD"]),
+        Ok((true, _, _))
+    ) {
+        return Err(anyhow!("Nothing to push yet — commit your changes first."));
+    }
+    let (ok, _, err) = run_git_network(workspace_root, &["push", "-u", "origin", &branch])?;
+    if !ok {
+        return Err(friendly_sync_error("Push", &err));
+    }
+    Ok(format!("Pushed {} to GitHub", branch))
+}
+
+pub fn git_pull(workspace_root: &Path) -> Result<String> {
+    let branch = sync_preflight(workspace_root)?;
+    let (ok, out, err) =
+        run_git_network(workspace_root, &["pull", "--ff-only", "origin", &branch])?;
+    if !ok {
+        return Err(friendly_sync_error("Pull", &err));
+    }
+    if out.contains("Already up to date") {
+        return Ok("Already up to date".to_string());
+    }
+    Ok(format!("Pulled the latest {} from GitHub", branch))
+}
+
 pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
     if !target_dir.is_dir() {
         return Err(anyhow!("Target directory does not exist"));
