@@ -1768,11 +1768,15 @@ onBeforeUnmount(() => {
   gap: 5px;
   padding: 3px 9px;
   border-radius: 6px;
-  border: 1px solid var(--line2);
+  border: 1px solid var(--err-line);
+  background: var(--err-bg);
   font-size: 11.5px;
-  color: var(--text2);
+  font-weight: 600;
+  color: var(--err);
+  cursor: pointer;
+  transition: background 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
 }
-.live-stop:hover:not(:disabled) { color: var(--text); border-color: var(--text2); }
+.live-stop:hover:not(:disabled) { background: var(--err); color: var(--bg); border-color: var(--err); }
 .live-stop:disabled { opacity: 0.6; }
 .starter-card:disabled { opacity: 0.5; cursor: default; }
 .hdr-btn:disabled { opacity: 0.4; cursor: default; }
