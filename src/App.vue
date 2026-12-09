@@ -22,6 +22,8 @@ import {
   PanelBottom,
   Maximize2,
   Columns2,
+  Eye,
+  Code2,
   ChevronRight,
   ChevronDown,
   ListTree,
@@ -1772,7 +1774,60 @@ const studioResourceFiles = computed(() => {
     .sort((a, b) => rank(a.relPath) - rank(b.relPath) || a.relPath.localeCompare(b.relPath));
 });
 
-function openActiveFileInStudio() {
+const projectView = ref<'resources' | 'files'>('resources');
+const expandedResourcePaths = ref<Set<string>>(new Set());
+const showSystemResources = ref(false);
+const studioPreferredFile = ref<string | null>(null);
+
+const customServerResources = computed(() =>
+  (analysis.value?.resources ?? []).filter((r) => !SYSTEM_RESOURCE_NAMES.has(r.name.toLowerCase()))
+);
+const systemServerResources = computed(() =>
+  (analysis.value?.resources ?? []).filter((r) => SYSTEM_RESOURCE_NAMES.has(r.name.toLowerCase()))
+);
+
+function toggleResourceExpanded(resPath: string) {
+  const next = new Set(expandedResourcePaths.value);
+  if (next.has(resPath)) next.delete(resPath);
+  else next.add(resPath);
+  expandedResourcePaths.value = next;
+}
+
+function filesForResource(resPath: string) {
+  const base = resPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const baseLower = base.toLowerCase() + '/';
+  return indexedQuickFiles.value
+    .filter((f) => f.path.replace(/\\/g, '/').toLowerCase().startsWith(baseLower))
+    .map((f) => ({
+      name: f.name,
+      path: f.path,
+      relPath: f.path.replace(/\\/g, '/').slice(base.length + 1),
+      context: f.context,
+    }))
+    .sort((a, b) => a.relPath.localeCompare(b.relPath));
+}
+
+function openFileOrSyncStudio(filePath: string) {
+  if (activeTab.value?.kind === 'studio' && resourcePath.value) {
+    const rPrefix = resourcePath.value.replace(/\\/g, '/').toLowerCase() + '/';
+    if (filePath.replace(/\\/g, '/').toLowerCase().startsWith(rPrefix)) {
+      studioPreferredFile.value = filePath;
+      if (studioView.value === 'visual') studioView.value = 'split';
+      return;
+    }
+  }
+  void openFileByPath(filePath);
+}
+
+function openResourceInStudio(r: ResourceInfo, mode: StudioViewMode = 'visual') {
+  if (resourcePath.value !== r.path) {
+    void bindStudioResource(r, true);
+  }
+  studioView.value = mode;
+  openStudio();
+}
+
+function openActiveFileInStudio(mode: StudioViewMode = 'visual') {
   const res = activeFileResource.value;
   const tab = activeTab.value;
   if (!res || !tab) return;
@@ -1782,6 +1837,8 @@ function openActiveFileInStudio() {
   else if (lower.endsWith('.html') || lower.endsWith('.css')) targetPart = 'interface';
   else if (lower.endsWith('.sql')) targetPart = 'database';
   else if (activeLuaSpatialCount.value > 0) targetPart = 'map';
+  studioPreferredFile.value = tab.path;
+  studioView.value = mode;
   if (resourcePath.value !== res.path) {
     void bindStudioResource(res, true);
   }
@@ -4162,13 +4219,13 @@ onBeforeUnmount(() => {
         <nav class="rail" aria-label="Main navigation">
           <button
             :class="{ active: leftSidebarOpen && leftView === 'explorer' }"
-            aria-label="Files"
+            aria-label="Project"
             :aria-pressed="leftSidebarOpen && leftView === 'explorer'"
-            title="Files in your folder"
+            title="Project: your resources and files"
             @click="selectLeftRailView('explorer')"
           >
             <Files :size="18" />
-            <span class="rail-label">Files</span>
+            <span class="rail-label">Project</span>
           </button>
           <button
             :class="{ active: leftSidebarOpen && leftView === 'search' }"
@@ -4181,55 +4238,24 @@ onBeforeUnmount(() => {
             <span class="rail-label">Search</span>
           </button>
           <button
-            :class="{ active: leftSidebarOpen && leftView === 'events' }"
-            aria-label="Events"
-            :aria-pressed="leftSidebarOpen && leftView === 'events'"
-            title="Events and exports: who sends what, and who listens"
+            :class="{ active: (leftSidebarOpen && leftView === 'events') || activeTab?.kind === 'graph' }"
+            aria-label="Inspect"
+            :aria-pressed="(leftSidebarOpen && leftView === 'events') || activeTab?.kind === 'graph'"
+            title="Inspect: events, exports, and resource dependency graph"
             @click="selectLeftRailView('events')"
           >
             <Radio :size="18" />
-            <span class="rail-label">Events</span>
-          </button>
-          <button
-            :class="{ active: leftSidebarOpen && leftView === 'snippets' }"
-            aria-label="Snippets"
-            :aria-pressed="leftSidebarOpen && leftView === 'snippets'"
-            title="Snippets for Feather, VORP, BCC, RSG, jo_libs and kibook"
-            @click="selectLeftRailView('snippets')"
-          >
-            <Braces :size="18" />
-            <span class="rail-label">Snippets</span>
-          </button>
-          <div class="rail-sep"></div>
-          <button
-            :class="{ active: activeTab?.kind === 'studio' }"
-            aria-label="Resource Studio"
-            :aria-current="activeTab?.kind === 'studio' ? 'page' : undefined"
-            title="Resource Studio: build a resource visually, with Scout, or as code"
-            @click="openStudio()"
-          >
-            <Blocks :size="18" />
-            <span class="rail-label">Studio</span>
-          </button>
-          <button
-            :class="{ active: activeTab?.kind === 'graph' }"
-            aria-label="Resource graph"
-            :aria-current="activeTab?.kind === 'graph' ? 'page' : undefined"
-            title="Resource graph: which resources depend on which"
-            @click="openResourceGraphTab"
-          >
-            <Network :size="18" />
-            <span class="rail-label">Graph</span>
+            <span class="rail-label">Inspect</span>
           </button>
           <button
             :class="{ active: activeTab?.kind === 'git' }"
-            aria-label="Git and Release"
+            aria-label="Ship"
             :aria-current="activeTab?.kind === 'git' ? 'page' : undefined"
-            title="Git and Release: commit changes, check escrow, package a release zip"
+            title="Ship: Git, escrow check, and release zip packager"
             @click="openGitReleaseTab"
           >
             <GitBranch :size="18" />
-            <span class="rail-label">Release</span>
+            <span class="rail-label">Ship</span>
           </button>
           <div class="rail-spacer"></div>
           <button
@@ -4246,10 +4272,10 @@ onBeforeUnmount(() => {
 
         <!-- Fixed min-width: while the panel animates open, content is clipped instead of re-wrapping word by word -->
         <div v-if="leftSidebarOpen" class="side-panel" :style="{ minWidth: `${sidebarWidth - 45}px` }">
-          <!-- Explorer View -->
+          <!-- Unified Project View (Resources + Files) -->
           <template v-if="leftView === 'explorer'">
             <div class="side-head">
-              <span>Files</span>
+              <span>Project</span>
               <div class="side-head-actions">
                 <button
                   v-if="workspaceRoot"
@@ -4384,25 +4410,178 @@ onBeforeUnmount(() => {
 
             <div v-else class="tree-scroll">
               <div v-if="scanning" class="scout-progress"></div>
-              <div v-if="scanning && fileTree.length === 0" class="tree-skeleton" role="status" aria-label="Loading your files">
-                <div v-for="n in 9" :key="n" class="tree-skel-row" :style="{ paddingLeft: `${(n % 3) * 14 + 10}px` }">
-                  <span class="skeleton" style="width: 14px; height: 12px"></span>
-                  <span class="skeleton skeleton-line" :style="{ width: `${40 + ((n * 17) % 45)}%`, margin: 0 }"></span>
+
+              <!-- Unified Project Mode Toggle when viewing a multi-resource Server -->
+              <div
+                v-if="workspaceKind === 'server' && (analysis?.resources.length ?? 0) > 0"
+                class="proj-seg"
+                role="tablist"
+                aria-label="Project view"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="projectView === 'resources'"
+                  :class="{ active: projectView === 'resources' }"
+                  @click="projectView = 'resources'"
+                >
+                  <Package :size="12" /> Scripts ({{ customServerResources.length }})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="projectView === 'files'"
+                  :class="{ active: projectView === 'files' }"
+                  @click="projectView = 'files'"
+                >
+                  <Files :size="12" /> All Files
+                </button>
+              </div>
+
+              <!-- Quick Visual / Split bar when working directly inside a Single Script workspace -->
+              <div
+                v-else-if="workspaceKind === 'resource' && analysis?.resources[0]"
+                class="proj-script-bar"
+              >
+                <button
+                  type="button"
+                  class="proj-mode-btn"
+                  @click="openResourceInStudio(analysis.resources[0], 'visual')"
+                >
+                  <Eye :size="12" /> Visual
+                </button>
+                <button
+                  type="button"
+                  class="proj-mode-btn"
+                  @click="openResourceInStudio(analysis.resources[0], 'split')"
+                >
+                  <Columns2 :size="12" /> Split
+                </button>
+              </div>
+
+              <!-- Scripts-first Resource Browser (Server mode) -->
+              <template v-if="workspaceKind === 'server' && projectView === 'resources' && (analysis?.resources.length ?? 0) > 0">
+                <div class="proj-res-list">
+                  <div
+                    v-for="r in customServerResources"
+                    :key="r.path"
+                    class="proj-res-group"
+                  >
+                    <div
+                      class="proj-res-row"
+                      :class="{ active: resourcePath === r.path && activeTab?.kind === 'studio' }"
+                    >
+                      <button
+                        type="button"
+                        class="proj-res-main"
+                        :title="r.path"
+                        @click="toggleResourceExpanded(r.path)"
+                      >
+                        <ChevronDown v-if="expandedResourcePaths.has(r.path)" :size="12" />
+                        <ChevronRight v-else :size="12" />
+                        <Package :size="13" class="proj-res-ico" />
+                        <span class="proj-res-name">{{ r.name }}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="proj-vis-btn"
+                        :title="`Open ${r.name} in Visual Studio`"
+                        @click.stop="openResourceInStudio(r, 'visual')"
+                      >
+                        <Eye :size="11" /> Visual
+                      </button>
+                    </div>
+                    <div v-if="expandedResourcePaths.has(r.path)" class="proj-res-files">
+                      <button
+                        v-for="rf in filesForResource(r.path)"
+                        :key="rf.path"
+                        type="button"
+                        class="proj-file-btn"
+                        :class="{ active: activeTab?.path === rf.path || studioPreferredFile === rf.path }"
+                        :title="rf.path"
+                        @click="openFileOrSyncStudio(rf.path)"
+                      >
+                        <FileCode2 :size="12" />
+                        <span class="proj-file-rel">{{ rf.relPath }}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    v-if="systemServerResources.length"
+                    type="button"
+                    class="proj-sys-toggle"
+                    @click="showSystemResources = !showSystemResources"
+                  >
+                    <ChevronDown v-if="showSystemResources" :size="11" />
+                    <ChevronRight v-else :size="11" />
+                    <span>Default / System ({{ systemServerResources.length }})</span>
+                  </button>
+                  <template v-if="showSystemResources">
+                    <div
+                      v-for="r in systemServerResources"
+                      :key="r.path"
+                      class="proj-res-group sys"
+                    >
+                      <div class="proj-res-row">
+                        <button
+                          type="button"
+                          class="proj-res-main"
+                          :title="r.path"
+                          @click="toggleResourceExpanded(r.path)"
+                        >
+                          <ChevronDown v-if="expandedResourcePaths.has(r.path)" :size="12" />
+                          <ChevronRight v-else :size="12" />
+                          <Package :size="12" />
+                          <span class="proj-res-name">{{ r.name }}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="proj-vis-btn"
+                          @click.stop="openResourceInStudio(r, 'visual')"
+                        >
+                          <Eye :size="11" />
+                        </button>
+                      </div>
+                      <div v-if="expandedResourcePaths.has(r.path)" class="proj-res-files">
+                        <button
+                          v-for="rf in filesForResource(r.path)"
+                          :key="rf.path"
+                          type="button"
+                          class="proj-file-btn"
+                          @click="openFileOrSyncStudio(rf.path)"
+                        >
+                          <FileCode2 :size="12" />
+                          <span class="proj-file-rel">{{ rf.relPath }}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </template>
                 </div>
-              </div>
-              <FileTreeNode
-                v-for="node in fileTree"
-                :key="node.path"
-                :node="node"
-                :active-path="activeTab?.path ?? null"
-                @open-file="handleOpenNode"
-                @create-in="startInlineCreate($event.dirPath, $event.kind)"
-                @delete-node="handleDeleteNode"
-                @context-menu="openExplorerContextMenu"
-              />
-              <div v-if="!scanning && fileTree.length === 0" class="side-empty">
-                This folder is empty. Use the New file button above, or start a new resource.
-              </div>
+              </template>
+
+              <!-- Raw Folder Tree -->
+              <template v-else>
+                <div v-if="scanning && fileTree.length === 0" class="tree-skeleton" role="status" aria-label="Loading your files">
+                  <div v-for="n in 9" :key="n" class="tree-skel-row" :style="{ paddingLeft: `${(n % 3) * 14 + 10}px` }">
+                    <span class="skeleton" style="width: 14px; height: 12px"></span>
+                    <span class="skeleton skeleton-line" :style="{ width: `${40 + ((n * 17) % 45)}%`, margin: 0 }"></span>
+                  </div>
+                </div>
+                <FileTreeNode
+                  v-for="node in fileTree"
+                  :key="node.path"
+                  :node="node"
+                  :active-path="activeTab?.path ?? null"
+                  @open-file="handleOpenNode"
+                  @create-in="startInlineCreate($event.dirPath, $event.kind)"
+                  @delete-node="handleDeleteNode"
+                  @context-menu="openExplorerContextMenu"
+                />
+                <div v-if="!scanning && fileTree.length === 0" class="side-empty">
+                  This folder is empty. Use the New file button above, or start a new resource.
+                </div>
+              </template>
             </div>
           </template>
 
@@ -4532,14 +4711,18 @@ onBeforeUnmount(() => {
             </div>
           </template>
 
-          <!-- Cross-Resource Event & Export Graph -->
+          <!-- Inspect: Events, Exports & Dependency Graph -->
           <template v-else-if="leftView === 'events'">
             <div class="side-head">
-              <span>Events and exports</span>
-              <span
-                class="muted mono"
-                :title="`${analysis?.events.length ?? 0} places in your code that use an event or export`"
-              >{{ analysis?.events.length ?? 0 }}</span>
+              <span>Inspect</span>
+              <button
+                type="button"
+                class="mini-btn-text"
+                title="Open visual resource dependency graph"
+                @click="openResourceGraphTab"
+              >
+                <Network :size="12" /> Graph
+              </button>
             </div>
             <div class="side-search">
               <input v-model="eventFilter" placeholder="Filter events and exports…" aria-label="Filter events and exports" />
@@ -4830,15 +5013,25 @@ onBeforeUnmount(() => {
                 <span>Show on Map</span>
                 <span class="crumb-count">{{ activeLuaSpatialCount }}</span>
               </button>
-              <button
-                v-if="activeFileResource"
-                class="crumb-pill"
-                :title="`Switch to Visual Studio for ${activeFileResource.name} (same resource, visual view)`"
-                @click="openActiveFileInStudio"
-              >
-                <Blocks :size="11" />
-                <span>Visual · {{ activeFileResource.name }}</span>
-              </button>
+              <div v-if="activeFileResource" class="medium-seg" role="group" aria-label="View mode">
+                <button type="button" class="active" title="Editing raw code">
+                  <Code2 :size="11" /> Code
+                </button>
+                <button
+                  type="button"
+                  :title="`View ${activeFileResource.name} visually alongside this file`"
+                  @click="openActiveFileInStudio('split')"
+                >
+                  <Columns2 :size="11" /> Split
+                </button>
+                <button
+                  type="button"
+                  :title="`Switch to visual view for ${activeFileResource.name}`"
+                  @click="openActiveFileInStudio('visual')"
+                >
+                  <Eye :size="11" /> Visual
+                </button>
+              </div>
               <button
                 class="crumb-pill"
                 :class="{ active: inlineEditOpen }"
@@ -5045,6 +5238,7 @@ onBeforeUnmount(() => {
             v-model:view-mode="studioView"
             :resources="analysis?.resources ?? []"
             :resource-files="studioResourceFiles"
+            :preferred-file-path="studioPreferredFile"
             :disk-revision="studioDiskRevision"
             :workspace-root="workspaceRoot"
             :saving="studioSaving"
@@ -5831,6 +6025,177 @@ onBeforeUnmount(() => {
   color: var(--warn);
 }
 .detected-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
+.proj-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: var(--code);
+  border: 1px solid var(--line);
+}
+.proj-seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.proj-seg button.active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--line2);
+}
+.proj-script-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.proj-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--text2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.proj-mode-btn:hover { border-color: var(--acc-border); color: var(--text); }
+.proj-res-list { display: flex; flex-direction: column; gap: 2px; }
+.proj-res-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px;
+  border-radius: 7px;
+}
+.proj-res-row:hover { background: var(--chip); }
+.proj-res-row.active { background: var(--acc-soft); }
+.proj-res-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  padding: 2px 0;
+}
+.proj-res-ico { color: var(--acc); flex-shrink: 0; }
+.proj-res-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11.5px; }
+.proj-vis-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--text2);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+.proj-res-row:hover .proj-vis-btn { opacity: 1; }
+.proj-vis-btn:hover { border-color: var(--acc-border); color: var(--acc); }
+.proj-res-files {
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-bottom: 4px;
+}
+.proj-file-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text2);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.proj-file-btn:hover { background: var(--chip); color: var(--text); }
+.proj-file-btn.active { background: var(--acc-soft); color: var(--acc); }
+.proj-file-rel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11px; }
+.proj-sys-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 8px;
+  padding: 5px 6px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+}
+.proj-sys-toggle:hover { color: var(--text); }
+.proj-res-group.sys { opacity: 0.75; }
+.mini-btn-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--text2);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mini-btn-text:hover { border-color: var(--acc-border); color: var(--text); }
+.medium-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--code);
+  border: 1px solid var(--line2);
+}
+.medium-seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.medium-seg button:hover { color: var(--text); }
+.medium-seg button.active { background: var(--surface); color: var(--text); box-shadow: inset 0 0 0 1px var(--line2); }
 
 .command-center {
   flex: 0 1 420px;

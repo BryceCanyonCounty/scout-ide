@@ -22,12 +22,10 @@ import {
 } from 'lucide-vue-next';
 import { flowStudioState } from '@/components/flow/flowModel';
 import CodeMirrorEditor from '@/components/editor/CodeMirrorEditor.vue';
-import FileTreeNode from '@/components/layout/FileTreeNode.vue';
 import {
   backend,
   friendlyError,
   type Diagnostic,
-  type FileNode,
   type RedLookupEntry,
   type ResourceInfo,
   type SymbolResolution,
@@ -55,6 +53,7 @@ const props = defineProps<{
   viewMode: StudioViewMode;
   resources: ResourceInfo[];
   resourceFiles?: Array<{ name: string; path: string; relPath: string; context: string }>;
+  preferredFilePath?: string | null;
   diskRevision?: number;
   workspaceRoot: string | null;
   saving?: boolean;
@@ -202,8 +201,7 @@ const code = computed(() => partCode(props.part));
 const codeLines = computed(() => code.value.code.split('\n'));
 const copied = ref(false);
 
-// Real editable file & legit FileTreeNode explorer backing Studio when working on an existing resource
-const resourceTree = ref<FileNode[]>([]);
+// Real editable CodeMirror file backing Studio Split / Code when working on an existing resource
 const activeDiskFilePath = ref<string>('');
 const activeDiskContent = ref<string>('');
 const activeDiskSavedContent = ref<string>('');
@@ -211,18 +209,6 @@ const diskDiagnostics = ref<Diagnostic[]>([]);
 const diskSymbols = ref<SymbolResolution[]>([]);
 const diskFileDirty = computed(() => activeDiskContent.value !== activeDiskSavedContent.value);
 let inspectTimer: number | null = null;
-
-async function refreshResourceTree() {
-  if (!resourcePath.value) {
-    resourceTree.value = [];
-    return;
-  }
-  try {
-    resourceTree.value = await backend.listDirectory(resourcePath.value, 3);
-  } catch {
-    resourceTree.value = [];
-  }
-}
 
 async function inspectActiveDiskFile(path: string, content: string) {
   if (!path || !path.toLowerCase().endsWith('.lua')) {
@@ -245,15 +231,6 @@ function scheduleInspectDiskFile() {
   inspectTimer = window.setTimeout(() => {
     void inspectActiveDiskFile(activeDiskFilePath.value, activeDiskContent.value);
   }, 220);
-}
-
-function openTreeFileInStudio(node: FileNode) {
-  if (node.is_dir) return;
-  activeDiskFilePath.value = node.path;
-  void loadDiskFileIntoPane(node.path);
-  if (props.viewMode === 'visual') {
-    emit('update:viewMode', 'split');
-  }
 }
 
 function pickBestDiskFileForPart(partId: ResourcePartId): string {
@@ -305,9 +282,12 @@ watch(activeDiskContent, () => {
 });
 
 watch(
-  [resourcePath, () => props.diskRevision],
-  () => {
-    void refreshResourceTree();
+  () => props.preferredFilePath,
+  (next) => {
+    if (next && props.resourceFiles?.some((f) => f.path === next)) {
+      activeDiskFilePath.value = next;
+      void loadDiskFileIntoPane(next);
+    }
   },
   { immediate: true }
 );
@@ -561,23 +541,6 @@ function openAsFiles() {
           </span>
           <span v-if="partCounts[p.id] !== null" class="st-count">{{ partCounts[p.id] }}</span>
         </button>
-
-        <div v-if="resourceTree.length" class="st-files-sec">
-          <div class="st-parts-label">Explorer <span>({{ resourceFiles?.length ?? resourceTree.length }})</span></div>
-          <div class="st-tree-wrap">
-            <FileTreeNode
-              v-for="node in resourceTree"
-              :key="node.path"
-              :node="node"
-              :active-path="activeDiskFilePath"
-              :depth="0"
-              @open-file="openTreeFileInStudio"
-              @create-in="() => {}"
-              @delete-node="() => {}"
-              @context-menu="() => {}"
-            />
-          </div>
-        </div>
 
         <div class="st-flow-note">
           <div class="st-note-row">
