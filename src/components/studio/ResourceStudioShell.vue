@@ -16,7 +16,9 @@ import {
   Columns2,
   Code2,
   Package,
+  Layers,
   ChevronDown,
+  ChevronRight,
   Plus,
   Save,
 } from 'lucide-vue-next';
@@ -54,6 +56,7 @@ const props = defineProps<{
   resources: ResourceInfo[];
   resourceFiles?: Array<{ name: string; path: string; relPath: string; context: string }>;
   preferredFilePath?: string | null;
+  allResourcesMode?: boolean;
   diskRevision?: number;
   workspaceRoot: string | null;
   saving?: boolean;
@@ -73,16 +76,53 @@ const emit = defineEmits<{
   (e: 'open-disk-file', path: string): void;
   (e: 'save-disk-file', payload: { path: string; content: string }): void;
   (e: 'select-symbol', entry: RedLookupEntry): void;
-  (e: 'load-server-map'): void;
+  (e: 'select-all-resources'): void;
   (e: 'bind', resource: ResourceInfo): void;
   (e: 'save'): void;
 }>();
 
 const menuOpen = ref(false);
+const showSystemRes = ref(false);
 const draftName = ref('');
 const draftError = ref<string | null>(null);
 const switchBtn = ref<HTMLButtonElement | null>(null);
 const menuEl = ref<HTMLElement | null>(null);
+
+const SYSTEM_RES = new Set([
+  'mapmanager',
+  'spawnmanager',
+  'basic-gamemode',
+  'redm-map-one',
+  'chat',
+  'chat-theme-example',
+  'chat-theme-gtao',
+  'hardcap',
+  'sessionmanager',
+  'sessionmanager-rdr3',
+  'playernames',
+  'player-data',
+  'baseevents',
+  'rconlog',
+  'runcode',
+  'fivem',
+  'fivem-map-hipster',
+  'fivem-map-skater',
+  'example-loadscreen',
+  'scout-hmr',
+  'scout_e2e',
+]);
+
+const customResources = computed(() =>
+  props.resources.filter((r) => !SYSTEM_RES.has(r.name.toLowerCase()))
+);
+const systemResources = computed(() =>
+  props.resources.filter((r) => SYSTEM_RES.has(r.name.toLowerCase()))
+);
+
+function pickAllResources() {
+  closeMenu(true);
+  emit('select-all-resources');
+}
 
 async function createDraft() {
   const name = draftName.value.trim();
@@ -376,34 +416,76 @@ function openAsFiles() {
             :aria-expanded="menuOpen"
             @click="menuOpen = !menuOpen"
           >
-            <span class="res-ico"><Package :size="16" aria-hidden="true" /></span>
+            <span class="res-ico">
+              <Layers v-if="allResourcesMode" :size="16" aria-hidden="true" />
+              <Package v-else :size="16" aria-hidden="true" />
+            </span>
             <span class="res-text">
-              <strong class="res-name">{{ resourceName || 'untitled_resource' }}</strong>
-              <small class="res-path">{{ resourcePath ? shortPath(resourcePath) : 'Not saved yet' }}</small>
+              <strong class="res-name">{{ allResourcesMode ? 'All Resources' : resourceName || 'untitled_resource' }}</strong>
+              <small class="res-path">{{ allResourcesMode ? `${customResources.length || resources.length} scripts in server` : resourcePath ? shortPath(resourcePath) : 'Not saved yet' }}</small>
             </span>
             <ChevronDown :size="14" class="res-chev" aria-hidden="true" />
           </button>
           <Transition name="res-pop">
             <div v-if="menuOpen" ref="menuEl" class="res-menu" role="dialog" aria-label="Choose a resource">
-              <div class="res-sec">Edit a resource in this folder</div>
+              <template v-if="resources.length > 1">
+                <button
+                  type="button"
+                  class="res-item all-item"
+                  :class="{ current: allResourcesMode }"
+                  @click="pickAllResources"
+                >
+                  <Layers :size="13" aria-hidden="true" />
+                  <span class="res-item-name">All Resources (Server)</span>
+                  <span class="res-item-cat">{{ customResources.length || resources.length }} scripts</span>
+                  <Check v-if="allResourcesMode" :size="13" class="res-check" aria-hidden="true" />
+                </button>
+              </template>
+              <div class="res-sec">Your scripts</div>
               <div v-if="!workspaceRoot" class="res-empty">Open your server folder to edit the resources in it.</div>
               <div v-else-if="!resources.length" class="res-empty">No resources in this folder yet.</div>
               <div v-else class="res-list">
                 <button
-                  v-for="r in resources"
+                  v-for="r in customResources"
                   :key="r.path"
                   type="button"
                   class="res-item"
-                  :class="{ current: r.path === resourcePath }"
+                  :class="{ current: !allResourcesMode && r.path === resourcePath }"
                   :title="r.path"
-                  :aria-current="r.path === resourcePath ? 'true' : undefined"
+                  :aria-current="!allResourcesMode && r.path === resourcePath ? 'true' : undefined"
                   @click="pickResource(r)"
                 >
                   <Package :size="13" aria-hidden="true" />
                   <span class="res-item-name">{{ r.name }}</span>
                   <span v-if="r.category" class="res-item-cat">{{ r.category }}</span>
-                  <Check v-if="r.path === resourcePath" :size="13" class="res-check" aria-hidden="true" />
+                  <Check v-if="!allResourcesMode && r.path === resourcePath" :size="13" class="res-check" aria-hidden="true" />
                 </button>
+                <template v-if="systemResources.length">
+                  <button
+                    type="button"
+                    class="res-sys-toggle"
+                    @click="showSystemRes = !showSystemRes"
+                  >
+                    <ChevronDown v-if="showSystemRes" :size="11" />
+                    <ChevronRight v-else :size="11" />
+                    <span>Default / System ({{ systemResources.length }})</span>
+                  </button>
+                  <template v-if="showSystemRes">
+                    <button
+                      v-for="r in systemResources"
+                      :key="r.path"
+                      type="button"
+                      class="res-item sys"
+                      :class="{ current: !allResourcesMode && r.path === resourcePath }"
+                      :title="r.path"
+                      @click="pickResource(r)"
+                    >
+                      <Package :size="12" aria-hidden="true" />
+                      <span class="res-item-name">{{ r.name }}</span>
+                      <Check v-if="!allResourcesMode && r.path === resourcePath" :size="13" class="res-check" aria-hidden="true" />
+                    </button>
+                  </template>
+                </template>
               </div>
               <div class="res-sec">Or start something new</div>
               <form class="res-new" @submit.prevent="createDraft">
@@ -485,15 +567,6 @@ function openAsFiles() {
       </div>
 
       <div class="st-actions">
-        <button
-          v-if="part === 'map' && resources.length > 1"
-          type="button"
-          class="st-btn"
-          title="Plot blips and zones from every script in your open server"
-          @click="emit('load-server-map')"
-        >
-          <MapPin :size="13" aria-hidden="true" /> All Server Scripts
-        </button>
         <button type="button" class="st-btn ai" title="Ask Scout to work on this part" @click="emit('ask-scout', part)">
           <Sparkles :size="13" aria-hidden="true" /> Ask Scout
         </button>
@@ -787,7 +860,25 @@ function openAsFiles() {
   color: var(--muted);
 }
 .res-empty { padding: 6px 8px 8px; font-size: 11.5px; color: var(--muted); }
-.res-list { max-height: 240px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+.res-list { max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+.res-item.all-item { margin-bottom: 4px; border: 1px solid var(--line2); background: var(--subtle); font-weight: 600; }
+.res-item.sys { opacity: 0.72; }
+.res-sys-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+}
+.res-sys-toggle:hover { color: var(--text); }
 .res-item {
   display: flex;
   align-items: center;

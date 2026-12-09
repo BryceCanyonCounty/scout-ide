@@ -1778,6 +1778,22 @@ const projectView = ref<'resources' | 'files'>('resources');
 const expandedResourcePaths = ref<Set<string>>(new Set());
 const showSystemResources = ref(false);
 const studioPreferredFile = ref<string | null>(null);
+const studioAllResources = ref(false);
+let sidebarBeforeVisual: boolean | null = null;
+
+const inVisualStudio = computed(
+  () => activeTab.value?.kind === 'studio' && studioView.value === 'visual'
+);
+
+watch(inVisualStudio, (entering) => {
+  if (entering) {
+    sidebarBeforeVisual = leftSidebarOpen.value;
+    leftSidebarOpen.value = false;
+  } else if (sidebarBeforeVisual !== null) {
+    leftSidebarOpen.value = sidebarBeforeVisual;
+    sidebarBeforeVisual = null;
+  }
+});
 
 const customServerResources = computed(() =>
   (analysis.value?.resources ?? []).filter((r) => !SYSTEM_RESOURCE_NAMES.has(r.name.toLowerCase()))
@@ -1820,11 +1836,18 @@ function openFileOrSyncStudio(filePath: string) {
 }
 
 function openResourceInStudio(r: ResourceInfo, mode: StudioViewMode = 'visual') {
+  studioAllResources.value = false;
   if (resourcePath.value !== r.path) {
     void bindStudioResource(r, true);
   }
   studioView.value = mode;
   openStudio();
+}
+
+async function selectAllResourcesInStudio() {
+  studioAllResources.value = true;
+  studioPart.value = 'map';
+  await loadAllServerMapFeatures();
 }
 
 function openActiveFileInStudio(mode: StudioViewMode = 'visual') {
@@ -4099,24 +4122,6 @@ onBeforeUnmount(() => {
 
       <div class="tb-right" data-tauri-drag-region>
         <button
-          class="tb-srv-btn"
-          :class="{ running: hmrStatus?.fxserver_running }"
-          :title="hmrStatus?.fxserver_running ? 'Stop local FXServer' : 'Start local FXServer'"
-          @click="toggleFxServer(); bottomPanelOpen = true; bottomTab = 'hmr'"
-        >
-          <Square v-if="hmrStatus?.fxserver_running" :size="11" />
-          <Server v-else :size="12" />
-          <span>{{ hmrStatus?.fxserver_running ? 'Stop Server' : 'Server' }}</span>
-        </button>
-        <button
-          class="tb-srv-btn"
-          title="Launch RedM client on your desktop"
-          @click="launchRedmClient"
-        >
-          <MonitorPlay :size="12" />
-          <span>RedM</span>
-        </button>
-        <button
           class="run-btn"
           :class="{ busy: simulating }"
           :disabled="simulating || !canSimulateActive"
@@ -4218,11 +4223,11 @@ onBeforeUnmount(() => {
              Every destination has a word under it; one icon means one thing across the whole app. -->
         <nav class="rail" aria-label="Main navigation">
           <button
-            :class="{ active: leftSidebarOpen && leftView === 'explorer' }"
+            :class="{ active: leftSidebarOpen && leftView === 'explorer' && !inVisualStudio }"
             aria-label="Project"
-            :aria-pressed="leftSidebarOpen && leftView === 'explorer'"
-            title="Project: your resources and files"
-            @click="selectLeftRailView('explorer')"
+            :aria-pressed="leftSidebarOpen && leftView === 'explorer' && !inVisualStudio"
+            :title="inVisualStudio ? 'Switch to Code/Split to browse Project files' : 'Project: your resources and files'"
+            @click="inVisualStudio ? (studioView = 'split', selectLeftRailView('explorer')) : selectLeftRailView('explorer')"
           >
             <Files :size="18" />
             <span class="rail-label">Project</span>
@@ -4271,7 +4276,7 @@ onBeforeUnmount(() => {
         </nav>
 
         <!-- Fixed min-width: while the panel animates open, content is clipped instead of re-wrapping word by word -->
-        <div v-if="leftSidebarOpen" class="side-panel" :style="{ minWidth: `${sidebarWidth - 45}px` }">
+        <div v-if="leftSidebarOpen && !inVisualStudio" class="side-panel" :style="{ minWidth: `${sidebarWidth - 45}px` }">
           <!-- Unified Project View (Resources + Files) -->
           <template v-if="leftView === 'explorer'">
             <div class="side-head">
@@ -5239,6 +5244,7 @@ onBeforeUnmount(() => {
             :resources="analysis?.resources ?? []"
             :resource-files="studioResourceFiles"
             :preferred-file-path="studioPreferredFile"
+            :all-resources-mode="studioAllResources"
             :disk-revision="studioDiskRevision"
             :workspace-root="workspaceRoot"
             :saving="studioSaving"
@@ -5248,8 +5254,8 @@ onBeforeUnmount(() => {
             @open-disk-file="openFileByPath($event)"
             @save-disk-file="handleSaveStudioDiskFile"
             @select-symbol="selectedEntry = $event; rightTab = 'inspector'; rightDockOpen = true"
-            @load-server-map="loadAllServerMapFeatures"
-            @bind="bindStudioResource($event)"
+            @select-all-resources="selectAllResourcesInStudio"
+            @bind="studioAllResources = false; bindStudioResource($event)"
             @save="saveStudioResource"
           >
             <ResourceAssemblerTab
@@ -5701,6 +5707,35 @@ onBeforeUnmount(() => {
           <AlertTriangle :size="11" class="status-gap" /> {{ warnCount }}
         </button>
         <span v-if="activeFileTypeLabel" class="muted">{{ activeFileTypeLabel }}</span>
+        <!-- Persistent Server / RedM / Console controls whenever a server or linked script is open -->
+        <template v-if="effectiveServerRoot">
+          <button
+            type="button"
+            class="status-btn"
+            :class="{ ok: hmrStatus?.fxserver_running }"
+            :title="hmrStatus?.fxserver_running ? 'Stop local FXServer' : 'Start local FXServer'"
+            @click="toggleFxServer(); bottomPanelOpen = true; bottomTab = 'hmr'"
+          >
+            <span class="status-dot" :class="{ on: hmrStatus?.fxserver_running }"></span>
+            {{ hmrStatus?.fxserver_running ? 'Server Running' : 'Start Server' }}
+          </button>
+          <button
+            type="button"
+            class="status-btn"
+            title="Launch RedM client on your desktop"
+            @click="launchRedmClient"
+          >
+            <MonitorPlay :size="11" /> RedM
+          </button>
+          <button
+            type="button"
+            class="status-btn"
+            title="Toggle Server Console logs"
+            @click="bottomPanelOpen = bottomTab === 'hmr' ? !bottomPanelOpen : true; bottomTab = 'hmr'"
+          >
+            <Terminal :size="11" /> Console
+          </button>
+        </template>
         <!-- Shown once the Live Reload helper is on the server: before that there is nothing to connect to. -->
         <span
           v-if="hmrStatus && hmrInstalled"
