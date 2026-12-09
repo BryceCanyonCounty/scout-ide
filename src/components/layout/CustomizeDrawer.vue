@@ -27,7 +27,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
 const syncing = ref(false);
 const generatingStubs = ref(false);
-const customDataDir = ref(props.stats?.source_dir ?? 'C:\\Users\\blood\\Development\\redlookup\\public\\data');
+const customDataDir = ref(props.stats?.source_dir ?? '');
 
 async function resyncDb() {
   syncing.value = true;

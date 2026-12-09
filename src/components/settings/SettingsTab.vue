@@ -79,7 +79,7 @@ watch(
 const showKey = ref(false);
 const syncing = ref(false);
 const generatingStubs = ref(false);
-const customDataDir = ref(props.stats?.source_dir ?? 'C:\\Users\\blood\\Development\\redlookup\\public\\data');
+const customDataDir = ref(props.stats?.source_dir ?? '');
 
 // Memory form
 const memFilter = ref('');
