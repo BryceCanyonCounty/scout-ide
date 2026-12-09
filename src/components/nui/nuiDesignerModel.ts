@@ -1,0 +1,862 @@
+import { reactive, ref } from 'vue';
+
+export type NuiWidgetType =
+  | 'panel'
+  | 'heading'
+  | 'text'
+  | 'button'
+  | 'progress'
+  | 'input'
+  | 'badge'
+  | 'divider';
+
+export type NuiFontChoice = 'serif' | 'slab' | 'sans' | 'mono';
+
+export interface NuiWidget {
+  id: string;
+  type: NuiWidgetType;
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  z: number;
+  text: string;
+  placeholder?: string;
+  font: NuiFontChoice;
+  fontSize: number;
+  fontWeight: '400' | '600' | '700';
+  textAlign: 'left' | 'center' | 'right';
+  color: string;
+  bg: string;
+  borderColor: string;
+  borderWidth: number;
+  radius: number;
+  opacity: number;
+  shadow: 'none' | 'soft' | 'frontier';
+  // RedM NUI Data & Callback Wiring
+  callbackName?: string;
+  callbackPayload?: string;
+  dataBindKey?: string;
+  progressValue?: number;
+  accentColor?: string;
+  groupId?: string;
+}
+
+export interface NuiDesignDoc {
+  canvasWidth: number;
+  canvasHeight: number;
+  widgets: NuiWidget[];
+}
+
+export interface NuiTemplate {
+  id: string;
+  label: string;
+  desc: string;
+  build: () => NuiWidget[];
+}
+
+let seq = 100;
+export function nextWidgetId(prefix = 'el'): string {
+  seq += 1;
+  return `${prefix}_${seq}_${Math.random().toString(36).slice(2, 5)}`;
+}
+
+export function createDefaultWidget(type: NuiWidgetType, x = 80, y = 80, z = 10): NuiWidget {
+  const base: NuiWidget = {
+    id: nextWidgetId(type),
+    type,
+    name: type.charAt(0).toUpperCase() + type.slice(1),
+    x,
+    y,
+    w: 220,
+    h: 44,
+    z,
+    text: 'Label',
+    font: 'sans',
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'left',
+    color: '#ede8e1',
+    bg: 'rgba(24, 22, 20, 0.92)',
+    borderColor: '#3a3631',
+    borderWidth: 1,
+    radius: 8,
+    opacity: 1,
+    shadow: 'none',
+  };
+
+  switch (type) {
+    case 'panel':
+      return {
+        ...base,
+        name: 'Frontier Panel',
+        w: 340,
+        h: 300,
+        z: 1,
+        text: '',
+        bg: 'rgba(18, 17, 16, 0.94)',
+        borderColor: 'rgba(231, 107, 107, 0.48)',
+        radius: 12,
+        shadow: 'frontier',
+      };
+    case 'heading':
+      return {
+        ...base,
+        name: 'Title Heading',
+        w: 240,
+        h: 34,
+        text: 'Valentine Outfitter',
+        font: 'serif',
+        fontSize: 20,
+        fontWeight: '700',
+        color: '#e76b6b',
+        bg: 'transparent',
+        borderWidth: 0,
+        dataBindKey: 'title',
+      };
+    case 'text':
+      return {
+        ...base,
+        name: 'Body Text',
+        w: 260,
+        h: 28,
+        text: 'Select supplies for your frontier journey.',
+        font: 'sans',
+        fontSize: 12,
+        fontWeight: '400',
+        color: '#b8b2a8',
+        bg: 'transparent',
+        borderWidth: 0,
+      };
+    case 'button':
+      return {
+        ...base,
+        name: 'Action Button',
+        w: 296,
+        h: 42,
+        text: 'Purchase Item · $25',
+        font: 'serif',
+        fontSize: 14,
+        fontWeight: '600',
+        textAlign: 'center',
+        color: '#ede8e1',
+        bg: '#1f1d1b',
+        borderColor: 'rgba(231, 107, 107, 0.42)',
+        radius: 8,
+        callbackName: 'selectItem',
+        callbackPayload: '{"item":"supplies","price":25}',
+      };
+    case 'progress':
+      return {
+        ...base,
+        name: 'Health Bar',
+        w: 220,
+        h: 24,
+        text: 'Health',
+        font: 'mono',
+        fontSize: 11,
+        color: '#ede8e1',
+        bg: 'rgba(18, 17, 16, 0.88)',
+        borderColor: '#3a3631',
+        radius: 999,
+        progressValue: 82,
+        accentColor: '#e76b6b',
+        dataBindKey: 'health',
+      };
+    case 'input':
+      return {
+        ...base,
+        name: 'Quantity Input',
+        w: 220,
+        h: 38,
+        text: '',
+        placeholder: 'Enter amount…',
+        font: 'mono',
+        fontSize: 13,
+        fontWeight: '400',
+        color: '#ede8e1',
+        bg: '#121110',
+        borderColor: '#3a3631',
+        radius: 7,
+        dataBindKey: 'amount',
+      };
+    case 'badge':
+      return {
+        ...base,
+        name: 'Wallet Badge',
+        w: 96,
+        h: 28,
+        text: '$250.50',
+        font: 'mono',
+        fontSize: 12,
+        fontWeight: '700',
+        textAlign: 'center',
+        color: '#e0a44a',
+        bg: 'rgba(224, 164, 74, 0.14)',
+        borderColor: 'rgba(224, 164, 74, 0.42)',
+        radius: 999,
+        dataBindKey: 'cash',
+      };
+    case 'divider':
+      return {
+        ...base,
+        name: 'Divider Line',
+        w: 300,
+        h: 2,
+        text: '',
+        bg: '#2e2b27',
+        borderWidth: 0,
+        radius: 2,
+      };
+  }
+}
+
+export const NUI_TEMPLATES: NuiTemplate[] = [
+  {
+    id: 'saloon-shop',
+    label: 'Saloon & Outfitter',
+    desc: 'Classic RedM shop menu with wallet badge & item buttons',
+    build: () => [
+      {
+        ...createDefaultWidget('panel', 40, 44, 1),
+        name: 'Shop Window',
+        w: 356,
+        h: 350,
+      },
+      {
+        ...createDefaultWidget('heading', 60, 62, 2),
+        name: 'Shop Title',
+        w: 220,
+        h: 32,
+        text: 'Valentine Outfitter',
+        dataBindKey: 'title',
+      },
+      {
+        ...createDefaultWidget('badge', 284, 64, 3),
+        name: 'Wallet Cash',
+        w: 92,
+        h: 28,
+        text: '$250.50',
+        dataBindKey: 'cash',
+      },
+      {
+        ...createDefaultWidget('divider', 60, 104, 4),
+        w: 316,
+      },
+      {
+        ...createDefaultWidget('text', 60, 114, 5),
+        name: 'Subtitle',
+        w: 316,
+        h: 22,
+        text: 'Hand-picked frontier gear for riders & bounty hunters.',
+      },
+      {
+        ...createDefaultWidget('button', 60, 148, 6),
+        name: 'Buy Saddlebag',
+        w: 316,
+        h: 44,
+        text: 'Arabian Saddlebag  ·  $45',
+        callbackName: 'selectItem',
+        callbackPayload: '{"index":1,"name":"Arabian Saddlebag","price":45}',
+      },
+      {
+        ...createDefaultWidget('button', 60, 202, 7),
+        name: 'Buy Stew Pot',
+        w: 316,
+        h: 44,
+        text: 'Camp Stew Pot  ·  $25',
+        callbackName: 'selectItem',
+        callbackPayload: '{"index":2,"name":"Camp Stew Pot","price":25}',
+      },
+      {
+        ...createDefaultWidget('button', 60, 256, 8),
+        name: 'Buy Lantern Oil',
+        w: 316,
+        h: 44,
+        text: 'Lantern Oil  ·  $8',
+        callbackName: 'selectItem',
+        callbackPayload: '{"index":3,"name":"Lantern Oil","price":8}',
+      },
+      {
+        ...createDefaultWidget('button', 256, 326, 9),
+        name: 'Close Button',
+        w: 120,
+        h: 34,
+        text: 'Close (ESC)',
+        font: 'sans',
+        fontSize: 12,
+        bg: '#26231f',
+        borderColor: '#3a3631',
+        callbackName: 'close',
+        callbackPayload: '{"reason":"user"}',
+      },
+    ],
+  },
+  {
+    id: 'frontier-hud',
+    label: 'Frontier Player HUD',
+    desc: 'Clean corner vitals, stamina, cash & gold overlay',
+    build: () => [
+      {
+        ...createDefaultWidget('panel', 32, 310, 1),
+        name: 'HUD Container',
+        w: 280,
+        h: 138,
+        radius: 14,
+        borderColor: 'rgba(224, 164, 74, 0.35)',
+      },
+      {
+        ...createDefaultWidget('badge', 48, 326, 2),
+        name: 'Cash Pill',
+        w: 112,
+        h: 26,
+        text: '$412.75',
+        dataBindKey: 'cash',
+        color: '#9fd8ae',
+        bg: 'rgba(111, 185, 138, 0.14)',
+        borderColor: 'rgba(111, 185, 138, 0.42)',
+      },
+      {
+        ...createDefaultWidget('badge', 170, 326, 3),
+        name: 'Gold Pill',
+        w: 124,
+        h: 26,
+        text: '4.50 Gold',
+        dataBindKey: 'gold',
+      },
+      {
+        ...createDefaultWidget('progress', 48, 366, 4),
+        name: 'Health Bar',
+        w: 246,
+        h: 22,
+        text: 'Health',
+        progressValue: 92,
+        accentColor: '#e76b6b',
+        dataBindKey: 'health',
+      },
+      {
+        ...createDefaultWidget('progress', 48, 398, 5),
+        name: 'Stamina Bar',
+        w: 246,
+        h: 22,
+        text: 'Stamina',
+        progressValue: 76,
+        accentColor: '#e0a44a',
+        dataBindKey: 'stamina',
+      },
+    ],
+  },
+  {
+    id: 'bounty-modal',
+    label: 'Bounty Board Modal',
+    desc: 'Centered Western confirmation card with input & accept',
+    build: () => [
+      {
+        ...createDefaultWidget('panel', 210, 80, 1),
+        name: 'Bounty Poster',
+        w: 380,
+        h: 290,
+        bg: 'rgba(24, 20, 17, 0.96)',
+        borderColor: 'rgba(224, 164, 74, 0.55)',
+      },
+      {
+        ...createDefaultWidget('heading', 230, 98, 2),
+        name: 'Wanted Header',
+        w: 340,
+        h: 34,
+        text: 'WANTED: DEAD OR ALIVE',
+        font: 'slab',
+        fontSize: 19,
+        textAlign: 'center',
+        color: '#e0a44a',
+        dataBindKey: 'title',
+      },
+      {
+        ...createDefaultWidget('divider', 230, 140, 3),
+        w: 340,
+      },
+      {
+        ...createDefaultWidget('text', 230, 152, 4),
+        name: 'Bounty Details',
+        w: 340,
+        h: 44,
+        text: 'Reward: $125.00 · Last seen near Cumberland Falls. Enter posse name to claim contract.',
+        textAlign: 'center',
+      },
+      {
+        ...createDefaultWidget('input', 230, 206, 5),
+        name: 'Posse Input',
+        w: 340,
+        h: 40,
+        placeholder: 'Posse or Hunter Name…',
+        dataBindKey: 'posseName',
+      },
+      {
+        ...createDefaultWidget('button', 230, 268, 6),
+        name: 'Decline Button',
+        w: 162,
+        h: 42,
+        text: 'Walk Away',
+        font: 'sans',
+        bg: '#24211e',
+        borderColor: '#3a3631',
+        callbackName: 'close',
+        callbackPayload: '{"accepted":false}',
+      },
+      {
+        ...createDefaultWidget('button', 408, 268, 7),
+        name: 'Accept Button',
+        w: 162,
+        h: 42,
+        text: 'Take Contract',
+        color: '#1a0f0f',
+        bg: '#e76b6b',
+        borderColor: '#e76b6b',
+        callbackName: 'acceptBounty',
+        callbackPayload: '{"bountyId":"cumberland_01"}',
+      },
+    ],
+  },
+  {
+    id: 'blank',
+    label: 'Blank Canvas',
+    desc: 'Start from scratch with an empty RedM stage',
+    build: () => [],
+  },
+];
+
+function fontStack(font: NuiFontChoice): string {
+  switch (font) {
+    case 'serif':
+      return "Georgia, 'Times New Roman', serif";
+    case 'slab':
+      return "'Alfa Slab One', Georgia, serif";
+    case 'mono':
+      return "'JetBrains Mono', ui-monospace, Consolas, monospace";
+    default:
+      return "Inter, system-ui, -apple-system, sans-serif";
+  }
+}
+
+function shadowCss(s: NuiWidget['shadow']): string {
+  if (s === 'soft') return '0 12px 32px rgba(0, 0, 0, 0.45)';
+  if (s === 'frontier') return '0 24px 60px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06)';
+  return 'none';
+}
+
+function escHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Compiles the Visual Designer canvas into standalone, zero-dependency RedM NUI HTML/CSS/JS
+ * with automatic `SendNUIMessage` data binding, `RegisterNUICallback` fetch wiring, and ESC close.
+ */
+export function compileVisualNuiHtml(widgets: NuiWidget[], resourceName: string): string {
+  const safeRes = resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_nui';
+  const sorted = [...widgets].sort((a, b) => a.z - b.z);
+
+  const elementsHtml = sorted
+    .map((w) => {
+      const style = [
+        `position:absolute`,
+        `left:${Math.round(w.x)}px`,
+        `top:${Math.round(w.y)}px`,
+        `width:${Math.round(w.w)}px`,
+        `height:${Math.round(w.h)}px`,
+        `z-index:${w.z}`,
+        `opacity:${w.opacity}`,
+        `background:${w.bg}`,
+        `color:${w.color}`,
+        `font-family:${fontStack(w.font)}`,
+        `font-size:${w.fontSize}px`,
+        `font-weight:${w.fontWeight}`,
+        `text-align:${w.textAlign}`,
+        `border:${w.borderWidth}px solid ${w.borderColor}`,
+        `border-radius:${w.radius}px`,
+        `box-shadow:${shadowCss(w.shadow)}`,
+      ].join(';');
+
+      const bindAttr = w.dataBindKey ? ` data-bind="${escHtml(w.dataBindKey)}"` : '';
+
+      if (w.type === 'panel') {
+        return `    <div id="${w.id}" class="nui-el nui-panel" style="${style}"></div>`;
+      }
+      if (w.type === 'divider') {
+        return `    <div id="${w.id}" class="nui-el nui-divider" style="${style}"></div>`;
+      }
+      if (w.type === 'heading' || w.type === 'text') {
+        return `    <div id="${w.id}" class="nui-el nui-text" style="${style};display:flex;align-items:center;justify-content:${
+          w.textAlign === 'center' ? 'center' : w.textAlign === 'right' ? 'flex-end' : 'flex-start'
+        };padding:0 4px;"${bindAttr}>${escHtml(w.text)}</div>`;
+      }
+      if (w.type === 'badge') {
+        return `    <div id="${w.id}" class="nui-el nui-badge" style="${style};display:flex;align-items:center;justify-content:center;padding:0 10px;"${bindAttr}>${escHtml(w.text)}</div>`;
+      }
+      if (w.type === 'button') {
+        const cb = escHtml(w.callbackName || 'action');
+        const payload = escHtml(w.callbackPayload || '{}');
+        return `    <button id="${w.id}" class="nui-el nui-btn" style="${style}" data-cb="${cb}" data-payload="${payload}"${bindAttr}>${escHtml(w.text)}</button>`;
+      }
+      if (w.type === 'input') {
+        return `    <input id="${w.id}" class="nui-el nui-input" style="${style};padding:0 12px;outline:none;" placeholder="${escHtml(
+          w.placeholder || ''
+        )}" value="${escHtml(w.text)}"${bindAttr} />`;
+      }
+      // progress bar
+      const pct = Math.max(0, Math.min(100, w.progressValue ?? 75));
+      const fill = w.accentColor || '#e76b6b';
+      return `    <div id="${w.id}" class="nui-el nui-progress" style="${style};overflow:hidden;position:absolute;"${bindAttr}>
+      <div class="nui-progress-fill" style="width:${pct}%;background:${fill};"></div>
+      <span class="nui-progress-label">${escHtml(w.text)} · ${pct}%</span>
+    </div>`;
+    })
+    .join('\n');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${escHtml(safeRes)} — RedM NUI</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+    user-select: none;
+  }
+  #nui-root {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    transition: opacity 160ms ease, transform 160ms ease;
+  }
+  .nui-btn {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 14px;
+    transition: filter 120ms ease, transform 100ms ease;
+  }
+  .nui-btn:hover { filter: brightness(1.12); }
+  .nui-btn:active { transform: scale(0.985); }
+  .nui-input:focus { border-color: #e76b6b !important; }
+  .nui-progress {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .nui-progress-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    transition: width 220ms ease;
+    opacity: 0.85;
+  }
+  .nui-progress-label {
+    position: relative;
+    z-index: 2;
+    font-size: 11px;
+    font-weight: 600;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.75);
+  }
+  #nui-toast {
+    position: fixed;
+    top: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(24, 38, 28, 0.94);
+    border: 1px solid #4e8c61;
+    color: #9fd8ae;
+    font-family: Inter, system-ui, sans-serif;
+    font-size: 12px;
+    display: none;
+    z-index: 9999;
+  }
+</style>
+</head>
+<body>
+  <div id="nui-toast"></div>
+  <div id="nui-root">
+${elementsHtml}
+  </div>
+
+  <script>
+    const resourceName = typeof GetParentResourceName === 'function' ? GetParentResourceName() : '${safeRes}';
+    const rootEl = document.getElementById('nui-root');
+    const toastEl = document.getElementById('nui-toast');
+    let toastTimer = null;
+
+    function showToast(msg) {
+      if (!msg) return;
+      toastEl.textContent = msg;
+      toastEl.style.display = 'block';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, 2400);
+    }
+
+    function collectInputs() {
+      const values = {};
+      document.querySelectorAll('.nui-input[data-bind]').forEach((el) => {
+        values[el.dataset.bind] = el.value;
+      });
+      return values;
+    }
+
+    function applyDataBindings(data) {
+      if (!data || typeof data !== 'object') return;
+      if (data.message) showToast(data.message);
+      document.querySelectorAll('[data-bind]').forEach((el) => {
+        const key = el.dataset.bind;
+        if (!(key in data)) return;
+        const val = data[key];
+        if (el.classList.contains('nui-progress')) {
+          const pct = Math.max(0, Math.min(100, Number(val) || 0));
+          const fill = el.querySelector('.nui-progress-fill');
+          const lbl = el.querySelector('.nui-progress-label');
+          if (fill) fill.style.width = pct + '%';
+          if (lbl) lbl.textContent = (lbl.textContent.split('·')[0] || key).trim() + ' · ' + pct + '%';
+        } else if (el.tagName === 'INPUT') {
+          el.value = String(val);
+        } else if (key === 'cash' && typeof val === 'number') {
+          el.textContent = '$' + val.toFixed(2);
+        } else if (key === 'gold' && typeof val === 'number') {
+          el.textContent = val.toFixed(2) + ' Gold';
+        } else {
+          el.textContent = String(val);
+        }
+      });
+    }
+
+    document.querySelectorAll('.nui-btn[data-cb]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cb = btn.dataset.cb || 'action';
+        let payload = {};
+        try { payload = JSON.parse(btn.dataset.payload || '{}'); } catch {}
+        Object.assign(payload, collectInputs());
+        const res = await fetch('https://' + resourceName + '/' + cb, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const resp = await res.json().catch(() => ({}));
+        applyDataBindings(resp);
+      });
+    });
+
+    window.addEventListener('message', (ev) => {
+      const data = ev.data || {};
+      if (data.action === 'close') {
+        rootEl.style.opacity = '0.18';
+        rootEl.style.transform = 'scale(0.98)';
+        return;
+      }
+      rootEl.style.opacity = '1';
+      rootEl.style.transform = 'scale(1)';
+      applyDataBindings(data);
+    });
+
+    window.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        fetch('https://' + resourceName + '/close', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'escape' }),
+        });
+        rootEl.style.opacity = '0.18';
+      }
+    });
+  <\/script>
+</body>
+</html>
+`;
+}
+
+/**
+ * Generates a clean, HMR-safe RedM Lua 5.4 client bridge matching every callback & data binding
+ * configured on the Visual NUI Designer canvas.
+ */
+export function compileVisualNuiLuaBridge(widgets: NuiWidget[], resourceName: string): string {
+  const safeRes = resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_nui';
+  const callbacks = Array.from(
+    new Set(
+      widgets
+        .filter((w) => w.type === 'button' && w.callbackName)
+        .map((w) => w.callbackName!.trim())
+        .filter(Boolean)
+    )
+  );
+  if (!callbacks.includes('close')) callbacks.push('close');
+
+  const bindings = Array.from(
+    new Set(widgets.map((w) => w.dataBindKey?.trim()).filter(Boolean) as string[])
+  );
+
+  const sampleFields = bindings.length
+    ? bindings
+        .map((k) => {
+          const boundWidget = widgets.find((w) => w.dataBindKey?.trim() === k);
+          if (k === 'cash') {
+            const num = parseFloat((boundWidget?.text || '').replace(/[^0-9.]/g, ''));
+            return `        cash = ${Number.isFinite(num) ? num.toFixed(2) : '250.50'},`;
+          }
+          if (k === 'gold') {
+            const num = parseFloat((boundWidget?.text || '').replace(/[^0-9.]/g, ''));
+            return `        gold = ${Number.isFinite(num) ? num.toFixed(2) : '4.25'},`;
+          }
+          if (boundWidget?.type === 'progress') {
+            return `        ${k} = ${boundWidget.progressValue ?? 90},`;
+          }
+          const rawVal = (boundWidget?.text || boundWidget?.placeholder || k)
+            .replace(/\\/g, '\\\\')
+            .replace(/'/g, "\\'");
+          return `        ${k} = '${rawVal}',`;
+        })
+        .join('\n')
+    : `        title = '${safeRes}',`;
+
+  const cbBlocks = callbacks
+    .map((cb) => {
+      if (cb === 'close') {
+        return `RegisterNUICallback('close', function(data, cb)
+    SetNuiFocus(false, false)
+    isUiOpen = false
+    cb({ ok = true })
+end)`;
+      }
+      return `RegisterNUICallback('${cb}', function(data, cb)
+    -- Triggered from Visual NUI Designer button (${cb})
+    TriggerServerEvent('${safeRes}:${cb}', data)
+    cb({ ok = true, message = 'Action ${cb} received!' })
+end)`;
+    })
+    .join('\n\n');
+
+  return `-- Auto-generated by Scout IDE Visual NUI Designer (${safeRes})
+local isUiOpen = false
+
+function OpenScoutNui(payload)
+    isUiOpen = true
+    SetNuiFocus(true, true)
+    SendNUIMessage(payload or {
+        action = 'open',
+${sampleFields}
+    })
+end
+
+function CloseScoutNui()
+    if not isUiOpen then return end
+    isUiOpen = false
+    SetNuiFocus(false, false)
+    SendNUIMessage({ action = 'close' })
+end
+
+RegisterCommand('${safeRes.replace(/-/g, '_')}', function()
+    if isUiOpen then
+        CloseScoutNui()
+    else
+        OpenScoutNui()
+    end
+end, false)
+
+${cbBlocks}
+
+AddEventHandler('onResourceStop', function(res)
+    if res ~= GetCurrentResourceName() then return end
+    if isUiOpen then
+        SetNuiFocus(false, false)
+    end
+end)
+`;
+}
+
+// Persistent reactive NUI Studio state across tab switches & split views
+export interface NuiNetworkEntry {
+  id: string;
+  dir: 'lua-to-nui' | 'nui-to-lua';
+  time: string;
+  endpoint: string;
+  payload: string;
+  response?: string;
+  status: number;
+  latencyMs: number;
+}
+
+export interface MockRule {
+  id: string;
+  endpoint: string;
+  responseJson: string;
+  delayMs: number;
+}
+
+export const nuiStudioState = reactive({
+  studioMode: 'design' as 'design' | 'preview',
+  snapGrid: true,
+  backdrop: 'frontier' as 'frontier' | 'dark' | 'checker',
+  viewport: 'full' as 'full' | '1080p' | 'ultrawide' | 'compact',
+  designDirty: true,
+});
+
+export const nuiDesignWidgets = ref<NuiWidget[]>(NUI_TEMPLATES[0].build());
+export const nuiUndoStack = ref<NuiWidget[][]>([]);
+export const nuiRedoStack = ref<NuiWidget[][]>([]);
+export const nuiClipboard = ref<NuiWidget[]>([]);
+
+export function snapshotNuiHistory(current: NuiWidget[]) {
+  nuiUndoStack.value.push(JSON.parse(JSON.stringify(current)));
+  if (nuiUndoStack.value.length > 50) nuiUndoStack.value.shift();
+  nuiRedoStack.value = [];
+}
+
+export function undoNuiDesign(): boolean {
+  const prev = nuiUndoStack.value.pop();
+  if (!prev) return false;
+  nuiRedoStack.value.push(JSON.parse(JSON.stringify(nuiDesignWidgets.value)));
+  nuiDesignWidgets.value = prev;
+  nuiStudioState.designDirty = true;
+  return true;
+}
+
+export function redoNuiDesign(): boolean {
+  const next = nuiRedoStack.value.pop();
+  if (!next) return false;
+  nuiUndoStack.value.push(JSON.parse(JSON.stringify(nuiDesignWidgets.value)));
+  nuiDesignWidgets.value = next;
+  nuiStudioState.designDirty = true;
+  return true;
+}
+
+export const nuiNetworkLog = ref<NuiNetworkEntry[]>([]);
+export const nuiMockRules = ref<MockRule[]>([
+  {
+    id: 'm1',
+    endpoint: 'selectItem',
+    responseJson: JSON.stringify({ ok: true, message: 'Item added to satchel!', cash: 205.5 }, null, 2),
+    delayMs: 80,
+  },
+  {
+    id: 'm2',
+    endpoint: 'acceptBounty',
+    responseJson: JSON.stringify({ ok: true, message: 'Bounty contract accepted!' }, null, 2),
+    delayMs: 60,
+  },
+  {
+    id: 'm3',
+    endpoint: 'close',
+    responseJson: JSON.stringify({ ok: true, focusCleared: true }, null, 2),
+    delayMs: 20,
+  },
+]);
+

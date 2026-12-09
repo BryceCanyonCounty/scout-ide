@@ -1,0 +1,92 @@
+{
+  "version": "1.0.0",
+  "frameworks": [
+    {
+      "id": "feather",
+      "name": "Feather Framework",
+      "docs": "https://featherframework.net/",
+      "snippets": [
+        {
+          "title": "Feather Core — AwaitReady & Session Guard",
+          "context": "server",
+          "code": "local ready = exports['feather-core']:AwaitReady(10000)\nif not ready.ok then\n    error(ready.message)\nend\n\nlocal function getSession(src)\n    local res = exports['feather-core']:RequireSession(src)\n    if not res.ok then return nil, res.message end\n    return res.value\nend"
+        },
+        {
+          "title": "Feather Menu v2 — Register Page & Button",
+          "context": "client",
+          "code": "local FeatherMenu = exports['feather-menu']:initiate()\nlocal menu = FeatherMenu:RegisterMenu('scout:example', {\n    top = '20%',\n    left = '5%',\n    draggable = true,\n    canclose = true,\n}, {})\n\nlocal page = menu:RegisterPage('main')\npage:RegisterElement('header', { value = 'Frontier Outfitter', slot = 'header' })\npage:RegisterElement('button', { label = 'Inspect Supplies', slot = 'content' }, function()\n    print('Button clicked!')\nend)\n\nmenu:Open({ startupPage = page })"
+        }
+      ]
+    },
+    {
+      "id": "vorp",
+      "name": "VORP Core",
+      "docs": "https://vorp-core.com/",
+      "snippets": [
+        {
+          "title": "VORP Core — Modern Export & Character Currency",
+          "context": "server",
+          "code": "local VORPcore = exports.vorp_core:GetCore()\n\nRegisterNetEvent('myres:server:reward', function()\n    local src = source\n    local User = VORPcore.getUser(src)\n    if not User then return end\n    local Character = User.getUsedCharacter\n    Character.addCurrency(0, 25.0)\n    VORPcore.NotifyLeft(src, 'Frontier', 'Received $25.00', 'generic_textures', 'tick', 4000, 'COLOR_PURE_WHITE')\nend)"
+        },
+        {
+          "title": "VORP Inventory — Usable Item & Carry Check",
+          "context": "server",
+          "code": "exports.vorp_inventory:registerUsableItem('camp_kit', function(data)\n    local src = data.source\n    exports.vorp_inventory:subItem(src, 'camp_kit', 1)\n    TriggerClientEvent('myres:client:deployCamp', src)\nend)"
+        }
+      ]
+    },
+    {
+      "id": "bcc",
+      "name": "BCC Scripts (bcc-utils)",
+      "docs": "https://bcc-scripts.com/",
+      "snippets": [
+        {
+          "title": "bcc-utils — Prompt Group & Adaptive Loop",
+          "context": "client",
+          "code": "local BccUtils = exports['bcc-utils'].initiate()\nlocal PromptGroup = BccUtils.Prompt:SetupPromptGroup()\nlocal openPrompt = PromptGroup:RegisterPrompt('Open Stable', 0x760A9C6F, 1, 1, true, 'hold', { timedeventhash = 'MEDIUM_TIMED_EVENT' })\n\nlocal targetCoords = vector3(-365.4, 791.2, 116.1)\nCreateThread(function()\n    while true do\n        local sleep = 1000\n        local dist = #(GetEntityCoords(PlayerPedId()) - targetCoords)\n        if dist < 3.0 then\n            sleep = 0\n            PromptGroup:ShowGroup('Valentine Stables')\n            if openPrompt:HasCompleted() then\n                TriggerEvent('myres:client:openStable')\n            end\n        end\n        Wait(sleep)\n    end\nend)\n\nAddEventHandler('onResourceStop', function(res)\n    if res ~= GetCurrentResourceName() then return end\n    openPrompt:DeletePrompt()\nend)"
+        },
+        {
+          "title": "bcc-utils — Namespaced Server RPC",
+          "context": "server",
+          "code": "local BccUtils = exports['bcc-utils'].initiate()\n\nBccUtils.RPC:Register('myres:server:getBalance', function(params, cb, src)\n    -- Validate src & params on server\n    cb({ ok = true, balance = 100 })\nend)"
+        }
+      ]
+    },
+    {
+      "id": "rsg",
+      "name": "RSG-Core",
+      "docs": "https://www.rsgcore.com/docs/",
+      "snippets": [
+        {
+          "title": "RSG-Core — GetPlayer & Inventory AddItem",
+          "context": "server",
+          "code": "local RSGCore = exports['rsg-core']:GetCoreObject()\n\nRegisterNetEvent('myres:server:craftItem', function()\n    local src = source\n    local Player = RSGCore.Functions.GetPlayer(src)\n    if not Player then return end\n    if exports['rsg-inventory']:CanAddItem(src, 'bread', 1) then\n        exports['rsg-inventory']:AddItem(src, 'bread', 1)\n    end\nend)"
+        }
+      ]
+    },
+    {
+      "id": "jo_libs",
+      "name": "jo_libs (Multi-Framework Bridge)",
+      "docs": "https://docs.jumpon-studios.com/",
+      "snippets": [
+        {
+          "title": "jo_libs — Cross-Framework Manifest & Bridge",
+          "context": "manifest",
+          "code": "fx_version 'cerulean'\ngame 'rdr3'\nrdr3_warning 'I acknowledge that this is a prerelease build of RedM, and I am aware my resources *will* become incompatible once RedM ships.'\nlua54 'yes'\n\nshared_scripts {\n    '@jo_libs/init.lua'\n}\n\njo_libs {\n    'framework',\n    'menu',\n    'prompt',\n    'callback'\n}"
+        }
+      ]
+    },
+    {
+      "id": "kibook",
+      "name": "kibook Suite (uiprompt / uifeed / spooner)",
+      "docs": "https://github.com/kibook",
+      "snippets": [
+        {
+          "title": "kibook uiprompt — OO Prompt Group",
+          "context": "client",
+          "code": "local promptGroup = UipromptGroup:new('Saloon Bar')\nlocal drinkPrompt = Uiprompt:new(`INPUT_INTERACT_OPTION1`, 'Order Whiskey', promptGroup)\ndrinkPrompt:setHoldMode(true)\ndrinkPrompt:setOnHoldModeJustCompleted(function()\n    TriggerServerEvent('saloon:server:orderDrink')\nend)\nUipromptManager:startEventThread()"
+        }
+      ]
+    }
+  ]
+}
