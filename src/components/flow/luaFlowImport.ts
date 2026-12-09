@@ -176,15 +176,36 @@ interface Action {
   anchors: Record<string, SourceAnchor>;
   at: number; // absolute offset in the file
   emits?: string;
+  /** Name of the local function this step was found in, when it came from a call. */
+  via?: string;
 }
 
-/** Steps a handler performs, in the order they appear in its body. */
-function scanActions(src: string, body: { start: number; text: string }): Action[] {
+/** Steps a handler performs, in the order they appear in its body. Calls to the file's own local
+ *  functions are followed one level, so `setSaloonUi(true)` shows what setSaloonUi actually does. */
+function scanActions(
+  src: string,
+  body: { start: number; text: string },
+  localFns?: Map<string, { start: number; text: string }>,
+  depth = 0
+): Action[] {
   const acts: Action[] = [];
   if (body.start < 0 || !body.text) return acts;
   const text = body.text;
   const base = body.start;
   let m: RegExpExecArray | null;
+
+  if (localFns && depth === 0) {
+    const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    const seen = new Set<string>();
+    while ((m = callRe.exec(text))) {
+      const fn = localFns.get(m[1]);
+      if (!fn || seen.has(m[1]) || fn.start === base) continue;
+      seen.add(m[1]);
+      for (const a of scanActions(src, fn, localFns, depth + 1)) {
+        acts.push({ ...a, at: base + m.index, via: m[1] });
+      }
+    }
+  }
 
   const sqlCall = /(?:MySQL\.[\w.]+|exports\.oxmysql:\w+|exports\[['"]oxmysql['"]\]:\w+|FeatherCore\.DB\.\w+)\s*\(\s*(['"`])([^'"`]+)\1/g;
   while ((m = sqlCall.exec(text))) {
@@ -233,27 +254,43 @@ function scanActions(src: string, body: { start: number; text: string }): Action
   const nuiMsg = /SendNUIMessage\s*\(/g;
   while ((m = nuiMsg.exec(text))) {
     const seg = text.slice(m.index, m.index + 240);
-    const a = /(?:type|action)\s*=\s*['"]([\w-]+)['"]/.exec(seg);
+    const field = /(?:type|action)\s*=\s*([^,\n}]+)/.exec(seg);
+    const lit = field ? /^\s*(['"])([\w-]+)\1\s*$/.exec(field[1]) : null;
     const anchors: Record<string, SourceAnchor> = {};
-    if (a) anchors.action = anchorOf(a[0], a[1], base + m.index + a.index);
-    acts.push({ kind: 'act_nui', title: `Interface: ${a?.[1] ?? 'open'}`, config: { action: a?.[1] ?? 'open', message: '' }, anchors, at: base + m.index });
+    if (field && lit) anchors.action = anchorOf(field[0], lit[2], base + m.index + field.index);
+    // A value worked out while the game runs (e.g. `open and 'open' or 'close'`) has no single fixed name.
+    const action = lit ? lit[2] : '';
+    acts.push({ kind: 'act_nui', title: lit ? `Interface: ${action}` : 'Update Interface', config: { action, message: '' }, anchors, at: base + m.index });
   }
 
   const notify = /(?:TriggerClientEvent|TriggerEvent)\s*\(\s*['"]([^'"]*(?:notify|chat:addMessage|Notify|tip)[^'"]*)['"]/g;
   while ((m = notify.exec(text))) {
     const seg = text.slice(m.index, m.index + 300);
-    const msgRe = /(['"])([^'"\n]{6,160})\1\s*(?=\)|,\s*\w|}|:format)/g;
-    let mm: RegExpExecArray | null;
-    let msg: RegExpExecArray | null = null;
-    while ((mm = msgRe.exec(seg))) {
-      if (mm.index > m[0].length) {
-        msg = mm;
-        break;
+    const anchors: Record<string, SourceAnchor> = {};
+    let message = '';
+    // chat:addMessage puts the text last in `args = { author, text }`; elsewhere it is the first long string.
+    const args = /args\s*=\s*\{([^}]*)\}/.exec(seg);
+    if (args) {
+      const parts = args[1].split(',').map((p) => p.trim());
+      const last = parts[parts.length - 1] ?? '';
+      const lit = /^(['"])([^'"\n]*)\1$/.exec(last);
+      if (lit) {
+        message = lit[2];
+        const at = seg.indexOf(last, args.index);
+        anchors.message = anchorOf(last, lit[2], base + m.index + at);
+      }
+    } else {
+      const msgRe = /(['"])([^'"\n]{6,160})\1\s*(?=\)|,\s*\w|}|:format)/g;
+      let mm: RegExpExecArray | null;
+      while ((mm = msgRe.exec(seg))) {
+        if (mm.index > m[0].length) {
+          message = mm[2];
+          anchors.message = anchorOf(mm[0], mm[2], base + m.index + mm.index);
+          break;
+        }
       }
     }
-    const anchors: Record<string, SourceAnchor> = {};
-    if (msg) anchors.message = anchorOf(msg[0], msg[2], base + m.index + msg.index);
-    acts.push({ kind: 'act_notify', title: 'Notify Player', config: { title: m[1], message: msg?.[2] ?? '' }, anchors, at: base + m.index });
+    acts.push({ kind: 'act_notify', title: 'Notify Player', config: { title: m[1], message }, anchors, at: base + m.index });
   }
 
   const blip = /(?:BlipAddForCoords|0x554D9D53F696D002|AddBlipForCoord)/g;
@@ -263,12 +300,43 @@ function scanActions(src: string, body: { start: number; text: string }): Action
 
   const toServer = /TriggerServerEvent\s*\(\s*['"]([^'"]+)['"]/g;
   while ((m = toServer.exec(text))) {
-    acts.push({ kind: 'act_notify', title: `Send ${m[1]}`, config: { title: m[1], message: '' }, anchors: { title: anchorOf(m[0], m[1], base + m.index) }, at: base + m.index, emits: m[1] });
+    acts.push({ kind: 'act_notify', title: 'Send to Server', config: { sendEvent: m[1] }, anchors: { sendEvent: anchorOf(m[0], m[1], base + m.index) }, at: base + m.index, emits: m[1] });
   }
 
   void src;
   return acts.sort((a, b) => a.at - b.at);
 }
+
+/** Local functions defined in the file, so handlers that call them can show what they do. */
+function localFunctions(src: string): Map<string, { start: number; text: string }> {
+  const map = new Map<string, { start: number; text: string }>();
+  const re = /(?:local\s+function\s+([A-Za-z_]\w*)\s*\(|(?:^|\n)\s*function\s+([A-Za-z_]\w*)\s*\(|local\s+([A-Za-z_]\w*)\s*=\s*function\s*\()/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src))) {
+    const name = m[1] ?? m[2] ?? m[3];
+    const fnAt = src.indexOf('function', m.index);
+    const body = functionBody(src, fnAt);
+    if (name && body.text) map.set(name, body);
+  }
+  return map;
+}
+
+/** The code that runs when a hold prompt is completed: the `then ... end` block after the check. */
+function promptActionBlock(src: string): { start: number; text: string } {
+  const check = /(?:HasHoldModeCompleted|HasStandardModeCompleted|0xC92AC953F0A982AE|0xE0F65F0640EF0617)[^\n]*\bthen\b/.exec(src);
+  if (!check) return { start: -1, text: '' };
+  const start = check.index + check[0].length;
+  const rest = src.slice(start);
+  const end = /\n\s*(?:end|else|elseif)\b/.exec(rest);
+  return { start, text: rest.slice(0, end ? end.index : 300) };
+}
+
+const TRIGGER_TITLES: Partial<Record<FlowNodeKind, string>> = {
+  trigger_command: 'Chat command',
+  trigger_prompt: 'Hold prompt',
+  trigger_nui: 'Button clicked',
+  trigger_netevent: 'Message received',
+};
 
 /** Builds Logic steps + wires from one Lua file. Positions are laid out one row per handler. */
 export function parseFlowFromLua(
@@ -281,13 +349,14 @@ export function parseFlowFromLua(
   const nodes: SourcedFlowNode[] = [];
   const edges: FlowEdge[] = [];
   const emits: Array<{ nodeId: string; event: string }> = [];
+  const fns = localFunctions(src);
   let row = rowStart;
 
   for (const t of scanTriggers(src, side)) {
     const y = 60 + row * 150;
     const head = createFlowNode(t.kind, 60, y) as SourcedFlowNode;
     head.side = t.side;
-    head.title = t.title;
+    head.title = TRIGGER_TITLES[t.kind] ?? t.title;
     const ln = lineAt(src, t.offset);
     head.subtitle = `${fileName} · line ${ln}`;
     head.config = { ...head.config, ...t.config };
@@ -296,14 +365,17 @@ export function parseFlowFromLua(
 
     let prev = head;
     let x = 60;
-    for (const a of scanActions(src, t.body).slice(0, 6)) {
+    // A prompt does its work where the script checks the key was held, usually `if <completed> then ... end`.
+    const body = t.kind === 'trigger_prompt' ? promptActionBlock(src) : t.body;
+    for (const a of scanActions(src, body, fns).slice(0, 6)) {
       x += 270;
       const n = createFlowNode(a.kind, x, y) as SourcedFlowNode;
       n.side = t.side;
       n.title = a.title;
       n.config = { ...n.config, ...a.config };
+      if (a.emits) delete n.config.title;
       const aln = lineAt(src, a.at);
-      n.subtitle = a.emits ? `Sends to the server · line ${aln}` : `${fileName} · line ${aln}`;
+      n.subtitle = a.via ? `via ${a.via}() · line ${aln}` : `${fileName} · line ${aln}`;
       n.source = { filePath, fileName, line: aln, anchors: a.anchors };
       nodes.push(n);
       edges.push({ id: nextNodeId('e'), from: prev.id, to: n.id });
@@ -340,7 +412,7 @@ export function buildFlowFromResource(files: Array<{ path: string; name: string;
 
 // ---------- Writing visual edits back into the original files ----------
 
-const NAME_KEYS = new Set(['command', 'callbackName', 'eventName', 'action', 'item', 'table', 'whereCol', 'setCol', 'title']);
+const NAME_KEYS = new Set(['command', 'callbackName', 'eventName', 'action', 'item', 'table', 'whereCol', 'setCol', 'title', 'sendEvent']);
 const NUMBER_KEYS = new Set(['distance', 'amount', 'limit']);
 
 /** The new value made safe for where it goes in Lua, or null when it cannot be written safely. */
@@ -390,8 +462,8 @@ export async function patchLogicSources(
     const a = n.source?.anchors?.eventName;
     if (n.kind === 'trigger_netevent' && a && n.config.eventName !== a.value) {
       for (const s of nodes) {
-        const sa = s.source?.anchors?.title;
-        if (sa && sa.value === a.value && s.config.title === a.value) s.config.title = n.config.eventName;
+        const sa = s.source?.anchors?.sendEvent;
+        if (sa && sa.value === a.value && s.config.sendEvent === a.value) s.config.sendEvent = n.config.eventName;
       }
     }
   }

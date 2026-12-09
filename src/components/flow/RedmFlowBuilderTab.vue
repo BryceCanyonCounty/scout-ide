@@ -204,9 +204,11 @@ function describeNode(n: FlowNode): string {
     case 'db_update':
       return `Change ${c.setCol || 'a value'} in ${c.table || '?'}`;
     case 'act_nui':
-      return `Tell the interface to "${c.action || 'open'}"`;
+      return c.action ? `Tell the interface to "${c.action}"` : 'Open or update the interface';
     case 'act_notify':
-      return c.message ? `Show: "${c.message.slice(0, 48)}"` : c.title ? `Send "${c.title}"` : 'Show a message';
+      if (c.sendEvent) return `Send "${c.sendEvent}" to the server`;
+      if (c.message) return `Show: "${c.message.slice(0, 48)}"`;
+      return /chat/i.test(c.title ?? '') ? 'Show a chat message' : 'Show a message';
     case 'act_blip':
       return `Put "${c.label || 'a marker'}" on the map`;
     default:
@@ -238,6 +240,10 @@ function hasOutgoing(id: string) {
   return flowEdges.value.some((e) => e.from === id);
 }
 
+function isFromCode(n: FlowNode): boolean {
+  return Boolean((n as FlowNode & { source?: unknown }).source);
+}
+
 /** A friendly warning when a step will not do what a beginner expects, or null when it is fine. */
 function nodeIssue(n: FlowNode): string | null {
   const c = n.config;
@@ -246,6 +252,8 @@ function nodeIssue(n: FlowNode): string | null {
   if (n.kind === 'trigger_netevent' && !c.eventName) return 'Give this message a name in its settings.';
   if (n.kind === 'fw_item' && !c.item) return 'Pick which item in its settings.';
   if (n.category === 'database' && !c.table) return 'Pick a table in its settings.';
+  // Steps read from your script already do something there, even when Scout can't draw it as steps.
+  if (isFromCode(n)) return null;
   if (n.category === 'trigger' && !hasOutgoing(n.id)) return 'Nothing happens yet. Drag from + to add what happens next.';
   if (n.category !== 'trigger' && !hasIncoming(n.id)) return 'This never runs. Connect a “Starts when…” step to it.';
   return null;
@@ -1159,6 +1167,9 @@ onBeforeUnmount(() => {
             <div class="fn-say">{{ describeNode(node) }}</div>
 
             <div v-if="nodeIssue(node)" class="fn-issue" role="note">{{ nodeIssue(node) }}</div>
+            <div v-else-if="isFromCode(node) && node.category === 'trigger' && !hasOutgoing(node.id)" class="fn-sub">
+              {{ node.subtitle }} · runs your own code
+            </div>
             <div v-else class="fn-sub">{{ node.subtitle }}</div>
 
             <!-- Right handle: drag to connect to another step, or click / press Enter to add the next step -->
@@ -1505,6 +1516,29 @@ onBeforeUnmount(() => {
               </p>
             </template>
 
+            <template v-else-if="selectedNode.kind === 'act_notify' && selectedNode.config.sendEvent !== undefined">
+              <label class="fld">
+                <span>Message name sent to the server</span>
+                <input v-model="selectedNode.config.sendEvent" class="mono" />
+                <small class="fld-hint">
+                  The server step listening for this exact name runs next. Renaming that server step renames this too.
+                </small>
+              </label>
+            </template>
+
+            <template v-else-if="selectedNode.kind === 'act_notify'">
+              <label class="fld">
+                <span>Message shown to the player</span>
+                <input v-model="selectedNode.config.message" placeholder="Item added to your satchel!" />
+                <small v-if="isFromCode(selectedNode) && !selectedNode.config.message" class="fld-hint">
+                  This message is built while the game runs, so there is no fixed text to change here.
+                </small>
+              </label>
+              <p class="fld-hint">
+                Shown as {{ /chat/i.test(selectedNode.config.title ?? '') ? 'a chat message' : 'an on-screen notification' }}.
+              </p>
+            </template>
+
             <template v-else-if="selectedNode.category === 'database'">
               <label class="fld">
                 <span>Table</span>
@@ -1725,6 +1759,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.flow-node .fn-title {
+  white-space: normal;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.2;
+}
 .fn-kicker {
   font-size: 9px;
   font-weight: 800;
