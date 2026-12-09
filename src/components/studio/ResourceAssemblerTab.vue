@@ -17,6 +17,7 @@ import {
   Trash2,
   Keyboard,
   PanelsTopLeft,
+  ImageOff,
 } from 'lucide-vue-next';
 import { mapFeatures, formatSingleFeatureForCode } from '@/components/map/mapStudioModel';
 import {
@@ -52,7 +53,7 @@ import {
   generatedPromptLua,
   assembledFiles,
 } from '@/composables/useResourceProject';
-import { backend, type RedLookupEntry } from '@/composables/useBackend';
+import { backend, friendlyError, type RedLookupEntry } from '@/composables/useBackend';
 
 const props = defineProps<{
   workspaceRoot: string | null;
@@ -79,7 +80,19 @@ watch(
 );
 
 // ==================== 1. UNIFIED 1-CLICK RESOURCE ASSEMBLER ====================
-const previewFileKey = ref<'fxmanifest' | 'config' | 'client' | 'server' | 'sql' | 'html'>('fxmanifest');
+type PreviewKey = 'fxmanifest' | 'config' | 'client' | 'server' | 'sql' | 'html';
+const PREVIEW_FILES: Array<{ key: PreviewKey; label: string }> = [
+  { key: 'fxmanifest', label: 'fxmanifest.lua' },
+  { key: 'config', label: 'config.lua' },
+  { key: 'client', label: 'client/main.lua' },
+  { key: 'server', label: 'server/main.lua' },
+  { key: 'sql', label: 'sql/install.sql' },
+  { key: 'html', label: 'html/index.html' },
+];
+const previewFileKey = ref<PreviewKey>('fxmanifest');
+const previewFileLabel = computed(
+  () => PREVIEW_FILES.find((p) => p.key === previewFileKey.value)?.label ?? 'this file'
+);
 const exporting = ref(false);
 
 
@@ -97,7 +110,7 @@ async function exportFullResourceToWorkspace() {
   const f = assembledFiles.value;
   if (!props.workspaceRoot) {
     openAllAsTabs();
-    emit('toast', 'No folder open — opened all 6 assembled files as tabs!');
+    emit('toast', 'No folder is open, so the files were opened in tabs instead.');
     return;
   }
   exporting.value = true;
@@ -123,9 +136,9 @@ async function exportFullResourceToWorkspace() {
       content: f.fxmanifest,
       context: 'manifest',
     });
-    emit('toast', `Exported complete RedM resource '${f.res}' (${writes.length} files) to workspace!`);
+    emit('toast', `Created ${f.res} with ${writes.length} files in your folder.`);
   } catch (err) {
-    emit('toast', `Export failed: ${String(err)}`);
+    emit('toast', `Could not create ${f.res}. ${friendlyError(err)}`);
   } finally {
     exporting.value = false;
   }
@@ -143,7 +156,7 @@ function openAllAsTabs() {
   if (includeNui.value) {
     emit('open-generated-file', { path: `${f.res}/html/index.html`, name: 'index.html', content: f.html, context: 'nui' });
   }
-  emit('toast', `Opened assembled '${f.res}' files in editor tabs!`);
+  emit('toast', `Opened the files for ${f.res} in tabs.`);
 }
 
 // ==================== 3. VISUAL PED / VEHICLE / OBJECT / BLIP BROWSER ====================
@@ -151,6 +164,17 @@ const assetKind = ref<'ped' | 'vehicle' | 'object' | 'blip'>('ped');
 const assetQuery = ref('');
 const assetResults = ref<RedLookupEntry[]>([]);
 const assetLoading = ref(false);
+/** True when the last search threw, so the empty state can say so instead of "nothing found". */
+const assetFailed = ref(false);
+/** Pictures come from redlookup.com. Ids whose picture did not load (offline, missing) get a placeholder. */
+const failedThumbs = ref(new Set<number>());
+
+const ASSET_KIND_WORDS: Record<'ped' | 'vehicle' | 'object' | 'blip', string> = {
+  ped: 'peds or horses',
+  vehicle: 'wagons or boats',
+  object: 'props',
+  blip: 'map blips',
+};
 
 async function fetchAssets() {
   assetLoading.value = true;
@@ -161,8 +185,11 @@ async function fetchAssets() {
       undefined,
       60
     );
+    assetFailed.value = false;
+    failedThumbs.value.clear();
   } catch {
     assetResults.value = [];
+    assetFailed.value = true;
   } finally {
     assetLoading.value = false;
   }
@@ -185,7 +212,7 @@ function buildSpawnSnippet(item: RedLookupEntry): string {
       'while not HasModelLoaded(model) do Wait(10) end',
       'local coords = GetEntityCoords(PlayerPedId())',
       'local ped = CreatePed(model, coords.x + 1.5, coords.y, coords.z, 0.0, true, false, false, false)',
-      'Citizen.InvokeNative(0x283978A15512B2FE, ped, true) -- Mandatory RDR3 visibility fix!',
+      'Citizen.InvokeNative(0x283978A15512B2FE, ped, true) -- Required in RedM, or the ped stays invisible',
       'SetModelAsNoLongerNeeded(model)',
     ].join('\n');
   }
@@ -226,14 +253,44 @@ function assetImageUrl(item: RedLookupEntry): string | null {
   return `https://redlookup.com${item.image.startsWith('/') ? '' : '/'}${item.image}`;
 }
 
-async function copyText(txt: string, label: string) {
+/** The picture to show, or null when there is none or it failed to load. */
+function thumbUrl(item: RedLookupEntry): string | null {
+  if (failedThumbs.value.has(item.id)) return null;
+  return assetImageUrl(item);
+}
+
+async function copyText(txt: string, what: string) {
   try {
     await navigator.clipboard.writeText(txt);
-    emit('toast', `Copied ${label}`);
+    emit('toast', `Copied ${what}.`);
   } catch {
-    emit('toast', 'Copy failed');
+    emit('toast', 'Could not copy to the clipboard.');
   }
 }
+
+// Plain names for the keys in the prompt picker, keyed by control hash and checked against the bundled
+// RedLookup control data. The exact control name and hash stay in the generated code.
+const CONTROL_LABELS: Record<string, string> = {
+  '0x760A9C6F': 'Interact',
+  '0xCEFD9220': 'Enter',
+  '0xD9D0E1C0': 'Jump',
+  '0xE30CD707': 'Reload',
+  '0xB2F377E8': 'Melee attack',
+  '0x4CC0E2FE': 'Open satchel',
+  '0xF3830D8E': 'Open journal',
+  '0x8CC9CD42': 'Next menu tab',
+};
+function controlLabel(c: { key: string; name: string; hash: string }): string {
+  const key = c.key === 'SPACE' ? 'Space' : c.key;
+  return `${key}: ${CONTROL_LABELS[c.hash] ?? c.name}`;
+}
+
+const PROMPT_STYLE_LABELS: Record<'native' | 'bcc' | 'kibook', string> = {
+  native: 'no library',
+  bcc: 'bcc-utils',
+  kibook: 'uiprompt',
+};
+const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
 </script>
 
 <template>
@@ -241,39 +298,39 @@ async function copyText(txt: string, label: string) {
     <!-- Top Mode Switcher -->
     <header v-if="!embedded" class="ra-header">
       <div class="ra-brand">
-        <Package :size="15" class="ra-ico" />
-        <span class="ra-title">No-Code RedM Resource Studio</span>
+        <Package :size="15" class="ra-ico" aria-hidden="true" />
+        <span class="ra-title">Resource Studio</span>
       </div>
       <div class="ra-tabs">
-        <button :class="{ active: studioMode === 'assembler' }" @click="studioMode = 'assembler'">
-          <Sparkles :size="12" /> 1-Click Full Resource
+        <button type="button" :class="{ active: studioMode === 'assembler' }" :aria-pressed="studioMode === 'assembler'" @click="studioMode = 'assembler'">
+          <Sparkles :size="12" aria-hidden="true" /> Overview
         </button>
-        <button :class="{ active: studioMode === 'prompts' }" @click="studioMode = 'prompts'">
-          <Keyboard :size="12" /> RDR2 Prompt Builder
+        <button type="button" :class="{ active: studioMode === 'prompts' }" :aria-pressed="studioMode === 'prompts'" @click="studioMode = 'prompts'">
+          <Keyboard :size="12" aria-hidden="true" /> Prompts
         </button>
-        <button :class="{ active: studioMode === 'assets' }" @click="studioMode = 'assets'">
-          <Database :size="12" /> Visual Asset Browser (29,967)
+        <button type="button" :class="{ active: studioMode === 'assets' }" :aria-pressed="studioMode === 'assets'" @click="studioMode = 'assets'">
+          <Database :size="12" aria-hidden="true" /> Assets
         </button>
       </div>
     </header>
 
-    <!-- MODE 1: UNIFIED 1-CLICK RESOURCE ASSEMBLER -->
+    <!-- MODE 1: OVERVIEW -->
     <div v-if="studioMode === 'assembler'" class="ra-assembler">
       <aside class="ra-config">
         <div v-if="!embedded" class="cfg-sec">
-          <h3>Resource Identity</h3>
+          <h3>About this resource</h3>
           <label class="cfg-field">
-            <span>Resource Folder Name</span>
-            <input v-model="resourceName" type="text" placeholder="scout_frontier_job" />
+            <span>Folder name</span>
+            <input v-model="resourceName" type="text" placeholder="my_resource" />
           </label>
           <label class="cfg-field">
-            <span>Target Framework</span>
+            <span>Framework</span>
             <select v-model="framework">
-              <option value="feather">Feather Framework (feather-core)</option>
-              <option value="vorp">VORP Core (exports.vorp_core:GetCore)</option>
-              <option value="bcc">BCC Scripts (bcc-utils)</option>
-              <option value="rsg">RSG-Core (rsg-core)</option>
-              <option value="standalone">Standalone RedM Lua 5.4</option>
+              <option value="feather">Feather</option>
+              <option value="vorp">VORP</option>
+              <option value="bcc">BCC</option>
+              <option value="rsg">RSG</option>
+              <option value="standalone">Standalone</option>
             </select>
           </label>
           <label class="cfg-field">
@@ -286,64 +343,68 @@ async function copyText(txt: string, label: string) {
           <h3>Include in {{ resourceName }}</h3>
           <label class="studio-link-card" :class="{ on: includeMap }">
             <input v-model="includeMap" type="checkbox" />
-            <MapPin :size="15" class="card-ico map" />
+            <MapPin :size="15" class="card-ico map" aria-hidden="true" />
             <div>
               <strong>Map &amp; Zones</strong>
-              <span>{{ mapFeatures.length }} blips &amp; zones</span>
+              <span>{{ mapFeatures.length }} blips and zones</span>
             </div>
-            <CheckCircle2 v-if="includeMap" :size="14" class="chk" />
+            <CheckCircle2 v-if="includeMap" :size="14" class="chk" aria-hidden="true" />
           </label>
 
           <label class="studio-link-card" :class="{ on: includeFlowSql }">
             <input v-model="includeFlowSql" type="checkbox" />
-            <Workflow :size="15" class="card-ico flow" />
+            <Workflow :size="15" class="card-ico flow" aria-hidden="true" />
             <div>
               <strong>Logic &amp; Database</strong>
               <span>{{ flowNodes.length }} steps · {{ sqlTables.length }} tables ({{ dbDriver }})</span>
             </div>
-            <CheckCircle2 v-if="includeFlowSql" :size="14" class="chk" />
+            <CheckCircle2 v-if="includeFlowSql" :size="14" class="chk" aria-hidden="true" />
           </label>
 
           <label class="studio-link-card" :class="{ on: includeNui }">
             <input v-model="includeNui" type="checkbox" />
-            <PanelsTopLeft :size="15" class="card-ico nui" />
+            <PanelsTopLeft :size="15" class="card-ico nui" aria-hidden="true" />
             <div>
               <strong>Interface</strong>
-              <span>{{ nuiDesignWidgets.length }} elements + the Lua that drives them</span>
+              <span>{{ nuiDesignWidgets.length }} elements and the Lua that drives them</span>
             </div>
-            <CheckCircle2 v-if="includeNui" :size="14" class="chk" />
+            <CheckCircle2 v-if="includeNui" :size="14" class="chk" aria-hidden="true" />
           </label>
 
           <label class="studio-link-card" :class="{ on: includePrompts }">
             <input v-model="includePrompts" type="checkbox" />
-            <Keyboard :size="15" class="card-ico flow" />
+            <Keyboard :size="15" class="card-ico flow" aria-hidden="true" />
             <div>
               <strong>Prompts</strong>
-              <span>{{ promptItems.length }} prompts · {{ promptStyle }} style</span>
+              <span>{{ promptItems.length }} prompts · {{ promptStyleLabel }}</span>
             </div>
-            <CheckCircle2 v-if="includePrompts" :size="14" class="chk" />
+            <CheckCircle2 v-if="includePrompts" :size="14" class="chk" aria-hidden="true" />
           </label>
         </div>
 
         <div class="cfg-cta">
           <button
             v-if="!embedded"
+            type="button"
             class="big-btn primary"
             :disabled="exporting"
+            :aria-busy="exporting"
             @click="embedded ? emit('save-resource') : exportFullResourceToWorkspace()"
           >
-            <FolderPlus :size="14" />
-            <span>{{ embedded ? `Save ${resourceName}` : workspaceRoot ? '1-Click Export Complete Resource' : '1-Click Assemble into Tabs' }}</span>
+            <FolderPlus :size="14" aria-hidden="true" />
+            <span>{{ embedded ? `Save ${resourceName}` : exporting ? 'Creating…' : workspaceRoot ? 'Create Resource Files' : 'Open Files in Tabs' }}</span>
           </button>
           <div class="cta-row">
-            <button v-if="!embedded" class="big-btn" @click="openAllAsTabs">
-              <FileCode2 :size="13" /> Open All Files
+            <button v-if="!embedded" type="button" class="big-btn" @click="openAllAsTabs">
+              <FileCode2 :size="13" aria-hidden="true" /> Open All Files
             </button>
             <button
+              type="button"
               class="big-btn"
+              title="Runs this resource's client script in the simulator. No game needed."
               @click="emit('simulate-code', { name: `${assembledFiles.res}/client/main.lua`, content: assembledFiles.clientLua })"
             >
-              <Play :size="13" /> {{ embedded ? 'Test Client Script in Simulator' : 'Simulate Client' }}
+              <Play :size="13" aria-hidden="true" /> Run in Simulator
             </button>
           </div>
         </div>
@@ -351,25 +412,29 @@ async function copyText(txt: string, label: string) {
 
       <section class="ra-preview">
         <div class="prev-tabs">
-          <button :class="{ active: previewFileKey === 'fxmanifest' }" @click="previewFileKey = 'fxmanifest'">fxmanifest.lua</button>
-          <button :class="{ active: previewFileKey === 'config' }" @click="previewFileKey = 'config'">config.lua</button>
-          <button :class="{ active: previewFileKey === 'client' }" @click="previewFileKey = 'client'">client/main.lua</button>
-          <button :class="{ active: previewFileKey === 'server' }" @click="previewFileKey = 'server'">server/main.lua</button>
-          <button :class="{ active: previewFileKey === 'sql' }" @click="previewFileKey = 'sql'">sql/install.sql</button>
-          <button :class="{ active: previewFileKey === 'html' }" @click="previewFileKey = 'html'">html/index.html</button>
-          <button class="copy-prev-btn" @click="copyText(activePreviewCode, previewFileKey)">
-            <Copy :size="12" /> Copy
+          <button
+            v-for="pf in PREVIEW_FILES"
+            :key="pf.key"
+            type="button"
+            :class="{ active: previewFileKey === pf.key }"
+            :aria-pressed="previewFileKey === pf.key"
+            @click="previewFileKey = pf.key"
+          >
+            {{ pf.label }}
+          </button>
+          <button type="button" class="copy-prev-btn" :title="`Copy ${previewFileLabel}`" @click="copyText(activePreviewCode, previewFileLabel)">
+            <Copy :size="12" aria-hidden="true" /> Copy
           </button>
         </div>
-        <pre class="prev-code"><code>{{ activePreviewCode }}</code></pre>
+        <pre class="prev-code" tabindex="0" :aria-label="`Preview of ${previewFileLabel}`"><code>{{ activePreviewCode }}</code></pre>
       </section>
     </div>
 
-    <!-- MODE 2: VISUAL RDR2 PROMPT GROUP BUILDER -->
+    <!-- MODE 2: PROMPTS -->
     <div v-else-if="studioMode === 'prompts'" class="ra-prompts">
       <div class="pr-left">
         <div class="pr-stage">
-          <div class="pr-stage-label">Authentic RDR2 Bottom-Right HUD Preview</div>
+          <div class="pr-stage-label">How it looks in game</div>
           <div class="rdr2-hud">
             <div class="rdr2-group-title">{{ promptGroupTitle }}</div>
             <div class="rdr2-prompt-row">
@@ -384,36 +449,53 @@ async function copyText(txt: string, label: string) {
         <div class="pr-controls">
           <div class="pr-row-top">
             <label class="cfg-field" style="flex: 1">
-              <span>Prompt Group Title</span>
+              <span>Title shown above the prompts</span>
               <input v-model="promptGroupTitle" type="text" />
             </label>
             <label class="cfg-field">
-              <span>Code Style</span>
+              <span>Write the code with</span>
               <select v-model="promptStyle">
-                <option value="native">Native RDR3 UiPrompt</option>
-                <option value="bcc">bcc-utils Prompts</option>
-                <option value="kibook">kibook uiprompt</option>
+                <option value="native">No library (game natives)</option>
+                <option value="bcc">bcc-utils</option>
+                <option value="kibook">uiprompt (kibook)</option>
               </select>
             </label>
-            <button class="big-btn primary" style="align-self: flex-end" @click="addPromptRow">
-              <Plus :size="13" /> Add Prompt
+            <button type="button" class="big-btn primary" style="align-self: flex-end" @click="addPromptRow">
+              <Plus :size="13" aria-hidden="true" /> Add Prompt
             </button>
           </div>
 
           <div class="pr-list">
             <div v-for="(p, idx) in promptItems" :key="p.id" class="pr-item-row">
-              <input v-model="p.label" type="text" class="pr-lbl-in" placeholder="Action Label" />
-              <select :value="p.controlHash" @change="updatePromptControl(p, ($event.target as HTMLSelectElement).value)">
-                <option v-for="c in RDR3_CONTROLS" :key="c.hash" :value="c.hash">
-                  [{{ c.key }}] {{ c.name }} ({{ c.hash }})
+              <input
+                v-model="p.label"
+                type="text"
+                class="pr-lbl-in"
+                placeholder="What the prompt says"
+                :aria-label="`Text for prompt ${idx + 1}`"
+              />
+              <select
+                :value="p.controlHash"
+                :aria-label="`Key for prompt ${idx + 1}`"
+                @change="updatePromptControl(p, ($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="c in RDR3_CONTROLS" :key="c.hash" :value="c.hash" :title="`${c.name} (${c.hash})`">
+                  {{ controlLabel(c) }}
                 </option>
               </select>
-              <select v-model="p.mode">
+              <select v-model="p.mode" :aria-label="`How to press the key for prompt ${idx + 1}`">
                 <option value="hold">Hold</option>
                 <option value="tap">Tap</option>
               </select>
-              <button v-if="promptItems.length > 1" class="pr-del" @click="promptItems.splice(idx, 1)">
-                <Trash2 :size="13" />
+              <button
+                v-if="promptItems.length > 1"
+                type="button"
+                class="pr-del"
+                title="Remove prompt"
+                :aria-label="`Remove prompt ${p.label || idx + 1}`"
+                @click="promptItems.splice(idx, 1)"
+              >
+                <Trash2 :size="13" aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -422,36 +504,46 @@ async function copyText(txt: string, label: string) {
 
       <div class="pr-right">
         <div class="prev-tabs">
-          <span class="pr-code-title">Generated RDR3 Prompt Lua 5.4</span>
+          <span class="pr-code-title">Code for these prompts</span>
           <div style="margin-left: auto; display: flex; gap: 6px">
-            <button class="copy-prev-btn" @click="copyText(generatedPromptLua, 'Prompt Lua')">
-              <Copy :size="12" /> Copy
+            <button type="button" class="copy-prev-btn" @click="copyText(generatedPromptLua, 'the prompt code')">
+              <Copy :size="12" aria-hidden="true" /> Copy
             </button>
-            <button class="copy-prev-btn accent" @click="emit('insert-code', generatedPromptLua)">
-              <CornerDownLeft :size="12" /> Insert in Editor
+            <button
+              type="button"
+              class="copy-prev-btn accent"
+              title="Adds this code to the file you are editing, at the cursor"
+              @click="emit('insert-code', generatedPromptLua)"
+            >
+              <CornerDownLeft :size="12" aria-hidden="true" /> Insert in Editor
             </button>
           </div>
         </div>
-        <pre class="prev-code"><code>{{ generatedPromptLua }}</code></pre>
+        <pre class="prev-code" tabindex="0" aria-label="Code for these prompts"><code>{{ generatedPromptLua }}</code></pre>
       </div>
     </div>
 
-    <!-- MODE 3: VISUAL PED / VEHICLE / OBJECT / BLIP THUMBNAIL BROWSER -->
+    <!-- MODE 3: ASSETS -->
     <div v-else class="ra-assets">
       <div class="as-bar">
         <div class="as-pills">
-          <button :class="{ active: assetKind === 'ped' }" @click="assetKind = 'ped'">Peds &amp; Horses</button>
-          <button :class="{ active: assetKind === 'vehicle' }" @click="assetKind = 'vehicle'">Wagons &amp; Boats</button>
-          <button :class="{ active: assetKind === 'object' }" @click="assetKind = 'object'">Props &amp; Objects</button>
-          <button :class="{ active: assetKind === 'blip' }" @click="assetKind = 'blip'">Map Blips</button>
+          <button type="button" :class="{ active: assetKind === 'ped' }" :aria-pressed="assetKind === 'ped'" @click="assetKind = 'ped'">Peds &amp; Horses</button>
+          <button type="button" :class="{ active: assetKind === 'vehicle' }" :aria-pressed="assetKind === 'vehicle'" @click="assetKind = 'vehicle'">Wagons &amp; Boats</button>
+          <button type="button" :class="{ active: assetKind === 'object' }" :aria-pressed="assetKind === 'object'" @click="assetKind = 'object'">Props &amp; Objects</button>
+          <button type="button" :class="{ active: assetKind === 'blip' }" :aria-pressed="assetKind === 'blip'" @click="assetKind = 'blip'">Map Blips</button>
         </div>
         <div class="as-search">
-          <Search :size="13" />
-          <input v-model="assetQuery" type="text" placeholder="Search model name or 0x hash (e.g. arabian, wagon, saloon)…" />
+          <Search :size="13" aria-hidden="true" />
+          <input
+            v-model="assetQuery"
+            type="text"
+            aria-label="Search assets"
+            placeholder="Search by name or hash, for example: arabian"
+          />
         </div>
       </div>
 
-      <div v-if="assetLoading && assetResults.length === 0" class="as-grid">
+      <div v-if="assetLoading && assetResults.length === 0" class="as-grid" role="status" aria-busy="true" aria-label="Loading assets">
         <div v-for="n in 8" :key="n" class="as-card">
           <div class="as-thumb skeleton" style="border-radius: 0"></div>
           <div class="as-meta">
@@ -460,21 +552,30 @@ async function copyText(txt: string, label: string) {
           </div>
         </div>
       </div>
-      <div v-else-if="assetResults.length === 0" class="as-empty">
-        <Search :size="22" />
-        <strong>No {{ assetKind === 'object' ? 'props' : assetKind + 's' }} found{{ assetQuery ? ` for “${assetQuery}”` : '' }}</strong>
-        <span>Try a shorter name or a 0x hash. Make sure the RedLookup index is synced in Settings → RedLookup Data.</span>
+      <div v-else-if="assetFailed" class="as-empty" role="status">
+        <Search :size="22" aria-hidden="true" />
+        <strong>Could not search RedLookup data</strong>
+        <span>Reload the data in Settings → RedLookup Data, then try again.</span>
+      </div>
+      <div v-else-if="assetResults.length === 0" class="as-empty" role="status">
+        <Search :size="22" aria-hidden="true" />
+        <strong>No {{ ASSET_KIND_WORDS[assetKind] }} found{{ assetQuery ? ` for “${assetQuery}”` : '' }}</strong>
+        <span>Try a shorter name or a hash. If nothing ever shows here, reload the data in Settings → RedLookup Data.</span>
       </div>
       <div v-else class="as-grid">
         <div v-for="item in assetResults" :key="item.id" class="as-card">
           <div class="as-thumb">
             <img
-              v-if="assetImageUrl(item)"
-              :src="assetImageUrl(item)!"
+              v-if="thumbUrl(item)"
+              :src="thumbUrl(item)!"
               :alt="item.name"
               loading="lazy"
-              @error="($event.target as HTMLImageElement).style.display = 'none'"
+              @error="failedThumbs.add(item.id)"
             />
+            <div v-else class="as-thumb-empty">
+              <ImageOff :size="20" aria-hidden="true" />
+              <span>{{ item.image ? 'Picture not available' : 'No picture' }}</span>
+            </div>
             <span class="as-kind-tag">{{ item.kind }}</span>
           </div>
           <div class="as-meta">
@@ -482,9 +583,17 @@ async function copyText(txt: string, label: string) {
             <span class="as-hash">{{ item.hash_hex }}</span>
           </div>
           <div class="as-actions">
-            <button @click="copyText(item.name, item.name)"><Copy :size="11" /> Name</button>
-            <button class="acc" @click="emit('insert-code', buildSpawnSnippet(item))">
-              <CornerDownLeft :size="11" /> Spawn Lua
+            <button type="button" :aria-label="`Copy the name ${item.name}`" @click="copyText(item.name, item.name)">
+              <Copy :size="11" aria-hidden="true" /> Copy Name
+            </button>
+            <button
+              type="button"
+              class="acc"
+              title="Adds the code to the file you are editing, at the cursor"
+              :aria-label="`Insert ${item.kind === 'blip' ? 'blip' : 'spawn'} code for ${item.name}`"
+              @click="emit('insert-code', buildSpawnSnippet(item))"
+            >
+              <CornerDownLeft :size="11" aria-hidden="true" /> {{ item.kind === 'blip' ? 'Insert Blip Code' : 'Insert Spawn Code' }}
             </button>
           </div>
         </div>
@@ -532,6 +641,15 @@ async function copyText(txt: string, label: string) {
   border-color: rgba(235, 111, 108, 0.45);
   color: var(--accent);
 }
+/* One visible focus ring for every control in this tab. */
+.ra-shell button:focus-visible,
+.ra-shell input:focus-visible,
+.ra-shell select:focus-visible,
+.ra-shell pre:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+.ra-shell pre:focus-visible { outline-offset: -2px; }
 
 .ra-assembler {
   flex: 1;
@@ -570,7 +688,6 @@ async function copyText(txt: string, label: string) {
   color: var(--text-1);
   padding: 6px 8px;
   font-size: 12px;
-  outline: none;
 }
 .studio-link-card {
   display: flex;
@@ -812,8 +929,10 @@ async function copyText(txt: string, label: string) {
   border: none;
   color: var(--text-1);
   font-size: 12px;
-  outline: none;
 }
+/* The ring goes on the whole search box, not the bare input inside it. */
+.ra-shell .as-search input:focus-visible { outline: none; }
+.as-search:focus-within { outline: 2px solid var(--acc); outline-offset: 1px; }
 .as-empty {
   flex: 1;
   display: flex;
@@ -858,6 +977,14 @@ async function copyText(txt: string, label: string) {
   height: 100%;
   object-fit: contain;
 }
+.as-thumb-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
 .as-kind-tag {
   position: absolute;
   top: 6px;
@@ -882,11 +1009,13 @@ async function copyText(txt: string, label: string) {
 .as-hash { font-size: 10.5px; font-family: var(--font-mono); color: var(--text-3); }
 .as-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 5px;
   padding: 6px 10px 9px;
 }
 .as-actions button {
-  flex: 1;
+  flex: 1 1 auto;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   justify-content: center;

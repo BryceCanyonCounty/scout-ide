@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { ShieldCheck, AlertTriangle, Plus, X, FileCode2, Sparkles } from 'lucide-vue-next';
+import { ShieldCheck, AlertTriangle, Plus, X, FileCode2, SlidersHorizontal } from 'lucide-vue-next';
 
 const props = defineProps<{
   modelValue: string;
@@ -30,17 +30,32 @@ const COMMON_DEPS = [
 
 const newDep = ref('');
 
+/** `key 'value'` on one line, in either quote style, with backslash escapes inside the value. */
+function fieldPattern(key: string): RegExp {
+  return new RegExp(`(^\\s*${key}\\s+)(['"])((?:\\\\.|(?!\\2)[^\\\\\\r\\n])*)\\2`, 'm');
+}
+
 function matchField(key: string): string {
-  const re = new RegExp(`^\\s*${key}\\s+['"]([^'"]*)['"]`, 'm');
-  return props.modelValue.match(re)?.[1] ?? '';
+  const raw = props.modelValue.match(fieldPattern(key))?.[3] ?? '';
+  return raw.replace(/\\(['"\\])/g, '$1');
+}
+
+/** Text as a Lua string that stays valid when it holds quotes or backslashes. */
+function luaQuote(val: string): string {
+  const clean = val.replace(/[\r\n]+/g, ' ');
+  const escaped = clean.replace(/\\/g, '\\\\');
+  if (clean.includes("'") && !clean.includes('"')) return `"${escaped}"`;
+  return `'${escaped.replace(/'/g, "\\'")}'`;
 }
 
 function setField(key: string, val: string) {
-  const re = new RegExp(`(^\\s*${key}\\s+)['"][^'"]*['"]`, 'm');
+  const re = fieldPattern(key);
+  const quoted = luaQuote(val);
   if (re.test(props.modelValue)) {
-    emit('update:modelValue', props.modelValue.replace(re, `$1'${val}'`));
+    // A function, so a "$" the user typed is never read as a replacement pattern.
+    emit('update:modelValue', props.modelValue.replace(re, (_all, lead: string) => `${lead}${quoted}`));
   } else {
-    emit('update:modelValue', `${key} '${val}'\n${props.modelValue}`);
+    emit('update:modelValue', `${key} ${quoted}\n${props.modelValue}`);
   }
 }
 
@@ -98,7 +113,7 @@ function writeDependencies(nextDeps: string[]) {
     : '';
   const re = /dependencies\s*\{[\s\S]*?\}/m;
   if (re.test(props.modelValue)) {
-    emit('update:modelValue', props.modelValue.replace(re, block));
+    emit('update:modelValue', props.modelValue.replace(re, () => block));
   } else if (block) {
     emit('update:modelValue', `${props.modelValue.trimEnd()}\n\n${block}\n`);
   }
@@ -121,66 +136,110 @@ function removeDependency(dep: string) {
     <div class="vm-container">
       <header class="vm-head">
         <div>
-          <div class="vm-kicker"><Sparkles :size="12" /> Visual RedM Manifest Inspector</div>
+          <div class="vm-kicker"><SlidersHorizontal :size="12" aria-hidden="true" /> Resource settings</div>
           <h2>fxmanifest.lua</h2>
-          <p>Changes sync cleanly to your live <code>fxmanifest.lua</code> buffer in real time.</p>
+          <p>Changes here update <code>fxmanifest.lua</code> as you make them.</p>
         </div>
-        <button class="btn-code" @click="emit('switch-to-code')">
-          <FileCode2 :size="13" /> Edit Raw Lua
+        <button type="button" class="btn-code" @click="emit('switch-to-code')">
+          <FileCode2 :size="13" aria-hidden="true" /> Edit as Code
         </button>
       </header>
 
       <!-- Health Banner -->
-      <div class="health-banner" :class="{ ok: hasRdr3Warning && hasLua54 }">
-        <ShieldCheck v-if="hasRdr3Warning && hasLua54" :size="16" />
-        <AlertTriangle v-else :size="16" />
+      <div class="health-banner" :class="{ ok: hasRdr3Warning && hasLua54 }" role="status">
+        <ShieldCheck v-if="hasRdr3Warning && hasLua54" :size="16" aria-hidden="true" />
+        <AlertTriangle v-else :size="16" aria-hidden="true" />
         <span>
           {{
             hasRdr3Warning && hasLua54
-              ? 'RedM RDR3 manifest is healthy — prerelease warning & Lua 5.4 runtime enabled.'
-              : 'Action recommended: enable both rdr3_warning and Lua 5.4 for RedM compatibility & compile-time backtick hashes.'
+              ? 'This resource is set up correctly for RedM.'
+              : 'Turn on both switches below so this resource loads on RedM.'
           }}
         </span>
       </div>
 
       <!-- Core Runtime Flags -->
       <section class="vm-card">
-        <h3>Runtime &amp; Game Target</h3>
+        <h3>Game</h3>
         <div class="vm-grid2">
-          <div class="field">
-            <label>fx_version</label>
+          <div class="field" role="group" aria-labelledby="vm-fxversion-label">
+            <span id="vm-fxversion-label" class="field-label">fx_version</span>
             <div class="seg">
-              <button :class="{ active: fxVersion === 'cerulean' }" @click="setField('fx_version', 'cerulean')">cerulean</button>
-              <button :class="{ active: fxVersion === 'adamant' }" @click="setField('fx_version', 'adamant')">adamant</button>
+              <button
+                type="button"
+                :class="{ active: fxVersion === 'cerulean' }"
+                :aria-pressed="fxVersion === 'cerulean'"
+                @click="setField('fx_version', 'cerulean')"
+              >
+                cerulean
+              </button>
+              <button
+                type="button"
+                :class="{ active: fxVersion === 'adamant' }"
+                :aria-pressed="fxVersion === 'adamant'"
+                @click="setField('fx_version', 'adamant')"
+              >
+                adamant
+              </button>
             </div>
           </div>
-          <div class="field">
-            <label>game</label>
+          <div class="field" role="group" aria-labelledby="vm-game-label">
+            <span id="vm-game-label" class="field-label">game</span>
             <div class="seg">
-              <button :class="{ active: game === 'rdr3' }" @click="setField('game', 'rdr3')">rdr3 (RedM)</button>
-              <button :class="{ active: game === 'gta5' }" @click="setField('game', 'gta5')">gta5 (FiveM)</button>
+              <button
+                type="button"
+                :class="{ active: game === 'rdr3' }"
+                :aria-pressed="game === 'rdr3'"
+                @click="setField('game', 'rdr3')"
+              >
+                RedM (rdr3)
+              </button>
+              <button
+                type="button"
+                :class="{ active: game === 'gta5' }"
+                :aria-pressed="game === 'gta5'"
+                @click="setField('game', 'gta5')"
+              >
+                FiveM (gta5)
+              </button>
             </div>
           </div>
         </div>
 
         <div class="toggle-row">
           <div>
-            <strong>RedM Prerelease Warning (<code>rdr3_warning</code>)</strong>
-            <div class="sub">Required by RedM client/server or resource fails to load.</div>
+            <strong id="vm-warning-label">RedM warning line (<code>rdr3_warning</code>)</strong>
+            <div id="vm-warning-help" class="sub">RedM will not load the resource without this line.</div>
           </div>
           <label class="switch">
-            <input type="checkbox" :checked="hasRdr3Warning" @change="toggleRdr3Warning" />
+            <input
+              type="checkbox"
+              role="switch"
+              aria-labelledby="vm-warning-label"
+              aria-describedby="vm-warning-help"
+              :checked="hasRdr3Warning"
+              @change="toggleRdr3Warning"
+            />
             <span class="slider"></span>
           </label>
         </div>
 
         <div class="toggle-row">
           <div>
-            <strong>Lua 5.4 Runtime (<code>lua54 'yes'</code>)</strong>
-            <div class="sub">Enables compile-time backtick hashes (<code>`a_c_horse_arabian_white`</code>) &amp; faster GC.</div>
+            <strong id="vm-lua54-label">Lua 5.4 (<code>lua54 'yes'</code>)</strong>
+            <div id="vm-lua54-help" class="sub">
+              Lets you write model names in backticks, like <code>`a_c_horse_arabian_white`</code>.
+            </div>
           </div>
           <label class="switch">
-            <input type="checkbox" :checked="hasLua54" @change="toggleLua54" />
+            <input
+              type="checkbox"
+              role="switch"
+              aria-labelledby="vm-lua54-label"
+              aria-describedby="vm-lua54-help"
+              :checked="hasLua54"
+              @change="toggleLua54"
+            />
             <span class="slider"></span>
           </label>
         </div>
@@ -188,24 +247,24 @@ function removeDependency(dep: string) {
 
       <!-- Resource Metadata -->
       <section class="vm-card">
-        <h3>Metadata &amp; NUI</h3>
+        <h3>About</h3>
         <div class="vm-grid3">
           <div class="field">
-            <label>Author</label>
-            <input :value="author" class="input" placeholder="Your studio / name" @change="setField('author', ($event.target as HTMLInputElement).value)" />
+            <label class="field-label" for="vm-author">Author</label>
+            <input id="vm-author" :value="author" class="input" placeholder="Your name or team" @change="setField('author', ($event.target as HTMLInputElement).value)" />
           </div>
           <div class="field">
-            <label>Version</label>
-            <input :value="version" class="input" placeholder="1.0.0" @change="setField('version', ($event.target as HTMLInputElement).value)" />
+            <label class="field-label" for="vm-version">Version</label>
+            <input id="vm-version" :value="version" class="input" placeholder="1.0.0" @change="setField('version', ($event.target as HTMLInputElement).value)" />
           </div>
           <div class="field">
-            <label>ui_page (NUI)</label>
-            <input :value="uiPage" class="input" placeholder="web/index.html" @change="setField('ui_page', ($event.target as HTMLInputElement).value)" />
+            <label class="field-label" for="vm-uipage" title="Written to fxmanifest.lua as ui_page">Interface page</label>
+            <input id="vm-uipage" :value="uiPage" class="input" placeholder="web/index.html" @change="setField('ui_page', ($event.target as HTMLInputElement).value)" />
           </div>
         </div>
         <div class="field">
-          <label>Description</label>
-          <input :value="description" class="input" placeholder="Short resource summary" @change="setField('description', ($event.target as HTMLInputElement).value)" />
+          <label class="field-label" for="vm-description">Description</label>
+          <input id="vm-description" :value="description" class="input" placeholder="What this resource does" @change="setField('description', ($event.target as HTMLInputElement).value)" />
         </div>
       </section>
 
@@ -215,19 +274,26 @@ function removeDependency(dep: string) {
         <div class="dep-tags">
           <span v-for="d in dependencies" :key="d" class="dep-pill">
             <span>{{ d }}</span>
-            <button @click="removeDependency(d)"><X :size="11" /></button>
+            <button type="button" :title="`Remove ${d}`" :aria-label="`Remove ${d}`" @click="removeDependency(d)">
+              <X :size="11" aria-hidden="true" />
+            </button>
           </span>
-          <span v-if="dependencies.length === 0" class="sub">No dependencies declared yet.</span>
+          <span v-if="dependencies.length === 0" class="sub">
+            None yet. Add the resources that must start before this one.
+          </span>
         </div>
 
         <div class="dep-quick">
           <button
             v-for="cand in COMMON_DEPS.filter((c) => !dependencies.includes(c))"
             :key="cand"
+            type="button"
             class="quick-chip"
+            :title="`Add ${cand}`"
+            :aria-label="`Add ${cand}`"
             @click="addDependency(cand)"
           >
-            <Plus :size="10" /> {{ cand }}
+            <Plus :size="10" aria-hidden="true" /> {{ cand }}
           </button>
         </div>
 
@@ -235,16 +301,17 @@ function removeDependency(dep: string) {
           <input
             v-model="newDep"
             class="input"
-            placeholder="Add custom resource dependency…"
+            aria-label="Name of another resource to add"
+            placeholder="Type another resource's name"
             @keydown.enter="addDependency(newDep)"
           />
-          <button class="btn-add" @click="addDependency(newDep)">Add</button>
+          <button type="button" class="btn-add" @click="addDependency(newDep)">Add</button>
         </div>
       </section>
 
       <!-- Script Load Map -->
       <section class="vm-card">
-        <h3>Script Execution Map</h3>
+        <h3>Scripts this resource loads</h3>
         <div class="script-cols">
           <div class="script-col">
             <span class="col-tag shared">Shared ({{ sharedScripts.length }})</span>
@@ -350,7 +417,7 @@ function removeDependency(dep: string) {
 .vm-grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
 .vm-grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .field { display: flex; flex-direction: column; gap: 5px; }
-.field label {
+.field-label {
   font-size: 10.5px;
   font-weight: 600;
   text-transform: uppercase;
@@ -366,9 +433,17 @@ function removeDependency(dep: string) {
   color: var(--text);
   font-family: var(--mono);
   font-size: 12px;
-  outline: none;
 }
 .input:focus { border-color: var(--acc); }
+.input:focus-visible,
+.seg button:focus-visible,
+.btn-code:focus-visible,
+.btn-add:focus-visible,
+.quick-chip:focus-visible,
+.dep-pill button:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
 .seg {
   display: flex;
   gap: 3px;
@@ -387,7 +462,12 @@ function removeDependency(dep: string) {
   font-size: 12px;
   cursor: pointer;
 }
-.seg button.active { background: var(--acc-soft); color: var(--acc); font-weight: 600; }
+.seg button.active {
+  background: var(--acc-soft);
+  color: var(--acc);
+  font-weight: 700;
+  box-shadow: inset 0 0 0 1px var(--acc-border);
+}
 
 .toggle-row {
   display: flex;
@@ -412,6 +492,11 @@ function removeDependency(dep: string) {
 }
 .switch input:checked + .slider { background: var(--acc-soft); border-color: var(--acc); }
 .switch input:checked + .slider::before { transform: translateX(15px); background: var(--acc); }
+/* The real checkbox is hidden, so the track shows where the keyboard is. */
+.switch input:focus-visible + .slider {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+}
 
 .dep-tags, .dep-quick { display: flex; flex-wrap: wrap; gap: 6px; }
 .dep-pill {
@@ -420,7 +505,7 @@ function removeDependency(dep: string) {
   background: var(--acc-soft); border: 1px solid var(--acc-border);
   color: var(--acc); font-family: var(--mono); font-size: 11.5px;
 }
-.dep-pill button { border: none; background: transparent; color: inherit; cursor: pointer; padding: 0; display: inline-flex; }
+.dep-pill button { border: none; border-radius: 50%; background: transparent; color: inherit; cursor: pointer; padding: 0; display: inline-flex; }
 .quick-chip {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 3px 8px; border-radius: 6px;

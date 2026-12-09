@@ -58,11 +58,55 @@ pub struct FrameworkBadge {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceAnalysis {
     pub root_path: String,
+    pub workspace_kind: String, // "server" | "resource" | "folder"
+    pub parent_server_root: Option<String>,
     pub frameworks: Vec<FrameworkBadge>,
     pub resources: Vec<ResourceInfo>,
     pub events: Vec<EventNode>,
     pub diagnostics: Vec<Diagnostic>,
     pub total_files: usize,
+}
+
+fn has_txdata_server_cfg(root: &Path) -> bool {
+    let txdata = root.join("txData");
+    if !txdata.is_dir() {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(&txdata) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("server.cfg").is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Classify whether an opened folder is a full RedM server, a single RedM resource/script, or a plain folder.
+/// When a single resource sits inside a server's `resources/` tree, also returns the enclosing server root.
+pub fn classify_workspace_root(root: &Path) -> (&'static str, Option<String>) {
+    if root.join("fxmanifest.lua").is_file() || root.join("__resource.lua").is_file() {
+        let mut cur = root.parent();
+        for _ in 0..4 {
+            let Some(ancestor) = cur else { break };
+            if ancestor.join("server.cfg").is_file() {
+                return ("resource", Some(ancestor.to_string_lossy().to_string()));
+            }
+            cur = ancestor.parent();
+        }
+        return ("resource", None);
+    }
+
+    if root.join("server.cfg").is_file()
+        || root.join("resources").is_dir()
+        || root.join("server-data").join("server.cfg").is_file()
+        || has_txdata_server_cfg(root)
+    {
+        return ("server", None);
+    }
+
+    ("folder", None)
 }
 
 static RE_INVOKE_NATIVE: Lazy<Regex> =
@@ -204,6 +248,9 @@ pub fn lint_lua_content(
     redlookup: Option<&RedLookupEngine>,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
+    // With no reference data loaded, nothing can be called "unknown": stay quiet instead of
+    // flagging every native in the file as an error.
+    let redlookup = redlookup.filter(|rl| rl.has_data());
     let lower_path = file_path.replace('\\', "/").to_ascii_lowercase();
     let is_manifest = lower_path.ends_with("fxmanifest.lua");
 
@@ -270,7 +317,7 @@ pub fn lint_lua_content(
             severity: "warning".into(),
             category: "lifecycle".into(),
             message: "Creates UI Prompts or Blips without an `onResourceStop` cleanup handler.".into(),
-            suggestion: Some("Add `AddEventHandler('onResourceStop', function(res) ... end)` to delete prompts/blips cleanly during HMR or `ensure` reloads.".into()),
+            suggestion: Some("Add `AddEventHandler('onResourceStop', function(res) ... end)` to delete prompts and blips when the resource stops or restarts.".into()),
             file_path: file_path.into(),
             line: 1,
             col: 1,
@@ -605,8 +652,12 @@ pub fn analyze_workspace(
         })
         .collect();
 
+    let (workspace_kind, parent_server_root) = classify_workspace_root(root);
+
     WorkspaceAnalysis {
         root_path: root.to_string_lossy().to_string(),
+        workspace_kind: workspace_kind.to_string(),
+        parent_server_root,
         frameworks,
         resources,
         events,
@@ -756,5 +807,56 @@ end)
             "expected Feather or Overextended detected, got {:?}",
             analysis.frameworks
         );
+    }
+
+    #[test]
+    fn classifies_single_resource_inside_server_and_finds_parent_server() {
+        let root = std::env::temp_dir().join(format!("scout_ws_nested_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let server_dir = root.join("server-data");
+        let res_dir = server_dir.join("resources").join("[local]").join("my_script");
+        fs::create_dir_all(&res_dir).unwrap();
+        fs::write(server_dir.join("server.cfg"), "sv_hostname \"Test\"\n").unwrap();
+        fs::write(res_dir.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'rdr3'\n").unwrap();
+
+        let (kind, parent) = classify_workspace_root(&res_dir);
+        assert_eq!(kind, "resource");
+        assert_eq!(parent.as_deref(), Some(server_dir.to_string_lossy().as_ref()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifies_standalone_resource_without_parent_server() {
+        let root = std::env::temp_dir().join(format!("scout_ws_standalone_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'rdr3'\n").unwrap();
+
+        let (kind, parent) = classify_workspace_root(&root);
+        assert_eq!(kind, "resource");
+        assert!(parent.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifies_server_root_and_plain_folder() {
+        let root = std::env::temp_dir().join(format!("scout_ws_kinds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let srv_cfg = root.join("srv_cfg");
+        let srv_tx = root.join("srv_tx");
+        let plain = root.join("plain");
+        fs::create_dir_all(&srv_cfg).unwrap();
+        fs::create_dir_all(srv_tx.join("txData").join("Base.base")).unwrap();
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(srv_cfg.join("server.cfg"), "ensure chat\n").unwrap();
+        fs::write(srv_tx.join("txData").join("Base.base").join("server.cfg"), "ensure chat\n").unwrap();
+
+        assert_eq!(classify_workspace_root(&srv_cfg), ("server", None));
+        assert_eq!(classify_workspace_root(&srv_tx), ("server", None));
+        assert_eq!(classify_workspace_root(&plain), ("folder", None));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

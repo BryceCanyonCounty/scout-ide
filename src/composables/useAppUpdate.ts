@@ -12,7 +12,7 @@ import { friendlyError, isTauriRuntime } from './useBackend';
 
 export type AppUpdateStatus =
   | 'idle'
-  | 'checking'
+  | 'checking' // only a check the user asked for; background checks never show this
   | 'available' // a newer version exists, nothing downloaded yet
   | 'downloading'
   | 'ready' // downloaded and verified, waiting for a restart
@@ -37,92 +37,186 @@ export const appUpdate = reactive({
   lastChecked: null as number | null,
 });
 
+/** The update on offer. It holds a resource in the backend, so it is closed when dropped. */
 let pending: Update | null = null;
+/** `pending` has been downloaded and only needs installing. */
+let downloaded = false;
+/** Which step the current error came from, so "Try Again" repeats that step and no other. */
+let failedStep: 'check' | 'download' | 'install' = 'check';
+/** Goes up with every check and every download, so an older check's late answer is dropped. */
+let checkRun = 0;
 let started = false;
+let beforeInstall: (() => Promise<boolean>) | null = null;
+/** The before-install question is on screen; a second "Restart Now" must not ask it twice. */
+let askingBeforeInstall = false;
 
 const FIRST_CHECK_DELAY_MS = 8_000;
 const RECHECK_EVERY_MS = 4 * 60 * 60 * 1000;
 
-/** `quiet` is the background check: it never shows an error, only a found update. */
-export async function checkForAppUpdate(quiet = false) {
-  if (['checking', 'downloading', 'ready', 'installing'].includes(appUpdate.status)) {
-    // Already busy or already holding an update: a manual check just brings the popup back.
-    if (!quiet && appUpdate.status !== 'checking') appUpdate.promptOpen = true;
-    return;
-  }
-  if (!isTauriRuntime()) {
-    if (!quiet) {
-      appUpdate.status = 'error';
-      appUpdate.error = 'Updates are checked in the Scout IDE desktop app.';
-    }
-    return;
-  }
-  const before = appUpdate.status;
-  appUpdate.status = 'checking';
-  appUpdate.error = '';
-  try {
-    const found = await check({ timeout: 30_000 });
-    appUpdate.lastChecked = Date.now();
-    if (found) {
-      const isNew = found.version !== appUpdate.version;
-      pending = found;
-      appUpdate.version = found.version;
-      appUpdate.notes = (found.body ?? '').trim();
-      appUpdate.date = found.date ?? '';
-      appUpdate.status = 'available';
-      // The background check does not nag again about a version the user already put off.
-      if (!quiet || isNew) appUpdate.promptOpen = true;
-    } else {
-      pending = null;
-      appUpdate.version = '';
-      appUpdate.status = 'current';
-    }
-  } catch (err) {
-    if (quiet) {
-      appUpdate.status = before === 'available' ? 'available' : 'idle';
-    } else {
-      appUpdate.status = 'error';
-      appUpdate.error = `Could not check for updates. ${friendlyError(err)}`;
-    }
-  }
+function release(update: Update | null) {
+  update?.close().catch(() => {});
 }
 
-/** Download the update while the user keeps working. */
+/** Where to settle when nothing is in progress: on the update we hold, or on nothing. */
+function restingStatus(): AppUpdateStatus {
+  if (!pending) return 'idle';
+  return downloaded ? 'ready' : 'available';
+}
+
+function fail(step: typeof failedStep, message: string) {
+  failedStep = step;
+  appUpdate.status = 'error';
+  appUpdate.error = message;
+  // A download or install can fail while the popup is closed. The user started it, so tell them.
+  if (step !== 'check') appUpdate.promptOpen = true;
+}
+
+/** The user can see the update state right now, in the popup or on the Updates page. */
+function onScreen() {
+  return appUpdate.promptOpen || appUpdate.pageOpen;
+}
+
+/**
+ * Installing restarts the app. Register a guard that settles unsaved work first: it resolves
+ * true to go ahead, or false to call the restart off (the update stays ready for later).
+ * Pass null to remove it.
+ */
+export function setBeforeAppUpdateInstall(guard: (() => Promise<boolean>) | null) {
+  beforeInstall = guard;
+}
+
+/**
+ * `quiet` is the background check. It never changes what is on screen except to offer a
+ * version the user has not seen yet: no "checking" state, no errors, and it never takes
+ * away a prompt the user is looking at.
+ */
+export async function checkForAppUpdate(quiet = false) {
+  const status = appUpdate.status;
+  if (status === 'downloading' || status === 'ready' || status === 'installing') {
+    // Already holding an update: a manual check just brings the popup back.
+    if (!quiet) appUpdate.promptOpen = true;
+    return;
+  }
+  if (status === 'checking') return;
+  // An error the user can see waits for their answer.
+  if (quiet && status === 'error' && onScreen()) return;
+  if (!isTauriRuntime()) {
+    if (!quiet) fail('check', 'Updates are checked in the Scout IDE desktop app.');
+    return;
+  }
+
+  const run = ++checkRun;
+  if (!quiet) {
+    appUpdate.status = 'checking';
+    appUpdate.error = '';
+  }
+  const expected = appUpdate.status;
+  /** Something else happened while we waited (a newer check, or the user started the download). */
+  const superseded = () => run !== checkRun || appUpdate.status !== expected;
+
+  let found: Update | null;
+  try {
+    found = await check({ timeout: 30_000 });
+  } catch (err) {
+    if (!superseded() && !quiet) fail('check', `Could not check for updates. ${friendlyError(err)}`);
+    return;
+  }
+  if (superseded()) {
+    release(found);
+    return;
+  }
+  appUpdate.lastChecked = Date.now();
+
+  if (found) {
+    const isNew = found.version !== appUpdate.version;
+    release(pending);
+    pending = found;
+    downloaded = false;
+    appUpdate.version = found.version;
+    appUpdate.notes = (found.body ?? '').trim();
+    appUpdate.date = found.date ?? '';
+    appUpdate.error = '';
+    appUpdate.status = 'available';
+    // The background check does not nag again about a version the user already put off.
+    if (!quiet || isNew) appUpdate.promptOpen = true;
+    return;
+  }
+
+  // Nothing newer. If the background check finds that an offer the user is looking at has
+  // gone, leave the offer alone rather than pull it from under their cursor.
+  if (quiet && expected === 'available' && onScreen()) return;
+  release(pending);
+  pending = null;
+  downloaded = false;
+  appUpdate.version = '';
+  appUpdate.notes = '';
+  appUpdate.date = '';
+  appUpdate.error = '';
+  appUpdate.status = 'current';
+  appUpdate.promptOpen = false;
+}
+
+/** Download the update while the user keeps working. The popup comes back when it is ready. */
 export async function downloadAppUpdate() {
-  if (!pending || appUpdate.status === 'downloading') return;
+  if (!pending || appUpdate.status !== 'available') return;
+  const update = pending;
+  checkRun++; // a background check still in flight must not swap out the update being downloaded
   appUpdate.status = 'downloading';
   appUpdate.error = '';
   appUpdate.received = 0;
   appUpdate.total = 0;
   appUpdate.promptOpen = true;
   try {
-    await pending.download((event) => {
+    await update.download((event) => {
       if (event.event === 'Started') appUpdate.total = event.data.contentLength ?? 0;
       else if (event.event === 'Progress') appUpdate.received += event.data.chunkLength;
     });
-    appUpdate.status = 'ready';
   } catch (err) {
-    appUpdate.status = 'error';
-    appUpdate.error = `The update could not be downloaded. ${friendlyError(err)}`;
+    fail('download', `The update could not be downloaded. ${friendlyError(err)}`);
+    return;
   }
+  downloaded = true;
+  appUpdate.status = 'ready';
+  // The user may have closed the popup while it downloaded: tell them it is ready.
+  appUpdate.promptOpen = true;
 }
 
-/** Install what was downloaded. The app closes and comes back on the new version. */
+/**
+ * Install what was downloaded. The app closes and comes back on the new version.
+ * Every restart goes through here, so unsaved work is always settled first.
+ */
 export async function installAppUpdate() {
-  if (!pending || appUpdate.status !== 'ready') return;
+  if (!pending || appUpdate.status !== 'ready' || askingBeforeInstall) return;
+  if (beforeInstall) {
+    askingBeforeInstall = true;
+    let goAhead = false;
+    try {
+      goAhead = await beforeInstall();
+    } catch {
+      goAhead = false; // if the question itself failed, do not restart over unsaved work
+    } finally {
+      askingBeforeInstall = false;
+    }
+    if (!goAhead || !pending || appUpdate.status !== 'ready') return;
+  }
   appUpdate.status = 'installing';
+  appUpdate.error = '';
   try {
     await pending.install();
     await relaunch();
   } catch (err) {
-    appUpdate.status = 'error';
-    appUpdate.error = `The update could not be installed. ${friendlyError(err)}`;
+    fail('install', `The update could not be installed. ${friendlyError(err)}`);
   }
 }
 
-/** After an error: go back to the step that failed. */
+/** After an error: repeat the step that failed. */
 export async function retryAppUpdate() {
-  if (pending) {
+  if (appUpdate.status !== 'error') return;
+  if (failedStep === 'install' && pending && downloaded) {
+    appUpdate.status = 'ready';
+    appUpdate.error = '';
+    await installAppUpdate();
+  } else if (failedStep !== 'check' && pending) {
     appUpdate.status = 'available';
     await downloadAppUpdate();
   } else {
@@ -132,7 +226,10 @@ export async function retryAppUpdate() {
 
 export function dismissAppUpdate() {
   appUpdate.promptOpen = false;
-  if (appUpdate.status === 'error') appUpdate.status = pending ? 'available' : 'idle';
+  if (appUpdate.status === 'error') {
+    appUpdate.status = restingStatus();
+    appUpdate.error = '';
+  }
 }
 
 /** Call once at launch: reads the version, then checks shortly after start and every few hours. */

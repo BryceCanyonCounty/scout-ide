@@ -33,6 +33,9 @@
     "targets": "all",
     "publisher": "BCC Scripts",
     "shortDescription": "RedM-first AI IDE, Visual Studios & Agent Harness by BCC Scripts (RedLookup Family)",
+    "resources": [
+      "resources/redlookup-data/**/*"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

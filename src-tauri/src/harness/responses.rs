@@ -163,17 +163,44 @@ pub(super) fn run_openai_responses_loop(
     // dropped for the rest of the turn the first time a model turns it down.
     let mut send_effort = deep_think;
 
+    // Ends the turn when a model call fails or the user presses Stop. Whatever Scout already
+    // did (steps run, files changed, undo copies) is always handed back, so open files reload
+    // and every change can still be undone.
+    macro_rules! end_early {
+        ($msg:expr) => {{
+            let msg: String = $msg;
+            if services.cancel.load(Ordering::Relaxed) {
+                return Ok(stopped_turn(None, traces, edited_files, checkpoints, budget, provider_label));
+            }
+            if traces.is_empty() {
+                return Err(anyhow!(msg));
+            }
+            return Ok(stopped_turn(Some(msg), traces, edited_files, checkpoints, budget, provider_label))
+        }};
+    }
+
+    let send = |payload: &Value| -> std::result::Result<Value, ProviderHttpError> {
+        let (key, body) = (api_key.to_string(), payload.clone());
+        run_cancellable(&services.cancel, move || post(&key, &body)).unwrap_or_else(|| {
+            Err(ProviderHttpError {
+                status: 0,
+                message: "The model stopped answering part-way through.".into(),
+            })
+        })
+    };
+
     for step in 0..max_steps {
+        if services.cancel.load(Ordering::Relaxed) {
+            end_early!(String::new());
+        }
         mask_old_outputs(&mut input, 4);
 
         on_event(AgentStreamEvent {
             kind: "status".into(),
-            message: format!(
-                "{} (openai · step {}/{})",
-                if deep_think { "Deep thinking" } else { "Reasoning" },
-                step + 1,
-                max_steps
-            ),
+            message: {
+                let _ = deep_think;
+                if step == 0 { "Thinking…".to_string() } else { format!("Thinking… (step {})", step + 1) }
+            },
             tool: None,
             ok: None,
         });
@@ -190,18 +217,21 @@ pub(super) fn run_openai_responses_loop(
             payload["reasoning"] = json!({ "effort": "high" });
         }
 
-        let response = match post(api_key, &payload) {
+        let response = match send(&payload) {
             Ok(v) => v,
             Err(err) if err.status == 400 && send_effort => {
                 send_effort = false;
                 payload.as_object_mut().map(|o| o.remove("reasoning"));
-                post(api_key, &payload).map_err(|e| anyhow!(e.message))?
+                match send(&payload) {
+                    Ok(v) => v,
+                    Err(e) => end_early!(e.message),
+                }
             }
-            Err(err) => return Err(anyhow!(err.message)),
+            Err(err) => end_early!(err.message),
         };
 
         if let Some(msg) = response.pointer("/error/message").and_then(|v| v.as_str()) {
-            return Err(anyhow!("openai could not finish the request: {msg}"));
+            end_early!(format!("OpenAI could not finish the request: {msg}"));
         }
 
         let parsed = parse_output(&response);
@@ -223,7 +253,7 @@ pub(super) fn run_openai_responses_loop(
                 });
             }
             if reply.trim().is_empty() {
-                return Err(anyhow!("Empty model response from openai"));
+                end_early!("OpenAI sent back an empty reply.".to_string());
             }
             return Ok(AgentTurnResponse {
                 reply,

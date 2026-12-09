@@ -2,6 +2,7 @@ pub mod checkpoints;
 pub mod compaction;
 pub mod memory;
 pub mod models;
+pub mod paths;
 mod responses;
 pub mod skills;
 
@@ -11,18 +12,21 @@ use crate::harness::compaction::{
     build_compact_repo_map, compact_chat_history, mask_old_tool_outputs, ContextBudgetInfo,
 };
 use crate::harness::memory::{EpisodicTurn, MemoryEngine};
+use crate::harness::paths::{resolve_in_workspace, Access};
 use crate::harness::skills::{build_skills_prompt_index, load_skill_by_name};
 use crate::hmr::{
     simulator::{check_lua_syntax, run_headless_lua},
     HmrManager,
 };
 use crate::redlookup::RedLookupEngine;
-use crate::workspace::{read_dir_tree, read_text_file, search_in_workspace, write_text_file};
+use crate::workspace::{
+    is_non_utf8_file, read_dir_tree, read_text_file, search_in_workspace, write_text_file,
+};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use walkdir::WalkDir;
@@ -114,6 +118,74 @@ pub struct HarnessServices {
     pub hmr: Arc<HmrManager>,
     pub memory: Arc<MemoryEngine>,
     pub checkpoints: Arc<CheckpointStore>,
+    /// Set when the user presses Stop. Checked before every model call and every tool.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Run a blocking model call on its own thread so Stop takes effect at once, not after the
+/// provider's timeout. A call that is abandoned finishes in the background and is dropped.
+/// Returns `None` when the user stopped the turn (or the call died without an answer).
+pub(crate) fn run_cancellable<T: Send + 'static>(
+    cancel: &AtomicBool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(value) => return Some(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// The reply for a turn that ended before the model finished: stopped by the user
+/// (`problem` is `None`) or cut short by a failed model call.
+pub(crate) fn stopped_turn(
+    problem: Option<String>,
+    traces: Vec<AgentToolTrace>,
+    edited_files: Vec<String>,
+    checkpoints: Vec<CheckpointSummary>,
+    budget: ContextBudgetInfo,
+    provider_used: String,
+) -> AgentTurnResponse {
+    let mut reply = match problem {
+        None => "Stopped.".to_string(),
+        Some(why) => format!("Scout had to stop before it finished.\n\n{}", why),
+    };
+    match edited_files.len() {
+        0 => {}
+        1 => reply.push_str("\n\nIt had already changed 1 file. The change is listed above, and you can undo it there."),
+        n => reply.push_str(&format!(
+            "\n\nIt had already changed {} files. Each change is listed above, and you can undo any of them there.",
+            n
+        )),
+    }
+    AgentTurnResponse {
+        reply,
+        traces,
+        edited_files,
+        checkpoints,
+        budget,
+        provider_used,
+    }
+}
+
+/// Just the file name, for messages people read.
+fn file_label(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn tool_err(message: impl Into<String>) -> (String, bool, String) {
+    let message = message.into();
+    (json!({ "error": message }).to_string(), false, message)
 }
 
 pub fn check_providers_health(mcp_url: Option<&str>) -> ProviderHealth {
@@ -219,6 +291,7 @@ pub fn run_agent_turn(
     services: &HarnessServices,
     on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
 ) -> Result<AgentTurnResponse> {
+    services.cancel.store(false, Ordering::Relaxed);
     run_agent_loop(req, services, on_event, false)
 }
 
@@ -232,11 +305,7 @@ fn run_agent_loop(
     if budget.compacted && !is_subagent {
         on_event(AgentStreamEvent {
             kind: "compacted".into(),
-            message: format!(
-                "Auto-compacted session context ({}% of {}k budget)",
-                budget.usage_pct,
-                budget.max_tokens / 1000
-            ),
+            message: "Summarized the earlier part of this chat to free up room".to_string(),
             tool: None,
             ok: Some(true),
         });
@@ -295,7 +364,7 @@ fn run_agent_loop(
         let _ = MemoryEngine::append_episodic_turn(req.workspace_root.as_deref(), session_id, &turn);
         on_event(AgentStreamEvent {
             kind: "done".into(),
-            message: "Scout turn complete".into(),
+            message: "Done".into(),
             tool: None,
             ok: Some(true),
         });
@@ -354,10 +423,40 @@ fn run_anthropic_loop(
         && endpoint.starts_with("https://api.anthropic.com/");
     let mut served_model = req.model.clone();
 
+    // Ends the turn when a model call fails or the user presses Stop. Whatever Scout already
+    // did (steps run, files changed, undo copies) is always handed back, so open files reload
+    // and every change can still be undone.
+    macro_rules! end_early {
+        ($msg:expr) => {{
+            let msg: String = $msg;
+            if services.cancel.load(Ordering::Relaxed) {
+                return Ok(stopped_turn(None, traces, edited_files, checkpoints, budget, format!("Anthropic ({})", served_model)));
+            }
+            if traces.is_empty() {
+                return Err(anyhow!(msg));
+            }
+            return Ok(stopped_turn(Some(msg), traces, edited_files, checkpoints, budget, format!("Anthropic ({})", served_model)))
+        }};
+    }
+
+    let post = |payload: &Value, fallbacks: bool| -> std::result::Result<Value, ProviderHttpError> {
+        let (endpoint, key, body) = (endpoint.clone(), api_key.clone(), payload.clone());
+        run_cancellable(&services.cancel, move || post_anthropic(&endpoint, &key, &body, fallbacks))
+            .unwrap_or_else(|| {
+                Err(ProviderHttpError {
+                    status: 0,
+                    message: "The model stopped answering part-way through.".into(),
+                })
+            })
+    };
+
     for step in 0..max_steps {
+        if services.cancel.load(Ordering::Relaxed) {
+            end_early!(String::new());
+        }
         on_event(AgentStreamEvent {
             kind: "status".into(),
-            message: format!("Thinking (Anthropic · step {}/{})", step + 1, max_steps),
+            message: if step == 0 { "Thinking…".to_string() } else { format!("Thinking… (step {})", step + 1) },
             tool: None,
             ok: None,
         });
@@ -382,7 +481,7 @@ fn run_anthropic_loop(
             payload["fallbacks"] = json!("default");
         }
 
-        let val = match post_anthropic(&endpoint, &api_key, &payload, use_fallbacks) {
+        let val = match post(&payload, use_fallbacks) {
             Ok(v) => v,
             // If the fallback option itself is what was rejected, carry on without it.
             Err(e) if use_fallbacks && e.status == 400 => {
@@ -390,9 +489,12 @@ fn run_anthropic_loop(
                 if let Some(obj) = payload.as_object_mut() {
                     obj.remove("fallbacks");
                 }
-                post_anthropic(&endpoint, &api_key, &payload, false).map_err(|e| anyhow!(e.message))?
+                match post(&payload, false) {
+                    Ok(v) => v,
+                    Err(e) => end_early!(e.message),
+                }
             }
-            Err(e) => return Err(anyhow!(e.message)),
+            Err(e) => end_early!(e.message),
         };
 
         if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
@@ -687,19 +789,35 @@ fn run_openai_compat_loop(
     };
     let deep_think = req.thinking_mode.as_deref() == Some("deep");
 
+    // Ends the turn when a model call fails or the user presses Stop. Whatever Scout already
+    // did (steps run, files changed, undo copies) is always handed back, so open files reload
+    // and every change can still be undone.
+    macro_rules! end_early {
+        ($msg:expr) => {{
+            let msg: String = $msg;
+            if services.cancel.load(Ordering::Relaxed) {
+                return Ok(stopped_turn(None, traces, edited_files, checkpoints, budget, provider_label));
+            }
+            if traces.is_empty() {
+                return Err(anyhow!(msg));
+            }
+            return Ok(stopped_turn(Some(msg), traces, edited_files, checkpoints, budget, provider_label))
+        }};
+    }
+
     for step in 0..max_steps {
+        if services.cancel.load(Ordering::Relaxed) {
+            end_early!(String::new());
+        }
         // Mask older bulky tool outputs to preserve KV cache & prevent context rot
         mask_old_tool_outputs(&mut messages, 4);
 
         on_event(AgentStreamEvent {
             kind: "status".into(),
-            message: format!(
-                "{} ({} · step {}/{})",
-                if deep_think { "Deep thinking" } else { "Reasoning" },
-                req.provider,
-                step + 1,
-                max_steps
-            ),
+            message: {
+                let _ = deep_think;
+                if step == 0 { "Thinking…".to_string() } else { format!("Thinking… (step {})", step + 1) }
+            },
             tool: None,
             ok: None,
         });
@@ -720,27 +838,22 @@ fn run_openai_compat_loop(
             payload["chat_template_kwargs"] = json!({ "enable_thinking": deep_think });
         }
 
-        let mut http_req = ureq::post(&endpoint)
-            .timeout(Duration::from_secs(90))
-            .set("Content-Type", "application/json");
-        if req.provider == "openrouter" {
-            http_req = http_req
-                .set("HTTP-Referer", "https://redlookup.com")
-                .set("X-Title", "Scout IDE");
-        }
-        if let Some(ref key) = req.api_key.as_ref().filter(|k| !k.trim().is_empty()) {
-            http_req = http_req.set("Authorization", &format!("Bearer {}", key.trim()));
-        }
+        let answer = {
+            let (endpoint, provider, key) = (endpoint.clone(), req.provider.clone(), req.api_key.clone());
+            run_cancellable(&services.cancel, move || {
+                post_openai_compat(&endpoint, &provider, key.as_deref(), payload)
+            })
+            .unwrap_or_else(|| Err("The model stopped answering part-way through.".into()))
+        };
+        let val = match answer {
+            Ok(v) => v,
+            Err(message) => end_early!(message),
+        };
 
-        let resp = http_req
-            .send_json(payload)
-            .map_err(|e| anyhow!(provider_http_error(&req.provider, &endpoint, e).message))?;
-        let val: Value = resp.into_json()?;
-
-        let choice_msg = val
-            .pointer("/choices/0/message")
-            .cloned()
-            .ok_or_else(|| anyhow!("Empty model response from {}", req.provider))?;
+        let choice_msg = match val.pointer("/choices/0/message").cloned() {
+            Some(m) => m,
+            None => end_early!(format!("{} sent back an empty reply.", req.provider)),
+        };
 
         let tool_calls = choice_msg
             .get("tool_calls")
@@ -847,6 +960,32 @@ fn run_openai_compat_loop(
     })
 }
 
+/// One chat-completions call to an OpenAI-compatible server (the built-in model, OpenRouter,
+/// Gemini, or a custom endpoint). Errors come back as a sentence a person can read.
+fn post_openai_compat(
+    endpoint: &str,
+    provider: &str,
+    api_key: Option<&str>,
+    payload: Value,
+) -> std::result::Result<Value, String> {
+    let mut http_req = ureq::post(endpoint)
+        .timeout(Duration::from_secs(90))
+        .set("Content-Type", "application/json");
+    if provider == "openrouter" {
+        http_req = http_req
+            .set("HTTP-Referer", "https://redlookup.com")
+            .set("X-Title", "Scout IDE");
+    }
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        http_req = http_req.set("Authorization", &format!("Bearer {}", key));
+    }
+    let resp = http_req
+        .send_json(payload)
+        .map_err(|e| provider_http_error(provider, endpoint, e).message)?;
+    resp.into_json::<Value>()
+        .map_err(|e| format!("{} sent a reply Scout could not read: {}", provider, e))
+}
+
 /// Deterministic post-edit verification hook: auto-runs real Lua 5.4 syntax check,
 /// 29,967-entry RedLookup hash audit, RedM linter, AND headless Cfx/RedM Lua 5.4 Simulator
 /// right after every `.lua` file edit so the agent self-heals immediately with zero wasted turns!
@@ -932,7 +1071,11 @@ fn execute_agent_tool(
     edited_files: &mut Vec<String>,
     checkpoints: &mut Vec<CheckpointSummary>,
 ) -> (String, bool, String) {
+    if services.cancel.load(Ordering::Relaxed) {
+        return tool_err("Stopped by the user before this step ran.");
+    }
     let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+    let root = req.workspace_root.as_deref();
 
     match name {
         // ---------- Skills (Progressive Disclosure) ----------
@@ -1071,7 +1214,11 @@ fn execute_agent_tool(
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
             let end = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            match read_text_file(&PathBuf::from(path)) {
+            let pb = match resolve_in_workspace(root, path, Access::Read) {
+                Ok(p) => p,
+                Err(e) => return tool_err(e),
+            };
+            match read_text_file(&pb) {
                 Ok(txt) => {
                     let sliced = if end > 0 && end >= start {
                         txt.lines()
@@ -1086,17 +1233,21 @@ fn execute_agent_tool(
                     };
                     (sliced, true, format!("Read {}", path))
                 }
-                Err(e) => (json!({ "error": e.to_string() }).to_string(), false, e.to_string()),
+                Err(e) => tool_err(format!("{:#}", e)),
             }
         }
         "list_directory" => {
             let path = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .or(req.workspace_root.as_deref())
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or(".");
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(2).min(4) as usize;
-            match read_dir_tree(&PathBuf::from(path), depth) {
+            let pb = match resolve_in_workspace(root, path, Access::Read) {
+                Ok(p) => p,
+                Err(e) => return tool_err(e),
+            };
+            match read_dir_tree(&pb, depth) {
                 Ok(nodes) => {
                     let out = serde_json::to_string(&nodes).unwrap_or_else(|_| "[]".into());
                     (out, true, format!("Listed {} entries in {}", nodes.len(), path))
@@ -1110,7 +1261,10 @@ fn execute_agent_tool(
                 .and_then(|v| v.as_str())
                 .unwrap_or(".lua")
                 .to_ascii_lowercase();
-            let root = req.workspace_root.as_deref().unwrap_or(".");
+            let root = match resolve_in_workspace(root, ".", Access::Read) {
+                Ok(p) => p,
+                Err(e) => return tool_err(e),
+            };
             let mut matches = Vec::new();
             for entry in WalkDir::new(root)
                 .max_depth(6)
@@ -1136,8 +1290,11 @@ fn execute_agent_tool(
         }
         "search_workspace" => {
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let root = req.workspace_root.as_deref().unwrap_or(".");
-            let hits = search_in_workspace(&PathBuf::from(root), q, 35, false, false, None);
+            let root = match resolve_in_workspace(root, ".", Access::Read) {
+                Ok(p) => p,
+                Err(e) => return tool_err(e),
+            };
+            let hits = search_in_workspace(&root, q, 35, false, false, None);
             let count = hits.len();
             (
                 serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()),
@@ -1165,13 +1322,17 @@ fn execute_agent_tool(
                     "Missing edit_file arguments".into(),
                 );
             }
-            let pb = PathBuf::from(path);
-            let Ok(existing) = read_text_file(&pb) else {
-                return (
-                    json!({ "error": format!("File not found: {}", path) }).to_string(),
-                    false,
-                    format!("File not found: {}", path),
-                );
+            let pb = match resolve_in_workspace(root, path, Access::Write) {
+                Ok(p) => p,
+                Err(e) => return tool_err(e),
+            };
+            let path_string = pb.to_string_lossy().to_string();
+            let path = path_string.as_str();
+            // The real reason matters here: "not found" would invite the model to recreate
+            // (and so overwrite) a file that exists but is not UTF-8 text.
+            let existing = match read_text_file(&pb) {
+                Ok(text) => text,
+                Err(e) => return tool_err(format!("{:#}", e)),
             };
             if !existing.contains(target) {
                 return (
@@ -1180,7 +1341,10 @@ fn execute_agent_tool(
                     format!("Target mismatch in {}", path),
                 );
             }
-            let cp = services.checkpoints.capture(&pb, "edit_file");
+            let cp = match services.checkpoints.capture(&pb, "edit_file") {
+                Ok(cp) => cp,
+                Err(e) => return tool_err(format!("{:#}", e)),
+            };
             let updated = existing.replacen(target, replacement, 1);
             match write_text_file(&pb, &updated) {
                 Ok(()) => {
@@ -1188,7 +1352,7 @@ fn execute_agent_tool(
                     checkpoints.push(cp.clone());
                     on_event(AgentStreamEvent {
                         kind: "checkpoint".into(),
-                        message: format!("Saved checkpoint {} for {}", cp.id, path),
+                        message: format!("Kept an undo copy of {}", file_label(path)),
                         tool: Some("edit_file".into()),
                         ok: Some(true),
                     });
@@ -1209,7 +1373,7 @@ fn execute_agent_tool(
                     };
                     (out, errs == 0, summary)
                 }
-                Err(e) => (json!({ "error": e.to_string() }).to_string(), false, e.to_string()),
+                Err(e) => tool_err(format!("{:#}", e)),
             }
         }
         "write_file" => {
@@ -1222,15 +1386,32 @@ fn execute_agent_tool(
             }
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let pb = PathBuf::from(path);
-            let cp = services.checkpoints.capture(&pb, "write_file");
+            let pb = match resolve_in_workspace(root, path, Access::Write) {
+                Ok(p) => p,
+                Err(e) => return tool_err(e),
+            };
+            let path_string = pb.to_string_lossy().to_string();
+            let path = path_string.as_str();
+            if pb.is_dir() {
+                return tool_err(format!("{} is a folder, not a file.", path));
+            }
+            if is_non_utf8_file(&pb) {
+                return tool_err(format!(
+                    "{} already exists and is not saved as UTF-8 text. Scout left it alone so nothing in it is lost. Ask the user to save it again as UTF-8 first.",
+                    path
+                ));
+            }
+            let cp = match services.checkpoints.capture(&pb, "write_file") {
+                Ok(cp) => cp,
+                Err(e) => return tool_err(format!("{:#}", e)),
+            };
             match write_text_file(&pb, content) {
                 Ok(()) => {
                     edited_files.push(path.to_string());
                     checkpoints.push(cp.clone());
                     on_event(AgentStreamEvent {
                         kind: "checkpoint".into(),
-                        message: format!("Saved checkpoint {} for {}", cp.id, path),
+                        message: format!("Kept an undo copy of {}", file_label(path)),
                         tool: Some("write_file".into()),
                         ok: Some(true),
                     });
@@ -1253,7 +1434,7 @@ fn execute_agent_tool(
                         ),
                     )
                 }
-                Err(e) => (json!({ "error": e.to_string() }).to_string(), false, e.to_string()),
+                Err(e) => tool_err(format!("{:#}", e)),
             }
         }
 
@@ -1268,7 +1449,11 @@ fn execute_agent_tool(
                 .get("content")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .or_else(|| read_text_file(&PathBuf::from(path)).ok())
+                .or_else(|| {
+                    resolve_in_workspace(root, path, Access::Read)
+                        .ok()
+                        .and_then(|p| read_text_file(&p).ok())
+                })
                 .or_else(|| req.active_file_content.clone())
                 .unwrap_or_default();
             let ctx = classify_file_context(path);
@@ -1290,7 +1475,11 @@ fn execute_agent_tool(
                 .get("content")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .or_else(|| read_text_file(&PathBuf::from(path)).ok())
+                .or_else(|| {
+                    resolve_in_workspace(root, path, Access::Read)
+                        .ok()
+                        .and_then(|p| read_text_file(&p).ok())
+                })
                 .or_else(|| req.active_file_content.clone())
                 .unwrap_or_default();
             let sim = run_headless_lua("scout_agent_test", path, &content, Some(&services.redlookup));
@@ -1326,10 +1515,17 @@ fn execute_agent_tool(
                 );
             }
             let job = services.hmr.queue_reload(res.to_string(), Vec::new());
+            if job.kind == "rejected" {
+                return tool_err(
+                    job.error
+                        .clone()
+                        .unwrap_or_else(|| format!("{} is not a valid resource name.", res)),
+                );
+            }
             (
                 serde_json::to_string(&job).unwrap_or_default(),
                 true,
-                format!("Queued HMR reload for {}", res),
+                format!("Asked the server to reload {}", res),
             )
         }
 
@@ -1632,4 +1828,59 @@ fn build_anthropic_tool_definitions(read_only: bool, allow_subagent: bool) -> Va
         })
         .collect();
     Value::Array(arr)
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn a_blocked_model_call_is_abandoned_as_soon_as_stop_is_pressed() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let out = run_cancellable(&cancel, || {
+            std::thread::sleep(Duration::from_secs(20));
+            1
+        });
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(3), "Stop took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_finished_model_call_is_returned() {
+        let cancel = AtomicBool::new(false);
+        assert_eq!(run_cancellable(&cancel, || 7), Some(7));
+    }
+
+    #[test]
+    fn a_turn_cut_short_keeps_its_edits_and_says_so() {
+        let budget = compact_chat_history(&[], "openai", false).1;
+        let cp = CheckpointSummary {
+            id: "cp_1".into(),
+            path: "a.lua".into(),
+            existed: true,
+            timestamp: String::new(),
+            tool: "edit_file".into(),
+        };
+        let res = stopped_turn(
+            Some("openai rejected the request (529): overloaded".into()),
+            vec![AgentToolTrace { tool: "edit_file".into(), args: String::new(), summary: String::new(), ok: true }],
+            vec!["a.lua".into()],
+            vec![cp],
+            budget.clone(),
+            "openai (x)".into(),
+        );
+        assert_eq!(res.edited_files, vec!["a.lua".to_string()]);
+        assert_eq!(res.checkpoints.len(), 1);
+        assert!(res.reply.contains("529"));
+        assert!(res.reply.contains("changed 1 file"));
+
+        let stopped = stopped_turn(None, Vec::new(), Vec::new(), Vec::new(), budget, "x".into());
+        assert_eq!(stopped.reply, "Stopped.");
+    }
 }

@@ -32,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: App version is the same everywhere
+        run: node scripts/set-version.mjs --check
+
       - name: Run Rust unit tests
         working-directory: src-tauri
         run: cargo test

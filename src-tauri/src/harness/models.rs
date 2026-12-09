@@ -160,7 +160,7 @@ fn list_openai_shaped(url: &str, api_key: Option<&str>, chat_only: bool) -> Resu
         ));
     }
     // Stable sort: providers that send no dates keep their own order.
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
     Ok(rows.into_iter().map(|(_, m)| m).collect())
 }
 
@@ -197,7 +197,7 @@ fn list_openrouter(api_key: Option<&str>) -> Result<Vec<CloudModel>> {
             },
         ));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
     Ok(rows.into_iter().map(|(_, m)| m).collect())
 }
 

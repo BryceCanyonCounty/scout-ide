@@ -146,11 +146,18 @@
   --row-pad: 4px;
 }
 
+/* Animations: Off. Nothing moves: every animation and transition ends at once, looping ones
+   (spinners, pulses, shimmer) run a single time and stop, and scrolling jumps instead of gliding.
+   Keep this in step with the prefers-reduced-motion block at the end of this file. */
 :root[data-motion='off'] *,
 :root[data-motion='off'] *::before,
 :root[data-motion='off'] *::after {
   animation-duration: 0.001ms !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
   transition-duration: 0.001ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
 }
 
 * {
@@ -261,6 +268,9 @@ body,
 }
 .cm-scout-pill:hover {
   transform: translateY(-1px);
+}
+:root[data-motion='calm'] .cm-scout-pill:hover {
+  transform: none;
 }
 .cm-scout-pill--native {
   background: var(--ok-bg);
@@ -394,12 +404,36 @@ body,
   font-weight: 600;
 }
 
-/* Tactile button & focus polish across the entire IDE */
+/* ==========================================================================
+   Keyboard focus ring: one ring for everything that can take focus
+   ========================================================================== */
+:root {
+  /* The accent at full strength. */
+  --focus-ring: var(--acc);
+}
+:root[data-theme='light'] {
+  /* On parchment the pale accents (gold, sage, sky, dusk) are too faint to see as a thin line,
+     so the same accent is deepened until it stands out. */
+  --focus-ring: color-mix(in srgb, var(--acc) 70%, #000);
+}
+
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
-textarea:focus-visible {
-  outline: 1.5px solid var(--acc-border);
+textarea:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+[role='button']:focus-visible,
+[role='tab']:focus-visible,
+[role='option']:focus-visible,
+[role='menuitem']:focus-visible,
+[role='switch']:focus-visible,
+[role='checkbox']:focus-visible,
+[role='radio']:focus-visible,
+/* tabindex="-1" is left out: those are containers focused by code (a dialog, a scroll area),
+   and a ring around the whole thing would be noise. */
+[tabindex]:not([tabindex='-1']):focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -410,6 +444,27 @@ textarea:focus-visible {
   --dur-fast: 120ms;
   --dur-med: 200ms;
   --dur-slow: 320ms;
+  /* Popovers and menus scaling in. */
+  --dur-pop: 170ms;
+  /* How far things travel as they appear. Calm sets these to "not at all". */
+  --enter-shift: 3px;
+  --enter-scale: 0.97;
+  --press-scale: 0.97;
+}
+
+/* Animations: Calm. About half the time of Playful, and nothing overshoots or bounces. Panels,
+   menus and popovers fade in where they are instead of sliding or growing into place, and
+   buttons do not shrink when pressed. Loading indicators still move. */
+:root[data-motion='calm'] {
+  /* The same curve as --ease: it settles without going past the end point. */
+  --spring: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 60ms;
+  --dur-med: 100ms;
+  --dur-slow: 160ms;
+  --dur-pop: 85ms;
+  --enter-shift: 0px;
+  --enter-scale: 1;
+  --press-scale: 1;
 }
 
 button,
@@ -426,7 +481,7 @@ textarea {
     transform var(--dur-fast) var(--ease);
 }
 button:not(:disabled):active {
-  transform: scale(0.97);
+  transform: scale(var(--press-scale));
 }
 button:disabled {
   cursor: not-allowed;
@@ -439,7 +494,7 @@ button:disabled {
   animation: scout-surface-in var(--dur-med) var(--ease) both;
 }
 @keyframes scout-surface-in {
-  from { opacity: 0; transform: translateY(3px); }
+  from { opacity: 0; transform: translateY(var(--enter-shift)); }
   to { opacity: 1; transform: none; }
 }
 
@@ -451,10 +506,10 @@ button:disabled {
 .palette-card,
 .model-popover,
 .mention-popover {
-  animation: scout-pop-in 170ms var(--spring) both;
+  animation: scout-pop-in var(--dur-pop) var(--spring) both;
 }
 @keyframes scout-pop-in {
-  from { opacity: 0; transform: scale(0.97) translateY(-3px); }
+  from { opacity: 0; transform: scale(var(--enter-scale)) translateY(calc(var(--enter-shift) * -1)); }
   to { opacity: 1; transform: none; }
 }
 
@@ -506,6 +561,22 @@ button:disabled {
   100% { left: 100%; }
 }
 
+/* Calm also reaches the enter and leave transitions that components declare with their own
+   timings (Vue names those classes "…-enter-active" and "…-leave-active"): they become short,
+   with no bounce. Only those two classes are touched, and only while something is appearing or
+   going away, so nothing that had no transition gains one. Wrapped in "no-preference" so it can
+   never outrank the reduced-motion rule below. Hover and color transitions that a component
+   declares with its own fixed timing are not changed by Calm. */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-motion='calm'] [class*='-enter-active'],
+  :root[data-motion='calm'] [class*='-leave-active'] {
+    transition-duration: 90ms !important;
+    transition-delay: 0s !important;
+    transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+  }
+}
+
+/* The system setting "reduce motion" wins over the Animations choice in Settings. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -513,5 +584,6 @@ button:disabled {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
   }
 }

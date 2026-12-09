@@ -23,13 +23,17 @@ import {
   Code2,
   ExternalLink,
   RefreshCw,
+  WifiOff,
 } from 'lucide-vue-next';
 import {
   BLIP_SPRITES,
   computePolyMetrics,
+  escapeLuaString,
   estimateRdr3Z,
   formatSingleFeatureForCode,
   getBoxCorners,
+  luaIdentifier,
+  luaTableKey,
   mapFeatures,
   mapRedoStack,
   mapStudioState,
@@ -75,6 +79,29 @@ function gameToLatLng(x: number, y: number): L.LatLngExpression {
 function fmtNum(v: unknown, digits = 0): string {
   const n = Number(v);
   return (Number.isFinite(n) ? n : 0).toFixed(digits);
+}
+
+/** A real number for generated Lua. An emptied input or a non-number becomes 0. */
+function safeNum(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** JS-driven map moves honour the system setting and the app's Animations: Off setting. */
+function motionAllowed(): boolean {
+  if (document.documentElement.dataset.motion === 'off') return false;
+  return !(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
+}
+
+const FEATURE_KIND_LABEL: Record<MapFeature['kind'], string> = {
+  blip: 'Blip',
+  polyzone: 'Shape',
+  box: 'Box',
+  circle: 'Circle',
+};
+
+function featureTitle(f: MapFeature): string {
+  return f.kind === 'blip' ? f.label : f.name;
 }
 
 function latLngToGame(latlng: L.LatLng): { x: number; y: number } {
@@ -139,34 +166,139 @@ let overlayGroup: L.LayerGroup | null = null;
 let draftGroup: L.LayerGroup | null = null;
 let isDraggingOnMap = false; // CRITICAL: prevents Vue deep watch from tearing down Leaflet markers mid-drag!
 
+// The map picture is downloaded as it is needed. When every tile in view fails, the map is a
+// blank dark box, so say why. Zones and blips still work without the picture.
+const tilesUnavailable = ref(false);
+let tilesLoaded = 0;
+let tilesFailed = 0;
+
 function applyTileLayer(theme: TileTheme) {
   if (!map) return;
   if (currentTileLayer) map.removeLayer(currentTileLayer);
   const spec = TILE_LAYERS[theme];
   const mapBoundary = L.latLngBounds(L.latLng(-144, 0), L.latLng(0, 176));
-  currentTileLayer = L.tileLayer(spec.url, {
+  tilesLoaded = 0;
+  tilesFailed = 0;
+  tilesUnavailable.value = false;
+  const layer = L.tileLayer(spec.url, {
     noWrap: true,
     bounds: mapBoundary,
     minZoom: 2,
     maxZoom: 7,
     maxNativeZoom: spec.maxNativeZoom,
     tileSize: 256,
-  }).addTo(map);
+  });
+  layer.on('loading', () => {
+    if (layer !== currentTileLayer) return;
+    tilesLoaded = 0;
+    tilesFailed = 0;
+  });
+  // Some tiles at the edge of the map do not exist, so one failed batch is not proof of a problem
+  // once this map style has shown a tile. After that, only warn when the PC reports being offline.
+  let everLoaded = false;
+  layer.on('tileload', () => {
+    if (layer !== currentTileLayer) return;
+    tilesLoaded++;
+    everLoaded = true;
+    tilesUnavailable.value = false;
+  });
+  layer.on('tileerror', () => {
+    if (layer !== currentTileLayer) return;
+    tilesFailed++;
+  });
+  layer.on('load', () => {
+    if (layer !== currentTileLayer) return;
+    const batchFailed = tilesFailed > 0 && tilesLoaded === 0;
+    tilesUnavailable.value = batchFailed && (!everLoaded || navigator.onLine === false);
+  });
+  currentTileLayer = layer;
+  layer.addTo(map);
+}
+
+function retryTiles() {
+  tilesUnavailable.value = false;
+  currentTileLayer?.redraw();
+}
+
+function onBackOnline() {
+  if (tilesUnavailable.value) retryTiles();
+}
+
+// ---------- Map marker elements ----------
+// SECURITY: Leaflet assigns a string `html` option (and a string tooltip) to innerHTML. Names and
+// labels on the map are read from third-party Lua files, so they are untrusted. Every marker and
+// tooltip below is built as DOM nodes and filled with textContent / the `title` property, which
+// never parse markup. Do not pass a string containing a name to divIcon or bindTooltip.
+const HEX_COLOR = /^#[0-9a-fA-F]{3,8}$/;
+
+function safeColor(color: unknown, fallback = '#e76b6b'): string {
+  return typeof color === 'string' && HEX_COLOR.test(color) ? color : fallback;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICON_MOVE = ['M12 2v20', 'm15 19-3 3-3-3', 'm19 9 3 3-3 3', 'M2 12h20', 'm5 9-3 3 3 3', 'm9 5 3-3 3 3'];
+const ICON_RESIZE = ['m18 8 4 4-4 4', 'M2 12h20', 'm6 8-4 4 4 4'];
+const ICON_PLUS = ['M5 12h14', 'M12 5v14'];
+
+/** A small line icon made from fixed path data. */
+function svgIcon(paths: string[], size: number): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', d);
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
+function handleEl(className: string, title: string, child?: Node | string): HTMLDivElement {
+  const el = document.createElement('div');
+  el.className = className;
+  el.title = title;
+  if (typeof child === 'string') el.textContent = child;
+  else if (child) el.appendChild(child);
+  return el;
+}
+
+/** Tooltip content as an element, so Leaflet appends it instead of parsing it. */
+function tooltipEl(text: string): HTMLElement {
+  const span = document.createElement('span');
+  span.textContent = text;
+  return span;
 }
 
 function makePinIcon(color: string, label: string, selected: boolean) {
+  const pin = document.createElement('div');
+  pin.className = selected ? 'scout-pin sel' : 'scout-pin';
+  pin.style.setProperty('--pin', safeColor(color));
+  const dot = document.createElement('span');
+  dot.className = 'dot';
+  const lbl = document.createElement('span');
+  lbl.className = 'lbl';
+  lbl.textContent = label;
+  pin.append(dot, lbl);
   return L.divIcon({
     className: 'scout-map-pin-wrap',
-    html: `<div class="scout-pin ${selected ? 'sel' : ''}" style="--pin:${color}"><span class="dot"></span><span class="lbl">${label}</span></div>`,
+    html: pin,
     iconSize: [20, 20],
     iconAnchor: [10, 10],
   });
 }
 
 function makeVertexIcon(index: number) {
+  const n = index + 1;
   return L.divIcon({
     className: 'scout-vertex-wrap',
-    html: `<div class="scout-vertex" title="Drag vertex #${index + 1} · Right-click to delete">${index + 1}</div>`,
+    html: handleEl('scout-vertex', `Point ${n}. Drag to move it. Right-click to remove it.`, String(n)),
     iconSize: [20, 20],
     iconAnchor: [10, 10],
   });
@@ -175,7 +307,7 @@ function makeVertexIcon(index: number) {
 function makeMidpointIcon() {
   return L.divIcon({
     className: 'scout-mid-wrap',
-    html: `<div class="scout-mid" title="Click or drag to insert a new vertex here">+</div>`,
+    html: handleEl('scout-mid', 'Click or drag to add a point here', svgIcon(ICON_PLUS, 10)),
     iconSize: [16, 16],
     iconAnchor: [8, 8],
   });
@@ -184,7 +316,7 @@ function makeMidpointIcon() {
 function makeMoveCenterIcon(label: string) {
   return L.divIcon({
     className: 'scout-move-wrap',
-    html: `<div class="scout-move" title="Drag to move entire ${label}">✥</div>`,
+    html: handleEl('scout-move', `Drag to move ${label}`, svgIcon(ICON_MOVE, 14)),
     iconSize: [24, 24],
     iconAnchor: [12, 12],
   });
@@ -193,7 +325,7 @@ function makeMoveCenterIcon(label: string) {
 function makeRadiusHandleIcon(radius: number) {
   return L.divIcon({
     className: 'scout-rad-wrap',
-    html: `<div class="scout-rad" title="Drag to resize radius (${radius}m)">↔</div>`,
+    html: handleEl('scout-rad', `Drag to change the radius (${fmtNum(radius)} m)`, svgIcon(ICON_RESIZE, 13)),
     iconSize: [22, 22],
     iconAnchor: [11, 11],
   });
@@ -256,7 +388,7 @@ function renderOverlays() {
       // Center move handle
       const centerHandle = L.marker(gameToLatLng(feat.x, feat.y), {
         draggable: true,
-        icon: makePinIcon(feat.color, `${feat.name} (${feat.radius}m)`, isSel),
+        icon: makePinIcon(feat.color, `${feat.name} (${fmtNum(feat.radius)} m)`, isSel),
       });
       centerHandle.on('click', (ev) => {
         L.DomEvent.stopPropagation(ev);
@@ -320,7 +452,10 @@ function renderOverlays() {
           fillOpacity: isSel ? 0.28 : 0.15,
         }
       );
-      poly.bindTooltip(`${feat.name} (${feat.width}×${feat.length}m · ${feat.heading}°)`, { sticky: true });
+      poly.bindTooltip(
+        tooltipEl(`${feat.name} (${fmtNum(feat.width)} × ${fmtNum(feat.length)} m, turned ${fmtNum(feat.heading)}°)`),
+        { sticky: true }
+      );
       poly.on('click', (ev) => {
         L.DomEvent.stopPropagation(ev);
         mapStudioState.selectedId = feat.id;
@@ -364,7 +499,7 @@ function renderOverlays() {
         fillColor: feat.color,
         fillOpacity: isSel ? 0.28 : 0.15,
       });
-      poly.bindTooltip(`${feat.name} (${feat.points.length} pts)`, { sticky: true });
+      poly.bindTooltip(tooltipEl(`${feat.name} (${feat.points.length} points)`), { sticky: true });
       poly.on('click', (ev) => {
         L.DomEvent.stopPropagation(ev);
         mapStudioState.selectedId = feat.id;
@@ -372,7 +507,7 @@ function renderOverlays() {
       poly.addTo(overlayGroup);
 
       if (isSel) {
-        // A. Whole-Polygon Centroid Move Handle (✥)
+        // A. Whole-polygon move handle at the centroid
         const cx = feat.points.reduce((acc, p) => acc + p.x, 0) / feat.points.length;
         const cy = feat.points.reduce((acc, p) => acc + p.y, 0) / feat.points.length;
         const centroidMarker = L.marker(gameToLatLng(cx, cy), {
@@ -472,7 +607,7 @@ function renderOverlays() {
           vm.on('contextmenu', (ev) => {
             L.DomEvent.stopPropagation(ev);
             if (feat.points.length <= 3) {
-              emit('toast', 'A PolyZone needs at least 3 vertices');
+              emit('toast', 'A shape needs at least 3 points.');
               return;
             }
             snapshotMapHistory();
@@ -509,7 +644,7 @@ function renderDraftPoly() {
 
 function finishDraftPoly() {
   if (draftPolyPoints.value.length < 3) {
-    emit('toast', 'Click at least 3 points on the map to create a PolyZone');
+    emit('toast', 'Click at least 3 points on the map to make a shape.');
     return;
   }
   snapshotMapHistory();
@@ -529,7 +664,7 @@ function finishDraftPoly() {
   draftPolyPoints.value = [];
   mapStudioState.selectedId = id;
   mapStudioState.activeTool = 'select';
-  emit('toast', 'Created PolyZone! Drag vertices, + midpoints, or ✥ center to refine.');
+  emit('toast', 'Zone created. Drag the points to adjust it.');
 }
 
 function cancelDraftPoly() {
@@ -537,21 +672,29 @@ function cancelDraftPoly() {
   mapStudioState.activeTool = 'select';
 }
 
+/** Move the map to a spot: a short glide normally, an instant jump when motion is turned down. */
+function moveMapTo(target: L.LatLngExpression, zoom: number, duration: number) {
+  if (!map) return;
+  if (motionAllowed()) map.flyTo(target, zoom, { duration });
+  else map.setView(target, zoom, { animate: false });
+}
+
 function flyToLandmark(lm: Landmark) {
-  map?.flyTo(gameToLatLng(lm.x, lm.y), 5, { duration: 0.6 });
+  moveMapTo(gameToLatLng(lm.x, lm.y), 5, 0.6);
 }
 
 function flyToFeature(f: MapFeature) {
   mapStudioState.selectedId = f.id;
   if (!map) return;
+  const animate = motionAllowed();
   if (f.kind === 'polyzone' && f.points.length >= 3) {
     const bounds = L.latLngBounds(f.points.map((p) => gameToLatLng(p.x, p.y)));
-    map.fitBounds(bounds.pad(0.5), { maxZoom: 6 });
+    map.fitBounds(bounds.pad(0.5), { maxZoom: 6, animate });
   } else if (f.kind === 'box') {
     const bounds = L.latLngBounds(getBoxCorners(f).map((p) => gameToLatLng(p.x, p.y)));
-    map.fitBounds(bounds.pad(0.6), { maxZoom: 6 });
+    map.fitBounds(bounds.pad(0.6), { maxZoom: 6, animate });
   } else if (f.kind === 'blip' || f.kind === 'circle') {
-    map.flyTo(gameToLatLng(f.x, f.y), 5, { duration: 0.5 });
+    moveMapTo(gameToLatLng(f.x, f.y), 5, 0.5);
   }
 }
 
@@ -594,12 +737,12 @@ function importFromActiveLua() {
   const fPath = props.activeFilePath || 'playground/client/welcome.lua';
   const fName = props.activeFileName || 'welcome.lua';
   if (!src.trim()) {
-    emit('toast', 'Open a Lua file with vector3(...) or PolyZone:Create(...) first');
+    emit('toast', 'Open a Lua file that has coordinates or zones first.');
     return;
   }
   const parsed = parseSpatialFeaturesFromLua(src, fPath, fName);
   if (parsed.length === 0) {
-    emit('toast', `No vector3 / PolyZone / CircleZone / BoxZone found in ${fName}`);
+    emit('toast', `No coordinates or zones found in ${fName}.`);
     return;
   }
   snapshotMapHistory();
@@ -610,13 +753,21 @@ function importFromActiveLua() {
   ];
   mapStudioState.selectedId = parsed[0].id;
   flyToFeature(parsed[0]);
-  emit('toast', `Linked ${parsed.length} spatial feature(s) from ${fName} — edit on map & click Update in Code!`);
+  emit(
+    'toast',
+    parsed.length === 1
+      ? `Found 1 place in ${fName}. Move it on the map, then press Update in ${fName}.`
+      : `Found ${parsed.length} places in ${fName}. Move them on the map, then press Update in ${fName}.`
+  );
 }
 
 function applySelectedBackToCode() {
   const f = selectedFeature.value;
   if (!f) return;
-  const replacement = formatSingleFeatureForCode(f, mapStudioState.codeFormat);
+  // Replacing the snippet this came from: keep the variable the user's own code assigned it to.
+  const replacement = formatSingleFeatureForCode(f, mapStudioState.codeFormat, {
+    keepSourcePrefix: Boolean(f.source),
+  });
   if (f.source) {
     emit('patch-code-feature', {
       filePath: f.source.filePath,
@@ -630,7 +781,14 @@ function applySelectedBackToCode() {
   }
 }
 
+/** Blip sprite names are plain identifiers. Anything else is dropped before it reaches Lua. */
+function spriteName(sprite: unknown): string {
+  return String(sprite ?? '').replace(/[^A-Za-z0-9_]/g, '');
+}
+
 // ---------- Full RedM Lua Code Generator ----------
+// Every name, label and number below goes through escapeLuaString / luaIdentifier / fmtNum, so
+// text from a file or the inspector cannot end a string or add code.
 const generatedLua = computed(() => {
   const blips = mapFeatures.value.filter((f): f is BlipItem => f.kind === 'blip');
   const circles = mapFeatures.value.filter((f): f is CircleZoneItem => f.kind === 'circle');
@@ -643,10 +801,13 @@ const generatedLua = computed(() => {
       ``,
     ];
     for (const pz of polys) {
+      // Same variable name formatSingleFeatureForCode gives the zone; the name is escaped for the string.
+      const zoneVar = luaIdentifier(pz.name);
+      const zoneText = escapeLuaString(pz.name);
       blocks.push(
         formatSingleFeatureForCode(pz, 'polyzone'),
-        `${pz.name}:onPlayerInOut(function(isPointInside)`,
-        `    print(isPointInside and '[PolyZone] Entered ${pz.name}' or '[PolyZone] Exited ${pz.name}')`,
+        `${zoneVar}:onPlayerInOut(function(isPointInside)`,
+        `    print(isPointInside and '[PolyZone] Entered ${zoneText}' or '[PolyZone] Exited ${zoneText}')`,
         `end)`,
         ``
       );
@@ -672,7 +833,7 @@ const generatedLua = computed(() => {
     const rows = blips
       .map(
         (b) =>
-          `    table.insert(activeBlips, BccUtils.Blips:SetBlip('${b.label.replace(/'/g, "\\'")}', '${b.sprite}', 0.2, ${b.x.toFixed(2)}, ${b.y.toFixed(2)}, ${b.z.toFixed(2)}))`
+          `    table.insert(activeBlips, BccUtils.Blips:SetBlip('${escapeLuaString(b.label)}', '${spriteName(b.sprite)}', 0.2, ${fmtNum(b.x, 2)}, ${fmtNum(b.y, 2)}, ${fmtNum(b.z, 2)}))`
       )
       .join('\n');
     return `local BccUtils = exports['bcc-utils'].initiate()\nlocal activeBlips = {}\n\nCreateThread(function()\n${rows || '    -- Place a Blip on the map'}\nend)\n\nAddEventHandler('onResourceStop', function(res)\n    if res ~= GetCurrentResourceName() then return end\n    for _, b in ipairs(activeBlips) do b:Remove() end\nend)\n`;
@@ -680,26 +841,31 @@ const generatedLua = computed(() => {
 
   if (mapStudioState.codeFormat === 'config') {
     const bRows = blips
-      .map((b) => `    { label = '${b.label.replace(/'/g, "\\'")}', sprite = '${b.sprite}', coords = vector4(${b.x.toFixed(2)}, ${b.y.toFixed(2)}, ${b.z.toFixed(2)}, ${b.heading}) },`)
+      .map((b) => `    { label = '${escapeLuaString(b.label)}', sprite = '${spriteName(b.sprite)}', coords = vector4(${fmtNum(b.x, 2)}, ${fmtNum(b.y, 2)}, ${fmtNum(b.z, 2)}, ${safeNum(b.heading)}) },`)
       .join('\n');
     const zRows = polys
-      .map((p) => `    ${p.name} = { minZ = ${p.minZ}, maxZ = ${p.maxZ}, points = { ${p.points.map((pt) => `vector2(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`).join(', ')} } },`)
+      .map((p) => `    ${luaTableKey(p.name)} = { minZ = ${safeNum(p.minZ)}, maxZ = ${safeNum(p.maxZ)}, points = { ${p.points.map((pt) => `vector2(${fmtNum(pt.x, 1)}, ${fmtNum(pt.y, 1)})`).join(', ')} } },`)
       .join('\n');
     return `Config.Blips = {\n${bRows}\n}\n\nConfig.Zones = {\n${zRows}\n}\n`;
   }
 
   const rows = blips
     .map(
-      (b) => `    do\n        local blip = BlipAddForCoords(1664425300, ${b.x.toFixed(2)}, ${b.y.toFixed(2)}, ${b.z.toFixed(2)})\n        SetBlipSprite(blip, \`${b.sprite}\`, true)\n        Citizen.InvokeNative(0x9CB1A1623062F402, blip, '${b.label.replace(/'/g, "\\'")}')\n        activeBlips[#activeBlips + 1] = blip\n    end`
+      (b) => `    do\n        local blip = BlipAddForCoords(1664425300, ${fmtNum(b.x, 2)}, ${fmtNum(b.y, 2)}, ${fmtNum(b.z, 2)})\n        SetBlipSprite(blip, \`${spriteName(b.sprite)}\`, true)\n        Citizen.InvokeNative(0x9CB1A1623062F402, blip, '${escapeLuaString(b.label)}')\n        activeBlips[#activeBlips + 1] = blip\n    end`
     )
     .join('\n');
   return `local activeBlips = {}\n\nCreateThread(function()\n${rows || '    -- Place a Blip on the map'}\nend)\n\nAddEventHandler('onResourceStop', function(res)\n    if res ~= GetCurrentResourceName() then return end\n    for _, blip in ipairs(activeBlips) do\n        if DoesBlipExist(blip) then RemoveBlip(blip) end\n    end\nend)\n`;
 });
 
-function copyLua() {
-  navigator.clipboard?.writeText(generatedLua.value);
+async function copyLua() {
+  try {
+    await navigator.clipboard.writeText(generatedLua.value);
+  } catch {
+    emit('toast', 'Could not copy the code. Select it in the panel and press Ctrl+C.');
+    return;
+  }
   copied.value = true;
-  emit('toast', 'Copied RDR3 Map / PolyZone Lua');
+  emit('toast', 'Code copied.');
   window.setTimeout(() => (copied.value = false), 1400);
 }
 
@@ -714,8 +880,10 @@ watch(
 );
 
 function onMapKeyDown(ev: KeyboardEvent) {
-  const tag = (ev.target as HTMLElement | null)?.tagName;
+  const target = ev.target as HTMLElement | null;
+  const tag = target?.tagName;
   if (tag && ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
+  if (target?.isContentEditable) return;
   const mod = ev.ctrlKey || ev.metaKey;
   if (mod && !ev.shiftKey && ev.key.toLowerCase() === 'z') {
     ev.preventDefault();
@@ -731,6 +899,7 @@ function onMapKeyDown(ev: KeyboardEvent) {
 let ro: ResizeObserver | null = null;
 onMounted(() => {
   window.addEventListener('keydown', onMapKeyDown);
+  window.addEventListener('online', onBackOnline);
   if (!mapHostEl.value) return;
   const maxBounds = L.latLngBounds(L.latLng(-160, -20), L.latLng(16, 196));
   map = L.map(mapHostEl.value, {
@@ -832,9 +1001,11 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onMapKeyDown);
+  window.removeEventListener('online', onBackOnline);
   ro?.disconnect();
   map?.remove();
   map = null;
+  currentTileLayer = null;
 });
 </script>
 
@@ -843,57 +1014,110 @@ onBeforeUnmount(() => {
     <!-- Top GIS Map & PolyZone Studio Bar -->
     <header class="map-bar">
       <div class="bar-left">
-        <div class="seg" title="Map Interaction Tool">
-          <button :class="{ active: mapStudioState.activeTool === 'select' }" @click="mapStudioState.activeTool = 'select'">
-            <MousePointer2 :size="14" /> Edit / Pan
+        <div class="seg" role="group" aria-label="Map tool">
+          <button
+            type="button"
+            :class="{ active: mapStudioState.activeTool === 'select' }"
+            :aria-pressed="mapStudioState.activeTool === 'select'"
+            title="Select, move and edit what is on the map"
+            @click="mapStudioState.activeTool = 'select'"
+          >
+            <MousePointer2 :size="14" /> Select
           </button>
-          <button :class="{ active: mapStudioState.activeTool === 'polyzone' }" @click="mapStudioState.activeTool = 'polyzone'">
-            <Pentagon :size="14" /> PolyZone
+          <button
+            type="button"
+            :class="{ active: mapStudioState.activeTool === 'polyzone' }"
+            :aria-pressed="mapStudioState.activeTool === 'polyzone'"
+            title="Draw a zone of any shape, point by point"
+            @click="mapStudioState.activeTool = 'polyzone'"
+          >
+            <Pentagon :size="14" /> Shape
           </button>
-          <button :class="{ active: mapStudioState.activeTool === 'box' }" @click="mapStudioState.activeTool = 'box'">
-            <Square :size="14" /> BoxZone
+          <button
+            type="button"
+            :class="{ active: mapStudioState.activeTool === 'box' }"
+            :aria-pressed="mapStudioState.activeTool === 'box'"
+            title="Click the map to place a box zone"
+            @click="mapStudioState.activeTool = 'box'"
+          >
+            <Square :size="14" /> Box
           </button>
-          <button :class="{ active: mapStudioState.activeTool === 'circle' }" @click="mapStudioState.activeTool = 'circle'">
-            <Circle :size="14" /> CircleZone
+          <button
+            type="button"
+            :class="{ active: mapStudioState.activeTool === 'circle' }"
+            :aria-pressed="mapStudioState.activeTool === 'circle'"
+            title="Click the map to place a circle zone"
+            @click="mapStudioState.activeTool = 'circle'"
+          >
+            <Circle :size="14" /> Circle
           </button>
-          <button :class="{ active: mapStudioState.activeTool === 'blip' }" @click="mapStudioState.activeTool = 'blip'">
+          <button
+            type="button"
+            :class="{ active: mapStudioState.activeTool === 'blip' }"
+            :aria-pressed="mapStudioState.activeTool === 'blip'"
+            title="Click the map to place a blip (a map marker)"
+            @click="mapStudioState.activeTool = 'blip'"
+          >
             <MapPin :size="14" /> Blip
           </button>
         </div>
 
         <div class="bar-div"></div>
 
-        <button class="tool-btn" :disabled="mapUndoStack.length === 0" title="Undo (Ctrl+Z)" @click="undoMapEdit">
+        <button
+          type="button"
+          class="tool-btn"
+          :disabled="mapUndoStack.length === 0"
+          title="Undo (Ctrl+Z)"
+          aria-label="Undo"
+          @click="undoMapEdit"
+        >
           <Undo2 :size="14" />
         </button>
-        <button class="tool-btn" :disabled="mapRedoStack.length === 0" title="Redo (Ctrl+Y)" @click="redoMapEdit">
+        <button
+          type="button"
+          class="tool-btn"
+          :disabled="mapRedoStack.length === 0"
+          title="Redo (Ctrl+Y)"
+          aria-label="Redo"
+          @click="redoMapEdit"
+        >
           <Redo2 :size="14" />
         </button>
       </div>
 
       <div class="bar-right">
-        <div class="seg" title="Real RDR2 Map Tile Layer">
+        <div class="seg" role="group" aria-label="Map style">
           <button
             v-for="(spec, key) in TILE_LAYERS"
             :key="key"
+            type="button"
             :class="{ active: mapStudioState.tileTheme === key }"
+            :aria-pressed="mapStudioState.tileTheme === key"
             @click="mapStudioState.tileTheme = key as TileTheme"
           >
             {{ spec.label }}
           </button>
         </div>
 
-        <button class="tool-btn" title="Bring in every coordinate and zone from the Lua file you have open, and keep them linked" @click="importFromActiveLua">
+        <button
+          type="button"
+          class="tool-btn"
+          title="Put every coordinate and zone from the Lua file you have open on the map, linked to its line"
+          @click="importFromActiveLua"
+        >
           <FileSearch :size="14" /> Import from Open File
         </button>
         <button
           v-if="!embedded"
+          type="button"
           class="tool-btn"
           :class="{ active: codeDrawerOpen }"
-          title="Toggle full-width Live Lua Export Drawer"
+          :aria-pressed="codeDrawerOpen"
+          title="Show the Lua code for everything on the map"
           @click="codeDrawerOpen = !codeDrawerOpen"
         >
-          <Code2 :size="14" /> Live Lua
+          <Code2 :size="14" /> Show Code
         </button>
       </div>
     </header>
@@ -904,44 +1128,66 @@ onBeforeUnmount(() => {
         <aside class="map-rail">
           <div class="rail-sec">
             <div class="sec-head"><Layers :size="13" /> Zones &amp; Blips ({{ mapFeatures.length }})</div>
-            <div class="marker-list">
-              <div
+            <p v-if="mapFeatures.length === 0" class="rail-empty">
+              Nothing on the map yet. Pick a tool above, then click the map.
+            </p>
+            <ul v-else class="marker-list">
+              <li
                 v-for="f in mapFeatures"
                 :key="f.id"
                 class="marker-row"
                 :class="{ active: mapStudioState.selectedId === f.id }"
-                @click="flyToFeature(f)"
               >
-                <span class="pin-dot" :style="{ background: f.color }"></span>
-                <div class="m-meta">
-                  <strong>{{ f.kind === 'blip' ? f.label : f.name }}</strong>
-                  <span class="mono muted">
-                    {{
-                      f.kind === 'polyzone'
-                        ? `Poly · ${f.points.length} pts`
-                        : f.kind === 'box'
-                          ? `Box · ${fmtNum(f.width)}×${fmtNum(f.length)}m`
-                          : f.kind === 'circle'
-                            ? `Circle · ${fmtNum(f.radius)}m`
-                            : `${fmtNum(f.x)}, ${fmtNum(f.y)}`
-                    }}
-                    <template v-if="f.source"> · Ln {{ f.source.startLine }}</template>
+                <button
+                  type="button"
+                  class="marker-main"
+                  :aria-current="mapStudioState.selectedId === f.id ? 'true' : undefined"
+                  :title="`Show ${featureTitle(f)} on the map`"
+                  @click="flyToFeature(f)"
+                >
+                  <span class="pin-dot" :style="{ background: safeColor(f.color) }"></span>
+                  <span class="m-meta">
+                    <strong>{{ featureTitle(f) }}</strong>
+                    <span class="mono muted">
+                      {{
+                        f.kind === 'polyzone'
+                          ? `Shape · ${f.points.length} points`
+                          : f.kind === 'box'
+                            ? `Box · ${fmtNum(f.width)} × ${fmtNum(f.length)} m`
+                            : f.kind === 'circle'
+                              ? `Circle · ${fmtNum(f.radius)} m`
+                              : `${fmtNum(f.x)}, ${fmtNum(f.y)}`
+                      }}
+                      <template v-if="f.source"> · line {{ f.source.startLine }}</template>
+                    </span>
                   </span>
-                </div>
-                <button class="del-btn" title="Delete layer" @click.stop="removeFeature(f.id)">
+                </button>
+                <button
+                  type="button"
+                  class="del-btn"
+                  title="Remove from the map"
+                  :aria-label="`Remove ${featureTitle(f)} from the map`"
+                  @click="removeFeature(f.id)"
+                >
                   <Trash2 :size="13" />
                 </button>
-              </div>
-            </div>
+              </li>
+            </ul>
           </div>
 
           <div class="rail-sec landmarks-sec">
-            <div class="sec-head">Jump to RDR3 Town</div>
-            <input v-model="landmarkSearch" class="rail-search" placeholder="Valentine, Saint Denis…" />
+            <div class="sec-head">Go to a Town</div>
+            <input
+              v-model="landmarkSearch"
+              class="rail-search"
+              aria-label="Search towns"
+              placeholder="Valentine, Saint Denis…"
+            />
             <div class="lm-list">
               <button
                 v-for="lm in filteredLandmarks"
                 :key="lm.name"
+                type="button"
                 class="lm-row"
                 @click="flyToLandmark(lm)"
               >
@@ -949,6 +1195,9 @@ onBeforeUnmount(() => {
                 <span>{{ lm.name }}</span>
                 <span class="lm-reg">{{ lm.region }}</span>
               </button>
+              <p v-if="filteredLandmarks.length === 0" class="rail-empty">
+                No towns match. Try fewer letters.
+              </p>
             </div>
           </div>
         </aside>
@@ -963,16 +1212,30 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="selectedFeature?.kind === 'polyzone'" class="edit-tip">
-            Drag numbered vertices to reshape · Drag/click <strong>+</strong> to add corner · Drag <strong>✥</strong> to move zone · Right-click vertex to delete
+            Drag a numbered point to reshape · Click a plus to add a point · Drag the middle handle to move the zone · Right-click a point to remove it
+          </div>
+
+          <!-- The map picture could not be downloaded (offline, or the map server is down) -->
+          <div v-if="tilesUnavailable" class="tile-warning" role="status">
+            <WifiOff :size="16" class="tw-icon" />
+            <span>
+              The map picture could not load. Check your internet connection.
+              You can still place and edit zones without it.
+            </span>
+            <button type="button" class="banner-cancel" @click="retryTiles">
+              <RefreshCw :size="13" /> Try Again
+            </button>
           </div>
 
           <!-- Floating PolyZone Drawing Banner -->
           <div v-if="mapStudioState.activeTool === 'polyzone'" class="draw-banner">
-            <span>Click map points to trace PolyZone ({{ draftPolyPoints.length }} pts)</span>
-            <button class="banner-ok" :disabled="draftPolyPoints.length < 3" @click="finishDraftPoly">
+            <span aria-live="polite">
+              Click the map to add points ({{ draftPolyPoints.length }} so far, at least 3)
+            </span>
+            <button type="button" class="banner-ok" :disabled="draftPolyPoints.length < 3" @click="finishDraftPoly">
               <CheckCircle2 :size="14" /> Finish Zone
             </button>
-            <button class="banner-cancel" @click="cancelDraftPoly">
+            <button type="button" class="banner-cancel" @click="cancelDraftPoly">
               <X :size="14" /> Cancel
             </button>
           </div>
@@ -981,30 +1244,46 @@ onBeforeUnmount(() => {
         <!-- Right Feature Inspector (Compact, High-Utility, 2-Way Code Linked!) -->
         <aside class="map-insp">
           <div v-if="!selectedFeature" class="insp-empty">
-            Click any Blip, PolyZone, BoxZone, or CircleZone on the map to inspect &amp; edit its coordinates.
+            Nothing selected. Click a blip or zone on the map to edit it.
           </div>
 
           <div v-else class="insp-scroll">
             <!-- 2-Way Code Link Banner (when imported from a Lua file!) -->
             <div v-if="selectedFeature.source" class="code-link-card">
               <div class="clc-top">
-                <span class="mono ok">{{ selectedFeature.source.fileName }}:{{ selectedFeature.source.startLine }}</span>
+                <span class="mono ok">{{ selectedFeature.source.fileName }}, line {{ selectedFeature.source.startLine }}</span>
                 <button
+                  type="button"
                   class="mini-link-btn"
-                  title="Jump directly to this line in the Code Editor"
+                  title="Open this line in the editor"
                   @click="emit('jump-to-code', { filePath: selectedFeature.source.filePath, line: selectedFeature.source.startLine })"
                 >
-                  <ExternalLink :size="12" /> Jump
+                  <ExternalLink :size="12" /> Go to Line
                 </button>
               </div>
-              <button class="btn-ok full" @click="applySelectedBackToCode">
-                <RefreshCw :size="13" /> Update in {{ selectedFeature.source.fileName }}
+              <div v-if="embedded" class="sync-auto-hint">
+                Synced directly with {{ selectedFeature.source.fileName }} — press <strong>Save</strong> (Ctrl+S) to write &amp; live-reload.
+              </div>
+              <button
+                v-else
+                type="button"
+                class="btn-ok full"
+                title="Write the new position and size directly to this file on disk"
+                @click="applySelectedBackToCode"
+              >
+                <RefreshCw :size="13" /> Save to {{ selectedFeature.source.fileName }}
               </button>
             </div>
 
             <div class="sec-head">
-              <span>{{ selectedFeature.kind.toUpperCase() }}</span>
-              <input v-model="selectedFeature.color" type="color" class="color-dot" title="Zone / Pin Color" />
+              <span>{{ FEATURE_KIND_LABEL[selectedFeature.kind] }}</span>
+              <input
+                v-model="selectedFeature.color"
+                type="color"
+                class="color-dot"
+                title="Color on the map"
+                aria-label="Color on the map"
+              />
             </div>
 
             <!-- Blip Inspector -->
@@ -1014,7 +1293,7 @@ onBeforeUnmount(() => {
                 <input v-model="selectedFeature.label" />
               </label>
               <label class="fld">
-                <span>RedLookup Blip Sprite</span>
+                <span>Map Icon</span>
                 <select :value="selectedFeature.sprite" @change="updateBlipSprite(($event.target as HTMLSelectElement).value)">
                   <option v-for="sp in BLIP_SPRITES" :key="sp.id" :value="sp.id">
                     {{ sp.label }} ({{ sp.id }})
@@ -1032,11 +1311,11 @@ onBeforeUnmount(() => {
             <!-- CircleZone Inspector -->
             <template v-else-if="selectedFeature.kind === 'circle'">
               <label class="fld">
-                <span>CircleZone Name</span>
+                <span>Name</span>
                 <input v-model="selectedFeature.name" class="mono" />
               </label>
               <label class="fld">
-                <span>Radius ({{ selectedFeature.radius }}m — or drag ↔ handle on map)</span>
+                <span>Radius: {{ fmtNum(selectedFeature.radius) }} m. You can also drag the handle on the circle's edge.</span>
                 <input v-model.number="selectedFeature.radius" type="range" min="5" max="350" step="5" />
               </label>
               <div class="coord-grid">
@@ -1046,69 +1325,73 @@ onBeforeUnmount(() => {
               </div>
               <label class="chk-row">
                 <input v-model="selectedFeature.debugPoly" type="checkbox" />
-                <span>Show <code>debugPoly</code> wireframe</span>
+                <span>Show the zone outline in game (for testing)</span>
               </label>
             </template>
 
             <!-- BoxZone Inspector -->
             <template v-else-if="selectedFeature.kind === 'box'">
               <label class="fld">
-                <span>BoxZone Name</span>
+                <span>Name</span>
                 <input v-model="selectedFeature.name" class="mono" />
               </label>
               <div class="coord-grid">
                 <label class="fld"><span>Width (m)</span><input v-model.number="selectedFeature.width" type="number" min="2" step="1" /></label>
                 <label class="fld"><span>Length (m)</span><input v-model.number="selectedFeature.length" type="number" min="2" step="1" /></label>
-                <label class="fld"><span>minZ</span><input v-model.number="selectedFeature.minZ" type="number" step="1" /></label>
-                <label class="fld"><span>maxZ</span><input v-model.number="selectedFeature.maxZ" type="number" step="1" /></label>
+                <label class="fld"><span>Lowest height</span><input v-model.number="selectedFeature.minZ" type="number" step="1" /></label>
+                <label class="fld"><span>Highest height</span><input v-model.number="selectedFeature.maxZ" type="number" step="1" /></label>
               </div>
               <label class="fld">
-                <span>Heading Rotation ({{ selectedFeature.heading }}°)</span>
+                <span>Rotation: {{ fmtNum(selectedFeature.heading) }}°</span>
                 <input v-model.number="selectedFeature.heading" type="range" min="0" max="360" step="1" />
               </label>
               <label class="chk-row">
                 <input v-model="selectedFeature.debugPoly" type="checkbox" />
-                <span>Show <code>debugPoly</code> wireframe</span>
+                <span>Show the zone outline in game (for testing)</span>
               </label>
             </template>
 
             <!-- PolyZone Inspector + Editable Vertex Coords & Area Metrics -->
             <template v-else>
               <label class="fld">
-                <span>PolyZone Name</span>
+                <span>Name</span>
                 <input v-model="selectedFeature.name" class="mono" />
               </label>
 
               <div v-if="selectedPolyMetrics" class="metric-strip mono">
                 <span>{{ selectedPolyMetrics.area.toLocaleString() }} m²</span>
-                <span>·</span>
-                <span>{{ selectedPolyMetrics.perimeter }}m perim</span>
-                <span>·</span>
-                <span>{{ selectedFeature.points.length }} pts</span>
+                <span aria-hidden="true">·</span>
+                <span>{{ selectedPolyMetrics.perimeter }} m around</span>
+                <span aria-hidden="true">·</span>
+                <span>{{ selectedFeature.points.length }} points</span>
               </div>
 
               <div class="coord-grid">
-                <label class="fld"><span>minZ</span><input v-model.number="selectedFeature.minZ" type="number" step="1" /></label>
-                <label class="fld"><span>maxZ</span><input v-model.number="selectedFeature.maxZ" type="number" step="1" /></label>
+                <label class="fld"><span>Lowest height</span><input v-model.number="selectedFeature.minZ" type="number" step="1" /></label>
+                <label class="fld"><span>Highest height</span><input v-model.number="selectedFeature.maxZ" type="number" step="1" /></label>
               </div>
               <label class="chk-row">
                 <input v-model="selectedFeature.debugPoly" type="checkbox" />
-                <span>Enable in-game <code>debugPoly</code></span>
+                <span>Show the zone outline in game (for testing)</span>
               </label>
 
               <div class="vtx-head">
-                <span>Vertices (Drag on map or edit X/Y)</span>
-                <button class="mini-vtx-btn" @click="addPolyVertex"><Plus :size="12" /> Add</button>
+                <span>Points (drag on the map, or edit X and Y)</span>
+                <button type="button" class="mini-vtx-btn" title="Add a point" @click="addPolyVertex">
+                  <Plus :size="12" /> Add
+                </button>
               </div>
               <div class="vtx-list">
                 <div v-for="(pt, pi) in selectedFeature.points" :key="pi" class="vtx-row">
                   <span class="vtx-idx mono">#{{ pi + 1 }}</span>
-                  <input v-model.number="pt.x" type="number" step="0.5" class="vtx-num mono" />
-                  <input v-model.number="pt.y" type="number" step="0.5" class="vtx-num mono" />
+                  <input v-model.number="pt.x" type="number" step="0.5" class="vtx-num mono" :aria-label="`Point ${pi + 1} X`" />
+                  <input v-model.number="pt.y" type="number" step="0.5" class="vtx-num mono" :aria-label="`Point ${pi + 1} Y`" />
                   <button
                     v-if="selectedFeature.points.length > 3"
+                    type="button"
                     class="del-btn"
-                    title="Delete vertex"
+                    title="Remove this point"
+                    :aria-label="`Remove point ${pi + 1}`"
                     @click="removePolyVertex(pi)"
                   >
                     <Trash2 :size="12" />
@@ -1118,7 +1401,12 @@ onBeforeUnmount(() => {
             </template>
 
             <div class="insp-foot-actions">
-              <button class="btn-primary full" @click="emit('insert-code', formatSingleFeatureForCode(selectedFeature, mapStudioState.codeFormat) + '\n')">
+              <button
+                type="button"
+                class="btn-primary full"
+                title="Add the code for this item at the cursor in the editor"
+                @click="emit('insert-code', formatSingleFeatureForCode(selectedFeature, mapStudioState.codeFormat) + '\n')"
+              >
                 <CornerDownLeft :size="13" /> Insert Selected in Editor
               </button>
             </div>
@@ -1127,30 +1415,31 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Full-Width Slide-Up Live Lua Drawer (Zero Cramped Narrow Wrapping!) -->
-      <section v-if="codeDrawerOpen" class="code-drawer">
+      <section v-if="codeDrawerOpen" class="code-drawer" aria-label="Lua code for the map">
         <div class="cd-head">
-          <div class="fmt-seg">
-            <button :class="{ active: mapStudioState.codeFormat === 'polyzone' }" @click="mapStudioState.codeFormat = 'polyzone'">PolyZone</button>
-            <button :class="{ active: mapStudioState.codeFormat === 'ox_lib' }" @click="mapStudioState.codeFormat = 'ox_lib'">ox_lib Zones</button>
-            <button :class="{ active: mapStudioState.codeFormat === 'native' }" @click="mapStudioState.codeFormat = 'native'">Native Blips</button>
-            <button :class="{ active: mapStudioState.codeFormat === 'bcc' }" @click="mapStudioState.codeFormat = 'bcc'">BCC-Utils</button>
-            <button :class="{ active: mapStudioState.codeFormat === 'config' }" @click="mapStudioState.codeFormat = 'config'">Config Table</button>
+          <!-- Library names stay as they are here: this is the code format the user is choosing. -->
+          <div class="fmt-seg" role="group" aria-label="Code format">
+            <button type="button" :class="{ active: mapStudioState.codeFormat === 'polyzone' }" :aria-pressed="mapStudioState.codeFormat === 'polyzone'" @click="mapStudioState.codeFormat = 'polyzone'">PolyZone</button>
+            <button type="button" :class="{ active: mapStudioState.codeFormat === 'ox_lib' }" :aria-pressed="mapStudioState.codeFormat === 'ox_lib'" @click="mapStudioState.codeFormat = 'ox_lib'">ox_lib Zones</button>
+            <button type="button" :class="{ active: mapStudioState.codeFormat === 'native' }" :aria-pressed="mapStudioState.codeFormat === 'native'" @click="mapStudioState.codeFormat = 'native'">Native Blips</button>
+            <button type="button" :class="{ active: mapStudioState.codeFormat === 'bcc' }" :aria-pressed="mapStudioState.codeFormat === 'bcc'" @click="mapStudioState.codeFormat = 'bcc'">BCC-Utils</button>
+            <button type="button" :class="{ active: mapStudioState.codeFormat === 'config' }" :aria-pressed="mapStudioState.codeFormat === 'config'" @click="mapStudioState.codeFormat = 'config'">Config Table</button>
           </div>
           <div class="cd-actions">
-            <button class="tool-btn" @click="copyLua">
+            <button type="button" class="tool-btn" @click="copyLua">
               <Check v-if="copied" :size="13" class="ok" />
               <Copy v-else :size="13" />
               {{ copied ? 'Copied' : 'Copy All' }}
             </button>
-            <button class="btn-primary" @click="emit('insert-code', generatedLua)">
+            <button type="button" class="btn-primary" @click="emit('insert-code', generatedLua)">
               <CornerDownLeft :size="13" /> Insert All in Editor
             </button>
-            <button class="del-btn" title="Close Code Drawer" @click="codeDrawerOpen = false">
+            <button type="button" class="del-btn" title="Close the code panel" aria-label="Close the code panel" @click="codeDrawerOpen = false">
               <X :size="15" />
             </button>
           </div>
         </div>
-        <pre class="cd-pre mono">{{ generatedLua }}</pre>
+        <pre class="cd-pre mono" tabindex="0">{{ generatedLua }}</pre>
       </section>
     </div>
   </div>
@@ -1268,24 +1557,57 @@ onBeforeUnmount(() => {
   color: var(--muted);
 }
 
-.marker-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.marker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
 .marker-row {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 8px;
+  gap: 2px;
+  padding-right: 4px;
   border-radius: 7px;
   background: var(--subtle);
   border: 1px solid var(--line);
-  cursor: pointer;
 }
 .marker-row.active { border-color: var(--acc-border); background: var(--surface); }
+.marker-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 4px 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
 .pin-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
 .m-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .m-meta strong { font-size: 11.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .m-meta span { font-size: 10px; }
-.del-btn { border: none; background: transparent; color: var(--muted); cursor: pointer; padding: 3px; }
+.del-btn { border: none; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; padding: 3px; }
 .del-btn:hover { color: var(--err); }
+.rail-empty { margin: 0; padding: 2px 2px 4px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
+
+/* Visible keyboard focus everywhere in this tab (the lists and panels clip, so the ring sits inside) */
+.map-workbench button:focus-visible,
+.map-workbench input:focus-visible,
+.map-workbench select:focus-visible,
+.cd-pre:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: -2px;
+}
 
 .rail-search {
   width: 100%;
@@ -1295,7 +1617,6 @@ onBeforeUnmount(() => {
   background: var(--code);
   color: var(--text);
   font-size: 11.5px;
-  outline: none;
 }
 .lm-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
 .lm-row {
@@ -1345,9 +1666,7 @@ onBeforeUnmount(() => {
   margin-left: auto;
   width: max-content;
   max-width: calc(100% - 312px);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.45;
   z-index: 600;
   padding: 5px 11px;
   border-radius: 8px;
@@ -1389,6 +1708,29 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .banner-ok:disabled { opacity: 0.4; cursor: not-allowed; }
+.tile-warning {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 640;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  width: min(340px, calc(100% - 32px));
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: rgba(24, 22, 20, 0.96);
+  border: 1px solid var(--line2);
+  box-shadow: var(--shadow);
+  color: #ede8e1;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+.tile-warning .tw-icon { color: #f0bc68; }
+.tile-warning .banner-cancel { color: #ede8e1; border-color: rgba(255, 255, 255, 0.28); }
 .banner-cancel {
   display: inline-flex;
   align-items: center;
@@ -1473,11 +1815,9 @@ onBeforeUnmount(() => {
   background: var(--code);
   color: var(--text);
   font-size: 11.5px;
-  outline: none;
 }
 .coord-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .chk-row { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text2); cursor: pointer; }
-.chk-row code { font-family: var(--mono); color: var(--acc); }
 
 .vtx-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 2px; }
 .mini-vtx-btn {
@@ -1510,7 +1850,6 @@ onBeforeUnmount(() => {
   background: var(--code);
   color: var(--text);
   font-size: 11px;
-  outline: none;
 }
 
 .insp-foot-actions { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); }
@@ -1579,6 +1918,12 @@ onBeforeUnmount(() => {
 :deep(.scout-rad-wrap) {
   background: transparent;
   border: none;
+}
+/* Markers and handles are keyboard reachable; show where the focus is on the dark map */
+:deep(.leaflet-marker-icon:focus-visible) {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+  border-radius: 6px;
 }
 :deep(.scout-pin) { display: inline-flex; align-items: center; gap: 5px; }
 :deep(.scout-pin .dot) {

@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+pub mod data;
+
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -160,8 +162,42 @@ impl RedLookupEngine {
         })
     }
 
+    /// True once the index holds anything at all. Callers that judge code against the
+    /// index (the "unknown native" check) must stay quiet while it is empty.
+    pub fn has_data(&self) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT EXISTS(SELECT 1 FROM entries LIMIT 1)", [], |r| r.get::<_, i64>(0))
+            .map(|n| n != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn meta(&self, key: &str) -> Option<String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
+            .ok()
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     /// Ingest all 6 RedLookup datasets from a `redlookup/public/data` directory in a single fast transaction.
     pub fn ingest_from_data_dir(&self, data_dir: &Path) -> Result<RedLookupStats> {
+        // The old index is cleared first, so refuse a folder that would leave it empty.
+        if !data::is_complete(data_dir) {
+            bail!(
+                "{} does not hold the RedLookup data files, so the data was left as it is.",
+                data_dir.display()
+            );
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
@@ -202,7 +238,7 @@ impl RedLookupEngine {
                     let hex = item
                         .get("hex")
                         .and_then(|v| v.as_str())
-                        .map(|s| normalize_hex(s))
+                        .map(normalize_hex)
                         .or_else(|| unsigned.map(|u| format!("0x{:08X}", u as u32)))
                         .unwrap_or_default();
                     let image = item

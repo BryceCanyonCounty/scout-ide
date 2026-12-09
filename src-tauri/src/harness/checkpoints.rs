@@ -2,15 +2,17 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One file exactly as it was before a change. Kept as raw bytes so a file that is not
+/// UTF-8 text (an older Windows-1252 script, for example) comes back identical on undo.
+#[derive(Debug, Clone)]
 pub struct FileCheckpoint {
     pub id: String,
     pub path: String,
     pub existed: bool,
-    pub original_content: String,
+    pub original: Vec<u8>,
     pub timestamp: String,
     pub tool: String,
 }
@@ -35,9 +37,18 @@ pub struct CheckpointDiff {
     pub tool: String,
 }
 
+const MAX_CHECKPOINTS: usize = 800;
+const MAX_CHECKPOINT_BYTES: usize = 128 * 1024 * 1024;
+
 pub struct CheckpointStore {
     items: Mutex<Vec<FileCheckpoint>>,
     seq: Mutex<u64>,
+}
+
+impl Default for CheckpointStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CheckpointStore {
@@ -48,13 +59,22 @@ impl CheckpointStore {
         }
     }
 
-    /// Capture a pre-edit snapshot right before an agent mutates a file on disk.
-    pub fn capture(&self, path: &PathBuf, tool: &str) -> CheckpointSummary {
+    /// Capture a snapshot right before a file is changed on disk.
+    ///
+    /// Fails when the file exists but cannot be read: without the original there is nothing
+    /// to undo to, so the caller must not go on to change the file.
+    pub fn capture(&self, path: &Path, tool: &str) -> Result<CheckpointSummary> {
         let existed = path.is_file();
-        let original_content = if existed {
-            fs::read_to_string(path).unwrap_or_default()
+        let original = if existed {
+            fs::read(path).map_err(|e| {
+                anyhow!(
+                    "Could not read {} to keep an undo copy, so it was left unchanged ({})",
+                    path.display(),
+                    e
+                )
+            })?
         } else {
-            String::new()
+            Vec::new()
         };
 
         let mut seq = self.seq.lock().unwrap();
@@ -67,26 +87,28 @@ impl CheckpointStore {
             id: id.clone(),
             path: path.to_string_lossy().to_string(),
             existed,
-            original_content,
+            original,
             timestamp: ts.clone(),
             tool: tool.to_string(),
         };
 
         let mut guard = self.items.lock().unwrap();
         guard.push(cp);
-        // Retain the latest 80 checkpoints to keep RAM tight
-        if guard.len() > 80 {
-            let excess = guard.len() - 80;
-            guard.drain(0..excess);
+        // Keep recent undo copies, oldest dropped first, within a count and a memory ceiling.
+        // Roomy enough that one Replace All across a big server can be undone in full.
+        let mut bytes: usize = guard.iter().map(|c| c.original.len()).sum();
+        while guard.len() > 1 && (guard.len() > MAX_CHECKPOINTS || bytes > MAX_CHECKPOINT_BYTES) {
+            bytes -= guard[0].original.len();
+            guard.remove(0);
         }
 
-        CheckpointSummary {
+        Ok(CheckpointSummary {
             id,
             path: path.to_string_lossy().to_string(),
             existed,
             timestamp: ts,
             tool: tool.to_string(),
-        }
+        })
     }
 
     pub fn list(&self) -> Vec<CheckpointSummary> {
@@ -117,7 +139,9 @@ impl CheckpointStore {
         };
         let p = PathBuf::from(&cp.path);
         let after_content = if p.is_file() {
-            fs::read_to_string(&p).unwrap_or_default()
+            fs::read(&p)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -125,7 +149,7 @@ impl CheckpointStore {
             id: cp.id,
             path: cp.path,
             existed: cp.existed,
-            before_content: cp.original_content,
+            before_content: String::from_utf8_lossy(&cp.original).into_owned(),
             after_content,
             timestamp: cp.timestamp,
             tool: cp.tool,
@@ -148,7 +172,7 @@ impl CheckpointStore {
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&p, &cp.original_content)?;
+            fs::write(&p, &cp.original)?;
             Ok(cp.path)
         } else {
             if p.is_file() {
@@ -169,7 +193,7 @@ mod tests {
         fs::write(&tmp, "local original = true\n").unwrap();
 
         let store = CheckpointStore::new();
-        let cp = store.capture(&tmp, "edit_file");
+        let cp = store.capture(&tmp, "edit_file").unwrap();
         fs::write(&tmp, "local broken = false\n").unwrap();
         assert_eq!(fs::read_to_string(&tmp).unwrap(), "local broken = false\n");
 
@@ -180,5 +204,33 @@ mod tests {
         store.revert(&cp.id).unwrap();
         assert_eq!(fs::read_to_string(&tmp).unwrap(), "local original = true\n");
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_comes_back_byte_for_byte() {
+        let tmp = std::env::temp_dir().join(format!("scout_cp_latin1_{}.lua", std::process::id()));
+        // "-- café" in Windows-1252: 0xE9 is not valid UTF-8.
+        let original: &[u8] = b"-- caf\xE9\nlocal a = 1\n";
+        fs::write(&tmp, original).unwrap();
+
+        let store = CheckpointStore::new();
+        let cp = store.capture(&tmp, "write_file").unwrap();
+        fs::write(&tmp, "replaced").unwrap();
+        store.revert(&cp.id).unwrap();
+
+        assert_eq!(fs::read(&tmp).unwrap(), original);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn a_file_the_change_created_is_removed_on_revert() {
+        let tmp = std::env::temp_dir().join(format!("scout_cp_new_{}.lua", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let store = CheckpointStore::new();
+        let cp = store.capture(&tmp, "write_file").unwrap();
+        assert!(!cp.existed);
+        fs::write(&tmp, "new").unwrap();
+        store.revert(&cp.id).unwrap();
+        assert!(!tmp.exists());
     }
 }

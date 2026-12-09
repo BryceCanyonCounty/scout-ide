@@ -22,7 +22,6 @@ import {
   Layers,
   Sparkles,
   FileCode2,
-  Cpu,
   Undo2,
   Redo2,
   Group,
@@ -197,10 +196,22 @@ const PALETTE_ITEMS: Array<{ type: NuiWidgetType; label: string; icon: unknown }
   { type: 'text', label: 'Text', icon: AlignLeft },
   { type: 'button', label: 'Button', icon: MousePointerClick },
   { type: 'progress', label: 'Stat Bar', icon: Activity },
-  { type: 'input', label: 'Input', icon: TextCursorInput },
+  { type: 'input', label: 'Text Box', icon: TextCursorInput },
   { type: 'badge', label: 'Badge', icon: Tag },
   { type: 'divider', label: 'Divider', icon: Minus },
 ];
+
+// Plain name and icon for each kind of element, used in the layers list and for screen readers.
+function kindLabel(type: NuiWidgetType): string {
+  return PALETTE_ITEMS.find((p) => p.type === type)?.label ?? 'Element';
+}
+function kindIcon(type: NuiWidgetType): unknown {
+  return PALETTE_ITEMS.find((p) => p.type === type)?.icon ?? Square;
+}
+function elementLabel(w: NuiWidget): string {
+  const text = w.text ? `, "${w.text}"` : '';
+  return `${w.name}${text}, ${kindLabel(w.type)}${w.groupId ? ', in a group' : ''}`;
+}
 
 function updateWidgets(next: NuiWidget[], recordHistory = false) {
   if (recordHistory) snapshotNuiHistory(props.modelValue);
@@ -356,7 +367,7 @@ function onStageDrop(ev: DragEvent) {
   addWidget(type, x, y);
 }
 
-// ---------- Direct Canvas Drag-to-Move (Group & Multi-Select Aware!) ----------
+// ---------- Drag to move (moves the whole selection or group) ----------
 function startMove(ev: PointerEvent, w: NuiWidget) {
   if (ev.button === 1 || ev.button === 2) {
     startPanViewport(ev);
@@ -532,7 +543,7 @@ function widgetStyle(w: NuiWidget) {
   };
 }
 
-// Counter-scale selection toolbar & resize handles so icons are ALWAYS razor-sharp & full size!
+// Counter-scale the selection toolbar and resize handles so they stay full size at any zoom.
 const invScale = computed(() => 1 / Math.max(0.38, stageScale.value));
 
 // Canvas keyboard shortcuts: Ctrl+Z, Ctrl+Y, Ctrl+C, Ctrl+V, Ctrl+D, Ctrl+G, Ctrl+Shift+G, Arrows, Del
@@ -629,16 +640,17 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="designer-shell">
-    <!-- Left Column: Templates + Component Palette + Layers -->
-    <aside class="palette-pane">
+    <!-- Left column: templates, elements to add, layers -->
+    <aside class="palette-pane" aria-label="Templates, elements and layers">
       <div class="pane-sec">
-        <div class="sec-head"><Sparkles :size="13" /> Templates</div>
+        <div class="sec-head"><Sparkles :size="13" aria-hidden="true" /> Templates</div>
         <div class="tpl-list">
           <button
             v-for="tpl in NUI_TEMPLATES"
             :key="tpl.id"
+            type="button"
             class="tpl-btn"
-            :title="tpl.desc"
+            :title="`${tpl.desc}. Replaces the current design. Undo with Ctrl+Z.`"
             @click="applyTemplate(tpl.id)"
           >
             {{ tpl.label }}
@@ -647,65 +659,86 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="pane-sec">
-        <div class="sec-head">Components</div>
+        <div class="sec-head">Add an element</div>
         <div class="comp-grid">
           <button
             v-for="item in PALETTE_ITEMS"
             :key="item.type"
+            type="button"
             class="comp-tile"
             draggable="true"
+            :title="`Click to add a ${item.label.toLowerCase()}, or drag it onto the screen`"
             @dragstart="onPaletteDragStart($event, item.type)"
             @click="addWidget(item.type)"
           >
-            <component :is="item.icon" :size="17" class="comp-ico" />
+            <component :is="item.icon" :size="17" class="comp-ico" aria-hidden="true" />
             <span>{{ item.label }}</span>
           </button>
         </div>
       </div>
 
       <div class="pane-sec layers-sec">
-        <div class="sec-head"><Layers :size="13" /> Layers ({{ modelValue.length }})</div>
+        <div class="sec-head"><Layers :size="13" aria-hidden="true" /> Layers ({{ modelValue.length }})</div>
         <div class="layers-list">
+          <p v-if="sortedLayers.length === 0" class="layers-empty">
+            Nothing on the screen yet. Click an element above to add it, or pick a template.
+          </p>
           <div
             v-for="layer in sortedLayers"
             :key="layer.id"
             class="layer-row"
             :class="{ active: selectedIds.includes(layer.id) }"
-            title="Click to select · Shift+Click to multi-select"
-            @click="selectWidget(layer, $event.shiftKey)"
           >
-            <span class="layer-kind mono">{{ layer.type.slice(0, 3) }}</span>
-            <span class="layer-name">{{ layer.name }}</span>
-            <span v-if="layer.groupId" class="grp-dot" title="Grouped element">G</span>
-            <button class="layer-del" title="Delete layer" @click.stop="deleteSelected(layer.id)">
-              <Trash2 :size="13" />
+            <button
+              type="button"
+              class="layer-pick"
+              :aria-pressed="selectedIds.includes(layer.id)"
+              :aria-label="elementLabel(layer)"
+              title="Click to select. Shift+click to select more than one."
+              @click="selectWidget(layer, $event.shiftKey)"
+            >
+              <span class="layer-kind" :title="kindLabel(layer.type)" aria-hidden="true">
+                <component :is="kindIcon(layer.type)" :size="12" />
+              </span>
+              <span class="layer-name">{{ layer.name }}</span>
+              <span v-if="layer.groupId" class="grp-dot" title="Part of a group">Group</span>
+            </button>
+            <button
+              type="button"
+              class="layer-del"
+              :title="`Delete ${layer.name}`"
+              :aria-label="`Delete ${layer.name}`"
+              @click="deleteSelected(layer.id)"
+            >
+              <Trash2 :size="13" aria-hidden="true" />
             </button>
           </div>
         </div>
       </div>
     </aside>
 
-    <!-- Center Freeform Wix/Xcode Interactive Canvas + Crisp Action Bar -->
+    <!-- Center: the screen being designed, with its action bar -->
     <div class="canvas-col">
-      <!-- Crisp High-Visibility Canvas Action Bar (Undo / Redo / Group / Ungroup / Copy / Duplicate) -->
       <div class="canvas-action-bar">
         <div class="cab-group">
           <button
+            type="button"
             class="cab-btn"
             :disabled="nuiUndoStack.length === 0"
             title="Undo (Ctrl+Z)"
             @click="undoNuiDesign"
           >
-            <Undo2 :size="15" />
+            <Undo2 :size="15" aria-hidden="true" />
             <span>Undo</span>
           </button>
           <button
+            type="button"
             class="cab-btn"
             :disabled="nuiRedoStack.length === 0"
             title="Redo (Ctrl+Y)"
             @click="redoNuiDesign"
           >
-            <Redo2 :size="15" />
+            <Redo2 :size="15" aria-hidden="true" />
             <span>Redo</span>
           </button>
         </div>
@@ -714,31 +747,43 @@ onBeforeUnmount(() => {
 
         <div class="cab-group">
           <button
+            type="button"
             class="cab-btn"
             :disabled="!canGroup"
-            title="Group Selected Elements (Shift+Click multiple, then Ctrl+G)"
+            title="Group the selected elements so they move together (Ctrl+G). Shift+click to select more than one."
             @click="groupSelected"
           >
-            <Group :size="15" />
+            <Group :size="15" aria-hidden="true" />
             <span>Group</span>
           </button>
           <button
+            type="button"
             class="cab-btn"
             :disabled="!canUngroup"
-            title="Ungroup Elements (Ctrl+Shift+G)"
+            title="Ungroup (Ctrl+Shift+G)"
             @click="ungroupSelected"
           >
-            <Ungroup :size="15" />
+            <Ungroup :size="15" aria-hidden="true" />
             <span>Ungroup</span>
           </button>
         </div>
 
         <div class="cab-spacer"></div>
-        <button class="cab-btn" title="Fit & Reset Canvas Pan/Zoom" @click="resetCanvasView">
+        <button
+          type="button"
+          class="cab-btn"
+          title="Fit the whole screen in view"
+          :aria-label="`Fit the whole screen in view. Zoom is ${Math.round(stageScale * 100)} percent.`"
+          @click="resetCanvasView"
+        >
           Fit {{ Math.round(stageScale * 100) }}%
         </button>
-        <span class="cab-hint">
-          {{ selectedIds.length > 1 ? `${selectedIds.length} selected` : 'Middle-drag pan · Drag box to select' }}
+        <span
+          class="cab-hint"
+          role="status"
+          title="Drag on empty space to select several elements. Hold the middle mouse button and drag to move the view. Scroll to zoom. Arrow keys nudge the selection."
+        >
+          {{ selectedIds.length > 1 ? `${selectedIds.length} selected` : 'Drag to select. Scroll to zoom.' }}
         </span>
       </div>
 
@@ -772,9 +817,9 @@ onBeforeUnmount(() => {
             @drop.prevent="onStageDrop"
             @pointerdown.self="startStageMarquee"
           >
-            <span class="stage-badge mono">RedM 16:9 · {{ STAGE_W }}×{{ STAGE_H }}</span>
+            <span class="stage-badge mono" title="Size of the design area, in pixels">{{ STAGE_W }} × {{ STAGE_H }}</span>
 
-            <!-- Rubberband Drag-to-Select Marquee Box -->
+            <!-- Drag-to-select box -->
             <div
               v-if="marquee"
               class="marquee-box"
@@ -790,7 +835,7 @@ onBeforeUnmount(() => {
             <div v-if="guideX !== null" class="smart-guide-x" :style="{ left: `${guideX}px` }"></div>
             <div v-if="guideY !== null" class="smart-guide-y" :style="{ top: `${guideY}px` }"></div>
 
-            <!-- Rendered Draggable / Resizable Widgets -->
+            <!-- Elements: drag to move, drag a handle to resize, double-click to edit the text -->
             <div
               v-for="w in modelValue"
               :key="w.id"
@@ -803,14 +848,21 @@ onBeforeUnmount(() => {
                 },
               ]"
               :style="widgetStyle(w)"
+              role="button"
+              tabindex="0"
+              :aria-pressed="selectedIds.includes(w.id)"
+              :aria-label="`${elementLabel(w)}. Press Enter to select, then use the arrow keys to move it.`"
               @pointerdown="startMove($event, w)"
               @dblclick.stop="startInlineEdit(w)"
+              @keydown.enter.self.prevent="selectWidget(w, $event.shiftKey)"
+              @keydown.space.self.prevent="selectWidget(w, $event.shiftKey)"
             >
-              <!-- Inline Double-Click Text Editor -->
+              <!-- Text editor shown after a double-click -->
               <input
                 v-if="editingId === w.id"
                 ref="inlineInputRef"
                 class="inline-text-edit"
+                :aria-label="`Text for ${w.name}`"
                 :value="w.text"
                 @input="patchSelected({ text: ($event.target as HTMLInputElement).value }, false)"
                 @blur="editingId = null"
@@ -829,39 +881,47 @@ onBeforeUnmount(() => {
               </template>
 
               <template v-else-if="w.type === 'input'">
-                <span class="input-ph">{{ w.text || w.placeholder || 'Input…' }}</span>
+                <span class="input-ph">{{ w.text || w.placeholder || 'Text box' }}</span>
               </template>
 
               <template v-else-if="w.type !== 'panel' && w.type !== 'divider'">
                 <span class="w-text">{{ w.text }}</span>
               </template>
 
-              <!-- Counter-Scaled Razor-Sharp Selection Toolbar + 8 Resize Handles -->
+              <!-- Selection toolbar and eight resize handles, kept full size at any zoom -->
               <template v-if="primarySelectedId === w.id && editingId !== w.id">
                 <div
                   class="sel-toolbar"
+                  role="toolbar"
+                  :aria-label="`Actions for ${w.name}`"
                   :style="{ transform: `scale(${invScale})`, transformOrigin: 'bottom left' }"
                   @pointerdown.stop
+                  @keydown.enter.stop
+                  @keydown.space.stop
                 >
-                  <span class="mono sel-dims">{{ w.x }},{{ w.y }} · {{ w.w }}×{{ w.h }}</span>
-                  <button title="Bring Forward" @click.stop="bumpZ(1)"><ArrowUp :size="15" /></button>
-                  <button title="Send Backward" @click.stop="bumpZ(-1)"><ArrowDown :size="15" /></button>
-                  <button title="Duplicate (Ctrl+D)" @click.stop="duplicateSelected"><Copy :size="15" /></button>
+                  <span class="mono sel-dims" title="Position and size, in pixels">{{ w.x }},{{ w.y }} · {{ w.w }}×{{ w.h }}</span>
+                  <button type="button" title="Bring forward" aria-label="Bring forward" @click.stop="bumpZ(1)"><ArrowUp :size="15" aria-hidden="true" /></button>
+                  <button type="button" title="Send backward" aria-label="Send backward" @click.stop="bumpZ(-1)"><ArrowDown :size="15" aria-hidden="true" /></button>
+                  <button type="button" title="Duplicate (Ctrl+D)" aria-label="Duplicate" @click.stop="duplicateSelected"><Copy :size="15" aria-hidden="true" /></button>
                   <button
                     v-if="canGroup"
-                    title="Group Selected (Ctrl+G)"
+                    type="button"
+                    title="Group the selected elements (Ctrl+G)"
+                    aria-label="Group the selected elements"
                     @click.stop="groupSelected"
                   >
-                    <Group :size="15" />
+                    <Group :size="15" aria-hidden="true" />
                   </button>
                   <button
                     v-else-if="canUngroup"
+                    type="button"
                     title="Ungroup (Ctrl+Shift+G)"
+                    aria-label="Ungroup"
                     @click.stop="ungroupSelected"
                   >
-                    <Ungroup :size="15" />
+                    <Ungroup :size="15" aria-hidden="true" />
                   </button>
-                  <button title="Delete (Del)" class="del" @click.stop="deleteSelected()"><Trash2 :size="15" /></button>
+                  <button type="button" title="Delete (Del)" aria-label="Delete" class="del" @click.stop="deleteSelected()"><Trash2 :size="15" aria-hidden="true" /></button>
                 </div>
                 <span
                   v-for="dir in HANDLES"
@@ -869,6 +929,7 @@ onBeforeUnmount(() => {
                   class="rs-handle"
                   :class="`h-${dir}`"
                   :style="{ transform: `scale(${invScale})` }"
+                  aria-hidden="true"
                   @pointerdown.stop="startResize($event, w, dir)"
                 ></span>
               </template>
@@ -878,117 +939,129 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Right Column: Apple Xcode / Framer Property Inspector -->
-    <aside class="inspector-pane">
+    <!-- Right column: settings for the selected element -->
+    <aside class="inspector-pane" aria-label="Element settings">
       <div class="insp-actions-top">
-        <button class="sync-btn primary" title="Write compiled HTML/CSS/JS to web/index.html tab" @click="emit('push-html')">
-          <FileCode2 :size="14" /> Sync HTML
-        </button>
-        <button class="sync-btn" title="Generate matching RedM client/nui_bridge.lua" @click="emit('generate-lua')">
-          <Cpu :size="14" /> Gen Lua
-        </button>
         <button
-          class="sync-btn wire-full"
-          title="Dummy-proof 1-click: generates web/index.html + client/nui_bridge.lua + wires ui_page & scripts into fxmanifest.lua!"
+          type="button"
+          class="sync-btn primary"
+          title="Opens web/index.html and client/nui_bridge.lua, the Lua that drives it, in the editor and adds both to fxmanifest.lua."
           @click="emit('wire-all')"
         >
-          <Sparkles :size="14" /> 1-Click Wire NUI + fxmanifest
+          <FileCode2 :size="14" aria-hidden="true" /> Create Interface Files
         </button>
       </div>
 
       <div v-if="!selectedWidget" class="insp-empty">
-        <p class="insp-empty-title">Visual NUI Canvas</p>
-        <p>Click any element on the stage to customize geometry, typography, colors, or RedM <code>SendNUIMessage</code> &amp; <code>RegisterNUICallback</code> wiring.</p>
-        <p class="hint">Tip: Hold <strong>Shift</strong> to multi-select &amp; group (<code>Ctrl+G</code>), or <code>Ctrl+Z</code> / <code>Ctrl+Y</code> to undo/redo.</p>
+        <p class="insp-empty-title">Nothing selected</p>
+        <p>Click an element to change its size, text and colors, or what happens when it is clicked.</p>
+        <p class="hint">
+          Hold <span class="kbd">Shift</span> and click to select more than one.
+          <span class="kbd">Ctrl+G</span> groups them. <span class="kbd">Ctrl+Z</span> undoes a change.
+        </p>
       </div>
 
       <div v-else class="insp-scroll">
         <div class="insp-group">
           <div class="sec-head">
             <span>Element</span>
-            <span v-if="selectedWidget.groupId" class="grp-pill">Grouped</span>
+            <span v-if="selectedWidget.groupId" class="grp-pill">In a group</span>
           </div>
-          <input
-            class="field-in"
-            :value="selectedWidget.name"
-            placeholder="Layer name"
-            @input="patchSelected({ name: ($event.target as HTMLInputElement).value })"
-          />
-          <div class="align-bar">
-            <button title="Align Left" @click="alignSelected('left')"><AlignHorizontalJustifyStart :size="15" /></button>
-            <button title="Center Horizontally" @click="alignSelected('centerX')"><AlignHorizontalJustifyCenter :size="15" /></button>
-            <button title="Align Right" @click="alignSelected('right')"><AlignHorizontalJustifyEnd :size="15" /></button>
-            <button title="Align Top" @click="alignSelected('top')"><AlignVerticalJustifyStart :size="15" /></button>
-            <button title="Center Vertically" @click="alignSelected('centerY')"><AlignVerticalJustifyCenter :size="15" /></button>
-            <button title="Align Bottom" @click="alignSelected('bottom')"><AlignVerticalJustifyEnd :size="15" /></button>
+          <label class="wire-lbl">
+            <span>Name in the layers list</span>
+            <input
+              class="field-in"
+              :value="selectedWidget.name"
+              @input="patchSelected({ name: ($event.target as HTMLInputElement).value })"
+            />
+          </label>
+          <div class="align-bar" role="group" aria-label="Place on the screen">
+            <button type="button" title="Move to the left side" aria-label="Move to the left side" @click="alignSelected('left')"><AlignHorizontalJustifyStart :size="15" aria-hidden="true" /></button>
+            <button type="button" title="Center left to right" aria-label="Center left to right" @click="alignSelected('centerX')"><AlignHorizontalJustifyCenter :size="15" aria-hidden="true" /></button>
+            <button type="button" title="Move to the right side" aria-label="Move to the right side" @click="alignSelected('right')"><AlignHorizontalJustifyEnd :size="15" aria-hidden="true" /></button>
+            <button type="button" title="Move to the top" aria-label="Move to the top" @click="alignSelected('top')"><AlignVerticalJustifyStart :size="15" aria-hidden="true" /></button>
+            <button type="button" title="Center top to bottom" aria-label="Center top to bottom" @click="alignSelected('centerY')"><AlignVerticalJustifyCenter :size="15" aria-hidden="true" /></button>
+            <button type="button" title="Move to the bottom" aria-label="Move to the bottom" @click="alignSelected('bottom')"><AlignVerticalJustifyEnd :size="15" aria-hidden="true" /></button>
           </div>
           <div class="num-grid">
-            <label><span>X</span><input type="number" :value="selectedWidget.x" @input="patchSelected({ x: Number(($event.target as HTMLInputElement).value) || 0 })" /></label>
-            <label><span>Y</span><input type="number" :value="selectedWidget.y" @input="patchSelected({ y: Number(($event.target as HTMLInputElement).value) || 0 })" /></label>
-            <label><span>W</span><input type="number" :value="selectedWidget.w" @input="patchSelected({ w: Math.max(12, Number(($event.target as HTMLInputElement).value) || 12) })" /></label>
-            <label><span>H</span><input type="number" :value="selectedWidget.h" @input="patchSelected({ h: Math.max(2, Number(($event.target as HTMLInputElement).value) || 2) })" /></label>
-            <label><span>R</span><input type="number" min="0" max="999" :value="selectedWidget.radius" @input="patchSelected({ radius: Number(($event.target as HTMLInputElement).value) || 0 })" /></label>
-            <label><span>Z</span><input type="number" min="1" max="99" :value="selectedWidget.z" @input="patchSelected({ z: Math.max(1, Number(($event.target as HTMLInputElement).value) || 1) })" /></label>
+            <label title="Distance from the left edge, in pixels"><span>Left</span><input type="number" :value="selectedWidget.x" @input="patchSelected({ x: Number(($event.target as HTMLInputElement).value) || 0 })" /></label>
+            <label title="Distance from the top edge, in pixels"><span>Top</span><input type="number" :value="selectedWidget.y" @input="patchSelected({ y: Number(($event.target as HTMLInputElement).value) || 0 })" /></label>
+            <label title="Width, in pixels"><span>Width</span><input type="number" :value="selectedWidget.w" @input="patchSelected({ w: Math.max(12, Number(($event.target as HTMLInputElement).value) || 12) })" /></label>
+            <label title="Height, in pixels"><span>Height</span><input type="number" :value="selectedWidget.h" @input="patchSelected({ h: Math.max(2, Number(($event.target as HTMLInputElement).value) || 2) })" /></label>
+            <label title="How round the corners are. 0 is square."><span>Corners</span><input type="number" min="0" max="999" :value="selectedWidget.radius" @input="patchSelected({ radius: Number(($event.target as HTMLInputElement).value) || 0 })" /></label>
+            <label title="Stacking order. A higher number sits in front."><span>Order</span><input type="number" min="1" max="99" :value="selectedWidget.z" @input="patchSelected({ z: Math.max(1, Number(($event.target as HTMLInputElement).value) || 1) })" /></label>
           </div>
         </div>
 
         <div v-if="selectedWidget.type !== 'panel' && selectedWidget.type !== 'divider'" class="insp-group">
-          <div class="sec-head">Content &amp; Typography</div>
-          <input
-            class="field-in"
-            :value="selectedWidget.text"
-            :placeholder="selectedWidget.type === 'input' ? 'Default value' : 'Display text'"
-            @input="patchSelected({ text: ($event.target as HTMLInputElement).value })"
-          />
-          <input
-            v-if="selectedWidget.type === 'input'"
-            class="field-in"
-            :value="selectedWidget.placeholder || ''"
-            placeholder="Placeholder text…"
-            @input="patchSelected({ placeholder: ($event.target as HTMLInputElement).value })"
-          />
-          <div class="row-2">
-            <select
-              class="field-in"
-              :value="selectedWidget.font"
-              @change="patchSelected({ font: ($event.target as HTMLSelectElement).value as NuiFontChoice })"
-            >
-              <option value="serif">Western Serif</option>
-              <option value="slab">Frontier Slab</option>
-              <option value="sans">Clean Sans</option>
-              <option value="mono">JetBrains Mono</option>
-            </select>
+          <div class="sec-head">Text</div>
+          <label class="wire-lbl">
+            <span>{{ selectedWidget.type === 'input' ? 'Starting text' : 'Text shown' }}</span>
             <input
-              type="number"
-              min="9"
-              max="48"
               class="field-in"
-              :value="selectedWidget.fontSize"
-              @input="patchSelected({ fontSize: Number(($event.target as HTMLInputElement).value) || 13 })"
+              :value="selectedWidget.text"
+              @input="patchSelected({ text: ($event.target as HTMLInputElement).value })"
             />
+          </label>
+          <label v-if="selectedWidget.type === 'input'" class="wire-lbl">
+            <span>Hint shown while the box is empty</span>
+            <input
+              class="field-in"
+              :value="selectedWidget.placeholder || ''"
+              @input="patchSelected({ placeholder: ($event.target as HTMLInputElement).value })"
+            />
+          </label>
+          <div class="row-2">
+            <label class="wire-lbl">
+              <span>Font</span>
+              <select
+                class="field-in"
+                :value="selectedWidget.font"
+                @change="patchSelected({ font: ($event.target as HTMLSelectElement).value as NuiFontChoice })"
+              >
+                <option value="serif">Serif</option>
+                <option value="slab">Slab serif</option>
+                <option value="sans">Sans-serif</option>
+                <option value="mono">Monospace</option>
+              </select>
+            </label>
+            <label class="wire-lbl">
+              <span>Text size</span>
+              <input
+                type="number"
+                min="9"
+                max="48"
+                class="field-in"
+                :value="selectedWidget.fontSize"
+                @input="patchSelected({ fontSize: Number(($event.target as HTMLInputElement).value) || 13 })"
+              />
+            </label>
           </div>
           <div class="row-2">
-            <select
-              class="field-in"
-              :value="selectedWidget.textAlign"
-              @change="patchSelected({ textAlign: ($event.target as HTMLSelectElement).value as NuiWidget['textAlign'] })"
-            >
-              <option value="left">Align Left</option>
-              <option value="center">Align Center</option>
-              <option value="right">Align Right</option>
-            </select>
+            <label class="wire-lbl">
+              <span>Line up</span>
+              <select
+                class="field-in"
+                :value="selectedWidget.textAlign"
+                @change="patchSelected({ textAlign: ($event.target as HTMLSelectElement).value as NuiWidget['textAlign'] })"
+              >
+                <option value="left">Left</option>
+                <option value="center">Center</option>
+                <option value="right">Right</option>
+              </select>
+            </label>
             <label class="color-chip">
-              <span>Text</span>
+              <span>Text color</span>
               <input type="color" :value="selectedWidget.color.startsWith('#') ? selectedWidget.color : '#ede8e1'" @input="patchSelected({ color: ($event.target as HTMLInputElement).value })" />
             </label>
           </div>
         </div>
 
         <div class="insp-group">
-          <div class="sec-head">Appearance</div>
+          <div class="sec-head">Look</div>
           <div class="row-2">
             <label class="color-chip">
-              <span>Fill</span>
+              <span>Background</span>
               <input type="color" :value="selectedWidget.bg.startsWith('#') ? selectedWidget.bg : '#1b1a18'" @input="patchSelected({ bg: ($event.target as HTMLInputElement).value })" />
             </label>
             <label class="color-chip">
@@ -997,24 +1070,32 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <div class="row-2">
-            <select
-              class="field-in"
-              :value="selectedWidget.shadow"
-              @change="patchSelected({ shadow: ($event.target as HTMLSelectElement).value as NuiWidget['shadow'] })"
+            <label class="wire-lbl">
+              <span>Shadow</span>
+              <select
+                class="field-in"
+                :value="selectedWidget.shadow"
+                @change="patchSelected({ shadow: ($event.target as HTMLSelectElement).value as NuiWidget['shadow'] })"
+              >
+                <option value="none">None</option>
+                <option value="soft">Soft</option>
+                <option value="frontier">Deep</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              class="clear-fill-btn"
+              title="Removes the background and the border"
+              @click="patchSelected({ bg: 'transparent', borderWidth: 0 })"
             >
-              <option value="none">Shadow: None</option>
-              <option value="soft">Shadow: Soft</option>
-              <option value="frontier">Shadow: Frontier</option>
-            </select>
-            <button class="clear-fill-btn" @click="patchSelected({ bg: 'transparent', borderWidth: 0 })">
-              Transparent
+              No Background
             </button>
           </div>
 
           <template v-if="selectedWidget.type === 'progress'">
             <div class="row-2">
               <label class="range-lbl">
-                <span>Fill {{ selectedWidget.progressValue ?? 75 }}%</span>
+                <span>Filled {{ selectedWidget.progressValue ?? 75 }}%</span>
                 <input
                   type="range"
                   min="0"
@@ -1024,44 +1105,60 @@ onBeforeUnmount(() => {
                 />
               </label>
               <label class="color-chip">
-                <span>Bar</span>
+                <span>Bar color</span>
                 <input type="color" :value="selectedWidget.accentColor || '#e76b6b'" @input="patchSelected({ accentColor: ($event.target as HTMLInputElement).value })" />
               </label>
             </div>
           </template>
         </div>
 
-        <!-- RedM NUI Event & Callback Wiring -->
+        <!-- How the element talks to the resource's Lua -->
         <div class="insp-group">
-          <div class="sec-head">RedM NUI Wiring</div>
-          <label class="wire-lbl">
-            <span>SendNUIMessage Data Key</span>
-            <input
-              class="field-in mono"
-              :value="selectedWidget.dataBindKey || ''"
-              placeholder="e.g. cash, health, title"
-              @input="patchSelected({ dataBindKey: ($event.target as HTMLInputElement).value })"
-            />
-          </label>
-          <template v-if="selectedWidget.type === 'button'">
+          <div class="sec-head">Connect to your script</div>
+          <p v-if="selectedWidget.type === 'panel' || selectedWidget.type === 'divider'" class="fld-hint">
+            Panels and dividers are decoration. They show no values and send nothing to Lua.
+          </p>
+          <template v-else>
             <label class="wire-lbl">
-              <span>RegisterNUICallback Endpoint</span>
+              <span>Shows the value named</span>
               <input
                 class="field-in mono"
-                :value="selectedWidget.callbackName || ''"
-                placeholder="e.g. selectItem, close"
-                @input="patchSelected({ callbackName: ($event.target as HTMLInputElement).value })"
+                :value="selectedWidget.dataBindKey || ''"
+                placeholder="cash"
+                @input="patchSelected({ dataBindKey: ($event.target as HTMLInputElement).value })"
               />
             </label>
-            <label class="wire-lbl">
-              <span>Callback JSON Payload</span>
-              <input
-                class="field-in mono"
-                :value="selectedWidget.callbackPayload || ''"
-                placeholder='{"index":1}'
-                @input="patchSelected({ callbackPayload: ($event.target as HTMLInputElement).value })"
-              />
-            </label>
+            <p class="fld-hint">
+              Send it from Lua with
+              <code>SendNUIMessage({ {{ selectedWidget.dataBindKey || 'cash' }} = ... })</code>.
+              <template v-if="selectedWidget.type === 'input'">
+                What the player types is also sent to Lua under this name when a button is clicked.
+              </template>
+            </p>
+            <template v-if="selectedWidget.type === 'button'">
+              <label class="wire-lbl">
+                <span>When clicked, tell Lua</span>
+                <input
+                  class="field-in mono"
+                  :value="selectedWidget.callbackName || ''"
+                  placeholder="selectItem"
+                  @input="patchSelected({ callbackName: ($event.target as HTMLInputElement).value })"
+                />
+              </label>
+              <p class="fld-hint">
+                Handle it in Lua with
+                <code>RegisterNUICallback('{{ selectedWidget.callbackName || 'action' }}', ...)</code>.
+              </p>
+              <label class="wire-lbl">
+                <span>Extra data (JSON)</span>
+                <input
+                  class="field-in mono"
+                  :value="selectedWidget.callbackPayload || ''"
+                  placeholder='{"index":1}'
+                  @input="patchSelected({ callbackPayload: ($event.target as HTMLInputElement).value })"
+                />
+              </label>
+            </template>
           </template>
         </div>
       </div>
@@ -1079,6 +1176,15 @@ onBeforeUnmount(() => {
   background: var(--code);
 }
 .mono { font-family: var(--mono); }
+
+/* One clear keyboard focus ring for everything in the designer. */
+.designer-shell button:focus-visible,
+.designer-shell select:focus-visible,
+.designer-shell input:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+.designer-shell .layers-list button:focus-visible { outline-offset: -2px; }
 
 .palette-pane,
 .inspector-pane {
@@ -1147,31 +1253,53 @@ onBeforeUnmount(() => {
 .comp-ico { color: var(--acc); }
 
 .layers-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
+.layers-empty { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
 .layer-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 6px;
+  gap: 2px;
+  padding-right: 4px;
   border-radius: 5px;
-  cursor: pointer;
   font-size: 11.5px;
   color: var(--text2);
 }
 .layer-row:hover { background: var(--subtle); }
-.layer-row.active { background: var(--acc-soft); color: var(--acc); }
+/* Selected rows get a bar and bolder text as well as the colour. */
+.layer-row.active {
+  background: var(--acc-soft);
+  color: var(--acc);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--acc);
+}
+.layer-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
 .layer-kind {
-  font-size: 9px;
-  text-transform: uppercase;
-  padding: 1px 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
   border-radius: 3px;
   background: var(--chip);
   color: var(--muted);
+  flex-shrink: 0;
 }
 .layer-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .grp-dot {
-  font-family: var(--mono);
   font-size: 9.5px;
-  font-weight: 700;
+  font-weight: 600;
   padding: 0 4px;
   border-radius: 4px;
   background: var(--info-bg);
@@ -1216,7 +1344,14 @@ onBeforeUnmount(() => {
 .cab-group { display: flex; align-items: center; gap: 4px; }
 .cab-div { width: 1px; height: 18px; background: var(--line2); }
 .cab-spacer { flex: 1; }
-.cab-hint { font-size: 11px; color: var(--muted); font-family: var(--mono); white-space: nowrap; }
+.cab-hint {
+  min-width: 0;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .cab-btn {
   display: inline-flex;
   align-items: center;
@@ -1309,6 +1444,8 @@ onBeforeUnmount(() => {
 .stage-widget:hover { outline: 1.5px dashed rgba(231, 107, 107, 0.65); }
 .stage-widget.grouped { outline: 1.5px dashed rgba(142, 193, 242, 0.55); }
 .stage-widget.selected { outline: 2.5px solid var(--acc); outline-offset: 1px; }
+/* Keyboard focus on the stage: white, so it reads on every backdrop and differs from "selected". */
+.stage-widget:focus-visible { outline: 2px solid #ffffff; outline-offset: 3px; }
 
 .w-text { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
 .stage-widget.wt-text .w-text { white-space: normal; line-height: 1.38; }
@@ -1324,10 +1461,10 @@ onBeforeUnmount(() => {
   color: inherit;
   font: inherit;
   text-align: inherit;
-  outline: none;
   padding: 0 4px;
   border-radius: 4px;
 }
+.designer-shell .inline-text-edit:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }
 
 /* Counter-scaled full-size floating toolbar — ALWAYS crisp & easy to click! */
 .sel-toolbar {
@@ -1389,7 +1526,7 @@ onBeforeUnmount(() => {
 /* Right Inspector */
 .insp-actions-top {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 6px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--line);
@@ -1410,18 +1547,15 @@ onBeforeUnmount(() => {
 }
 .sync-btn:hover { border-color: var(--acc-border); }
 .sync-btn.primary { background: var(--acc); border-color: var(--acc); color: var(--on-acc); }
-.sync-btn.wire-full {
-  grid-column: 1 / -1;
-  background: var(--ok-bg);
-  border-color: var(--ok-line);
-  color: var(--ok);
-}
-.sync-btn.wire-full:hover { filter: brightness(1.1); }
+.sync-btn.primary:hover { filter: brightness(1.08); }
+.designer-shell .sync-btn.primary:focus-visible { outline-offset: 2px; }
 
 .insp-empty { padding: 18px 14px; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .insp-empty-title { font-weight: 600; color: var(--text); margin: 0 0 6px; }
 .insp-empty code { font-family: var(--mono); color: var(--text2); font-size: 11px; }
-.insp-empty .hint { color: var(--faint); font-size: 11px; margin-top: 10px; }
+.insp-empty .hint { color: var(--muted); font-size: 11px; line-height: 1.9; margin-top: 10px; }
+.fld-hint { margin: 0; font-size: 10.5px; line-height: 1.5; color: var(--muted); }
+.fld-hint code { font-family: var(--mono); font-size: 10px; color: var(--text2); word-break: break-all; }
 
 .insp-scroll { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 12px; }
 .insp-group { display: flex; flex-direction: column; gap: 7px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
@@ -1435,7 +1569,6 @@ onBeforeUnmount(() => {
   background: var(--code);
   color: var(--text);
   font-size: 11.5px;
-  outline: none;
 }
 .field-in:focus { border-color: var(--acc-border); }
 
@@ -1453,7 +1586,7 @@ onBeforeUnmount(() => {
 }
 .align-bar button:hover { border-color: var(--acc-border); color: var(--text); background: var(--surface); }
 
-.num-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+.num-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
 .num-grid label {
   display: flex;
   align-items: center;
@@ -1463,7 +1596,10 @@ onBeforeUnmount(() => {
   border: 1px solid var(--line2);
   background: var(--code);
 }
-.num-grid span { font-family: var(--mono); font-size: 10px; color: var(--faint); }
+.num-grid span { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+/* The ring goes on the whole cell, so the bare number field needs none of its own. */
+.num-grid label:focus-within { border-color: var(--acc); outline: 2px solid var(--acc); outline-offset: 1px; }
+.designer-shell .num-grid input:focus-visible { outline: none; }
 .num-grid input {
   width: 100%;
   min-width: 0;
@@ -1472,10 +1608,10 @@ onBeforeUnmount(() => {
   color: var(--text);
   font-family: var(--mono);
   font-size: 11px;
-  outline: none;
+  text-align: right;
 }
 
-.row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; align-items: center; }
+.row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; align-items: end; }
 .color-chip {
   display: flex;
   align-items: center;

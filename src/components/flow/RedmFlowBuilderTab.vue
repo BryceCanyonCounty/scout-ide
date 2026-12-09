@@ -27,6 +27,7 @@ import {
   ChevronRight,
 } from 'lucide-vue-next';
 import { ctxShort, ctxTitle } from '@/composables/useContextBadge';
+import { askUser } from '@/composables/useConfirm';
 import {
   compileFlowToLua,
   compileServerDbLua,
@@ -75,13 +76,20 @@ const marquee = ref<{ x: number; y: number; w: number; h: number } | null>(null)
 // Live Drag-to-Wire Connection Preview
 const draftWire = ref<{ fromId: string; x1: number; y1: number; x2: number; y2: number } | null>(null);
 
+// A connection is selected with a click, then removed with Delete or its remove button.
+// One click on its own never deletes anything.
+const selectedEdgeId = ref<string | null>(null);
+
 // Floating Drawers (so canvas stays 100% full-bleed until you need a drawer!)
 const nodeBrowserOpen = ref(false);
 const browserTab = ref<'nodes' | 'templates'>('nodes');
 const browserCategory = ref<'all' | FlowNodeCategory>('all');
 const browserSearch = ref('');
 const browserInputRef = ref<HTMLInputElement | null>(null);
+const browserEl = ref<HTMLElement | null>(null);
 const chainFromNodeId = ref<string | null>(null);
+/** What had focus when the step picker opened, so closing it can hand focus back. */
+let browserOpener: HTMLElement | null = null;
 
 // Full-Width Slide-Up Code Drawer (no more cramped 250px squished code column!)
 const codeDrawerOpen = ref(false);
@@ -110,6 +118,7 @@ function undoFlow() {
   });
   flowNodes.value = prev.nodes;
   flowEdges.value = prev.edges;
+  selectedEdgeId.value = null;
 }
 
 function redoFlow() {
@@ -121,6 +130,7 @@ function redoFlow() {
   });
   flowNodes.value = next.nodes;
   flowEdges.value = next.edges;
+  selectedEdgeId.value = null;
 }
 
 // SQL Table Designer State
@@ -142,10 +152,60 @@ const filteredCatalog = computed(() => {
     return (
       item.title.toLowerCase().includes(q) ||
       item.subtitle.toLowerCase().includes(q) ||
-      item.category.toLowerCase().includes(q)
+      item.category.toLowerCase().includes(q) ||
+      (item.keywords ?? '').toLowerCase().includes(q)
     );
   });
 });
+
+// ---------- Plain words for what the inspector shows ----------
+const CATEGORY_LABELS: Record<FlowNodeCategory, string> = {
+  trigger: 'Trigger',
+  framework: 'Framework',
+  database: 'Database',
+  action: 'Action',
+};
+const SIDE_LABELS: Record<FlowNode['side'], string> = {
+  client: "Runs in the player's game",
+  server: 'Runs on the server',
+};
+/** Labels for the settings that have no hand-built control. The key itself is what the generator reads. */
+const CONFIG_LABELS: Record<string, string> = {
+  command: 'Command (without the /)',
+  serverEvent: 'Event sent to the server',
+  eventName: 'Event name',
+  requireJob: 'Required job',
+  action: 'Action sent to the interface',
+  message: 'Message',
+  title: 'Title',
+  label: 'Name',
+  sprite: 'Map icon',
+  coords: 'Where (x, y, z)',
+};
+function configLabel(key: string): string {
+  return CONFIG_LABELS[key] ?? key;
+}
+
+const SQL_TYPE_LABELS: Array<{ value: string; label: string }> = [
+  { value: 'INT', label: 'Whole number (INT)' },
+  { value: 'VARCHAR(64)', label: 'Short text (VARCHAR 64)' },
+  { value: 'VARCHAR(128)', label: 'Text (VARCHAR 128)' },
+  { value: 'DECIMAL(10,2)', label: 'Money or decimal (DECIMAL)' },
+  { value: 'BOOLEAN', label: 'Yes or no (BOOLEAN)' },
+  { value: 'TEXT', label: 'Long text (TEXT)' },
+  { value: 'JSON', label: 'List or object (JSON)' },
+  { value: 'TIMESTAMP', label: 'Date and time (TIMESTAMP)' },
+];
+
+function nodeTitle(id: string): string {
+  return flowNodes.value.find((n) => n.id === id)?.title ?? 'a step';
+}
+function edgeLabel(edge: FlowEdge): string {
+  const base = `Connection from ${nodeTitle(edge.from)} to ${nodeTitle(edge.to)}.`;
+  return selectedEdgeId.value === edge.id
+    ? `${base} Selected. Press Delete to remove it.`
+    : `${base} Press Enter to select it.`;
+}
 
 const compiledFlow = computed(() =>
   compileFlowToLua(
@@ -222,11 +282,25 @@ function autoArrangeNodes() {
 }
 
 function openNodeBrowser(fromNodeId: string | null = null, tab: 'nodes' | 'templates' = 'nodes') {
+  if (!nodeBrowserOpen.value) browserOpener = document.activeElement as HTMLElement | null;
   chainFromNodeId.value = fromNodeId;
   browserTab.value = tab;
   browserSearch.value = '';
   nodeBrowserOpen.value = true;
-  nextTick(() => browserInputRef.value?.focus());
+  // Move focus into the picker: the search box on the Steps tab, otherwise the first control.
+  nextTick(() => {
+    if (browserInputRef.value) browserInputRef.value.focus();
+    else browserEl.value?.querySelector<HTMLElement>('button')?.focus();
+  });
+}
+
+/** Close the step picker and give focus back to whatever opened it. */
+function closeNodeBrowser() {
+  nodeBrowserOpen.value = false;
+  chainFromNodeId.value = null;
+  const opener = browserOpener;
+  browserOpener = null;
+  if (opener && document.contains(opener)) nextTick(() => opener.focus());
 }
 
 function loadTemplate(tplId: string) {
@@ -242,6 +316,7 @@ function loadTemplate(tplId: string) {
   flowEdges.value = built.edges;
   activeNodeId.value = null;
   selectedNodeIds.value = [];
+  selectedEdgeId.value = null;
   nodeBrowserOpen.value = false;
   nextTick(fitView);
 }
@@ -273,6 +348,7 @@ function addNodeFromBrowser(kind: FlowNodeKind) {
   }
   activeNodeId.value = node.id;
   selectedNodeIds.value = [node.id];
+  selectedEdgeId.value = null;
   nodeBrowserOpen.value = false;
   chainFromNodeId.value = null;
 }
@@ -285,6 +361,7 @@ function deleteSelectedNodes(specificId?: string) {
   flowEdges.value = flowEdges.value.filter((e) => !ids.has(e.from) && !ids.has(e.to));
   selectedNodeIds.value = selectedNodeIds.value.filter((id) => !ids.has(id));
   if (activeNodeId.value && ids.has(activeNodeId.value)) activeNodeId.value = null;
+  selectedEdgeId.value = null;
 }
 
 // ---------- Canvas Pan (Middle/Right/Space Drag) & Marquee (Left Drag) ----------
@@ -335,12 +412,14 @@ function onCanvasPointerDown(ev: PointerEvent) {
       }
       selectedNodeIds.value = hits;
       activeNodeId.value = hits.length === 1 ? hits[0] : null;
+      selectedEdgeId.value = null;
     }
 
     function onUp() {
       if (!dragged) {
         selectedNodeIds.value = [];
         activeNodeId.value = null;
+        selectedEdgeId.value = null;
         nodeBrowserOpen.value = false;
       }
       marquee.value = null;
@@ -375,6 +454,7 @@ function startDragNode(ev: PointerEvent, node: FlowNode) {
     return;
   }
   ev.stopPropagation();
+  selectedEdgeId.value = null;
 
   if (ev.shiftKey) {
     if (selectedNodeIds.value.includes(node.id)) {
@@ -502,6 +582,37 @@ function edgeMidpoint(fromId: string, toId: string) {
 function removeEdge(edgeId: string) {
   pushHistory();
   flowEdges.value = flowEdges.value.filter((e) => e.id !== edgeId);
+  if (selectedEdgeId.value === edgeId) selectedEdgeId.value = null;
+}
+
+/** Click (or Enter / Space) on a connection selects it. Clicking it again lets go of it. */
+function selectEdge(edgeId: string) {
+  if (selectedEdgeId.value === edgeId) {
+    selectedEdgeId.value = null;
+    return;
+  }
+  selectedEdgeId.value = edgeId;
+  selectedNodeIds.value = [];
+  activeNodeId.value = null;
+  nodeBrowserOpen.value = false;
+}
+
+function onEdgePointerDown(ev: PointerEvent) {
+  // A plain left press belongs to the connection. Middle, right and Space-drag still pan the canvas.
+  if (ev.button === 0 && !spaceHeld.value) ev.stopPropagation();
+}
+
+/** The two strokes of the small remove mark, drawn at the middle of a connection. */
+function edgeCrossPath(fromId: string, toId: string): string {
+  const { x, y } = edgeMidpoint(fromId, toId);
+  return `M ${x - 3.5} ${y - 3.5} l 7 7 M ${x + 3.5} ${y - 3.5} l -7 7`;
+}
+
+/** Keyboard on a focused step: Enter or Space opens its settings. */
+function selectNodeFromKeyboard(node: FlowNode) {
+  selectedNodeIds.value = [node.id];
+  activeNodeId.value = node.id;
+  selectedEdgeId.value = null;
 }
 
 // ---------- SQL Schema Helpers ----------
@@ -512,7 +623,7 @@ function createTable() {
   sqlTables.value.push({
     id,
     name: clean,
-    description: 'Custom RedM table',
+    description: '',
     columns: [
       { id: `c_${Date.now()}_1`, name: 'id', type: 'INT', primary: true, autoInc: true, notNull: true },
       { id: `c_${Date.now()}_2`, name: 'char_id', type: 'VARCHAR(64)', notNull: true },
@@ -522,7 +633,21 @@ function createTable() {
   newTableName.value = '';
 }
 
-function deleteTable(id: string) {
+async function deleteTable(id: string) {
+  const table = sqlTables.value.find((t) => t.id === id);
+  if (!table) return;
+  // A table with columns is real work, and there is no undo here.
+  if (table.columns.length > 0) {
+    const answer = await askUser({
+      title: `Delete the table ${table.name}?`,
+      message: `Its ${table.columns.length} ${table.columns.length === 1 ? 'column goes' : 'columns go'} with it. This cannot be undone.`,
+      buttons: [
+        { id: 'cancel', label: 'Cancel', kind: 'primary' },
+        { id: 'delete', label: 'Delete Table', kind: 'danger' },
+      ],
+    });
+    if (answer !== 'delete') return;
+  }
   sqlTables.value = sqlTables.value.filter((t) => t.id !== id);
   if (selectedTableId.value === id) selectedTableId.value = sqlTables.value[0]?.id ?? null;
 }
@@ -544,10 +669,15 @@ function removeColumn(colId: string) {
 }
 
 // ---------- Export & Copy ----------
-function copyDrawerCode() {
-  navigator.clipboard?.writeText(activeDrawerCode.value);
+async function copyDrawerCode() {
+  try {
+    await navigator.clipboard.writeText(activeDrawerCode.value);
+  } catch {
+    emit('toast', 'Could not copy to the clipboard.');
+    return;
+  }
   copiedCode.value = true;
-  emit('toast', 'Copied generated code');
+  emit('toast', 'Copied the code.');
   window.setTimeout(() => (copiedCode.value = false), 1400);
 }
 
@@ -566,19 +696,21 @@ function openActiveDrawerFile() {
 function exportClientServerFlow() {
   emit('open-generated-file', { path: 'playground/client/flow.lua', name: 'flow.lua (client)', content: compiledFlow.value.clientLua, context: 'client' });
   emit('open-generated-file', { path: 'playground/server/flow.lua', name: 'flow.lua (server)', content: compiledFlow.value.serverLua, context: 'server' });
-  emit('toast', `Generated client/flow.lua & server/flow.lua (${flowStudioState.framework.toUpperCase()} + ${flowStudioState.dbDriver})`);
+  emit('toast', 'Opened client/flow.lua and server/flow.lua in the editor.');
 }
 
 function exportServerDb() {
   emit('open-generated-file', { path: 'playground/sql/schema.sql', name: 'schema.sql', content: compiledSql.value, context: 'sql' });
   emit('open-generated-file', { path: 'playground/server/db.lua', name: 'db.lua', content: compiledDbLua.value, context: 'server' });
-  emit('toast', `Generated sql/schema.sql & server/db.lua (${flowStudioState.dbDriver})`);
+  emit('toast', 'Opened sql/schema.sql and server/db.lua in the editor.');
 }
 
-// Keyboard shortcuts (Space to pan, Ctrl+Z/Y undo/redo, Delete removes selected, Tab opens Node Browser)
+// Keyboard shortcuts (Space to pan, Ctrl+Z/Y undo/redo, Delete removes the selected steps or connection)
 function onKeyDown(ev: KeyboardEvent) {
   const tag = (ev.target as HTMLElement | null)?.tagName;
   if (tag && ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
+  // These shortcuts belong to the Logic canvas. In the Database view they would change steps the user cannot see.
+  if (flowStudioState.activeView !== 'flow') return;
   if (ev.code === 'Space') {
     spaceHeld.value = true;
   } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'z') {
@@ -588,13 +720,17 @@ function onKeyDown(ev: KeyboardEvent) {
     ev.preventDefault();
     redoFlow();
   } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
-    if (selectedNodeIds.value.length || activeNodeId.value) {
+    if (selectedEdgeId.value) {
+      ev.preventDefault();
+      removeEdge(selectedEdgeId.value);
+    } else if (selectedNodeIds.value.length || activeNodeId.value) {
       ev.preventDefault();
       deleteSelectedNodes();
     }
   } else if (ev.key === 'Escape') {
-    nodeBrowserOpen.value = false;
+    if (nodeBrowserOpen.value) closeNodeBrowser();
     activeNodeId.value = null;
+    selectedEdgeId.value = null;
   }
 }
 
@@ -626,27 +762,41 @@ onBeforeUnmount(() => {
     <!-- Clean Single-Row Studio Top Bar -->
     <header v-if="!embedded || flowStudioState.activeView === 'flow'" class="flow-bar">
       <div v-if="!embedded" class="seg">
-        <button :class="{ active: flowStudioState.activeView === 'flow' }" @click="flowStudioState.activeView = 'flow'">
-          <Workflow :size="14" /> Flow Canvas
+        <button
+          type="button"
+          :class="{ active: flowStudioState.activeView === 'flow' }"
+          :aria-pressed="flowStudioState.activeView === 'flow'"
+          @click="flowStudioState.activeView = 'flow'"
+        >
+          <Workflow :size="14" aria-hidden="true" /> Logic
         </button>
-        <button :class="{ active: flowStudioState.activeView === 'sql' }" @click="flowStudioState.activeView = 'sql'">
-          <Database :size="14" /> SQL Schema ({{ sqlTables.length }})
+        <button
+          type="button"
+          :class="{ active: flowStudioState.activeView === 'sql' }"
+          :aria-pressed="flowStudioState.activeView === 'sql'"
+          @click="flowStudioState.activeView = 'sql'"
+        >
+          <Database :size="14" aria-hidden="true" /> Database ({{ sqlTables.length }})
         </button>
       </div>
 
       <button
         v-if="flowStudioState.activeView === 'flow'"
+        type="button"
         class="add-node-cta"
+        title="Add a step. If a step is selected, the new one is connected after it."
         @click="openNodeBrowser(activeNodeId, 'nodes')"
       >
-        <Plus :size="14" /> Add Node
+        <Plus :size="14" aria-hidden="true" /> Add Step
       </button>
       <button
         v-if="flowStudioState.activeView === 'flow'"
+        type="button"
         class="tool-btn"
+        title="Start from a ready-made example. This replaces the steps on the canvas."
         @click="openNodeBrowser(null, 'templates')"
       >
-        <Sparkles :size="13" /> Templates
+        <Sparkles :size="13" aria-hidden="true" /> Templates
       </button>
 
       <template v-if="!embedded">
@@ -656,14 +806,14 @@ onBeforeUnmount(() => {
         <label class="inline-pick">
           <span>Framework</span>
           <select v-model="flowStudioState.framework">
-            <option value="feather">Feather Core</option>
-            <option value="vorp">VORP Core</option>
-            <option value="bcc">BCC-Utils</option>
-            <option value="rsg">RSG-Core</option>
+            <option value="feather">Feather</option>
+            <option value="vorp">VORP</option>
+            <option value="bcc">BCC</option>
+            <option value="rsg">RSG</option>
           </select>
         </label>
         <label class="inline-pick">
-          <span>DB</span>
+          <span>Database library</span>
           <select v-model="flowStudioState.dbDriver">
             <option value="oxmysql">oxmysql</option>
             <option value="feathersql">FeatherSQL</option>
@@ -674,32 +824,47 @@ onBeforeUnmount(() => {
       <div class="spacer"></div>
 
       <button
+        type="button"
         class="tool-btn"
         :class="{ active: codeDrawerOpen }"
-        title="Toggle full-width Live Code Drawer (Client Lua, Server Lua, SQL, DB)"
+        :aria-pressed="codeDrawerOpen"
+        title="Show or hide the code these steps and tables produce"
         @click="codeDrawerOpen = !codeDrawerOpen"
       >
-        <Code2 :size="14" /> Live Code
+        <Code2 :size="14" aria-hidden="true" /> Code
       </button>
       <button
+        type="button"
         class="tool-btn"
-        title="Auto-wire oxmysql/FeatherSQL & flow scripts into fxmanifest.lua"
+        title="Adds these scripts and the database library to fxmanifest.lua"
         @click="emit('wire-manifest', { dbDriver: flowStudioState.dbDriver, includeNui: true })"
       >
-        <Sparkles :size="13" /> Wire Manifest
+        <Sparkles :size="13" aria-hidden="true" /> Add to fxmanifest
       </button>
-      <button v-if="flowStudioState.activeView === 'flow'" class="btn-primary" @click="exportClientServerFlow">
-        <Code2 :size="14" /> Generate Lua
+      <button
+        v-if="flowStudioState.activeView === 'flow'"
+        type="button"
+        class="btn-primary"
+        title="Opens client/flow.lua and server/flow.lua in the editor"
+        @click="exportClientServerFlow"
+      >
+        <Code2 :size="14" aria-hidden="true" /> Open Lua Files
       </button>
-      <button v-else class="btn-primary" @click="exportServerDb">
-        <FileCode2 :size="14" /> Export SQL + DB
+      <button
+        v-else
+        type="button"
+        class="btn-primary"
+        title="Opens sql/schema.sql and server/db.lua in the editor"
+        @click="exportServerDb"
+      >
+        <FileCode2 :size="14" aria-hidden="true" /> Open SQL Files
       </button>
       </template>
     </header>
 
     <!-- Main Studio Stage + Optional Full-Width Bottom Code Drawer -->
     <div class="studio-body">
-      <!-- VIEW 1: Full-Bleed Infinite Pan/Zoom n8n Node Canvas -->
+      <!-- VIEW 1: Logic canvas (pan and zoom) -->
       <div
         v-if="flowStudioState.activeView === 'flow'"
         ref="canvasEl"
@@ -726,26 +891,46 @@ onBeforeUnmount(() => {
             }"
           ></div>
 
-          <!-- Bezier Wires Layer -->
-          <svg class="edges-svg">
-            <g v-for="edge in flowEdges" :key="edge.id" class="edge-group" @click.stop="removeEdge(edge.id)">
-              <path :d="edgePath(edge.from, edge.to)" class="edge-hit" />
-              <path :d="edgePath(edge.from, edge.to)" class="edge-line" />
-              <circle
-                :cx="edgeMidpoint(edge.from, edge.to).x"
-                :cy="edgeMidpoint(edge.from, edge.to).y"
-                r="9"
-                class="edge-del-bg"
-              />
-              <text
-                :x="edgeMidpoint(edge.from, edge.to).x"
-                :y="edgeMidpoint(edge.from, edge.to).y + 3.5"
-                text-anchor="middle"
-                class="edge-del-x"
+          <!-- Connections. A click selects one; Delete or its remove button takes it away. -->
+          <svg class="edges-svg" role="group" aria-label="Connections between steps">
+            <template v-for="edge in flowEdges" :key="edge.id">
+              <g
+                class="edge-group"
+                :class="{ selected: selectedEdgeId === edge.id }"
+                role="button"
+                tabindex="0"
+                :aria-pressed="selectedEdgeId === edge.id"
+                :aria-label="edgeLabel(edge)"
+                @pointerdown="onEdgePointerDown"
+                @click.stop="selectEdge(edge.id)"
+                @keydown.enter.prevent.stop="selectEdge(edge.id)"
+                @keydown.space.prevent.stop="selectEdge(edge.id)"
               >
-                ×
-              </text>
-            </g>
+                <title>Click to select this connection, then press Delete to remove it</title>
+                <path :d="edgePath(edge.from, edge.to)" class="edge-hit" />
+                <path :d="edgePath(edge.from, edge.to)" class="edge-line" />
+              </g>
+              <g
+                v-if="selectedEdgeId === edge.id"
+                class="edge-del"
+                role="button"
+                tabindex="0"
+                aria-label="Remove this connection"
+                @pointerdown.stop
+                @click.stop="removeEdge(edge.id)"
+                @keydown.enter.prevent.stop="removeEdge(edge.id)"
+                @keydown.space.prevent.stop="removeEdge(edge.id)"
+              >
+                <title>Remove this connection</title>
+                <circle
+                  :cx="edgeMidpoint(edge.from, edge.to).x"
+                  :cy="edgeMidpoint(edge.from, edge.to).y"
+                  r="10"
+                  class="edge-del-bg"
+                />
+                <path :d="edgeCrossPath(edge.from, edge.to)" class="edge-del-x" />
+              </g>
+            </template>
 
             <!-- Live Animated Wire Being Dragged -->
             <path
@@ -755,7 +940,7 @@ onBeforeUnmount(() => {
             />
           </svg>
 
-          <!-- Flow Nodes -->
+          <!-- Steps -->
           <div
             v-for="node in flowNodes"
             :key="node.id"
@@ -768,13 +953,19 @@ onBeforeUnmount(() => {
               },
             ]"
             :style="{ left: `${node.x}px`, top: `${node.y}px`, width: `${NODE_W}px`, minHeight: `${NODE_H}px` }"
+            role="button"
+            tabindex="0"
+            :aria-pressed="selectedNodeIds.includes(node.id) || activeNodeId === node.id"
+            :aria-label="`${node.title}. ${node.subtitle}. ${CATEGORY_LABELS[node.category]} step. Press Enter to change its settings.`"
             @pointerdown="startDragNode($event, node)"
+            @keydown.enter.self.prevent="selectNodeFromKeyboard(node)"
+            @keydown.space.self.prevent="selectNodeFromKeyboard(node)"
           >
             <!-- Left Input Handle -->
-            <span class="port-in" title="Drop wire here to connect"></span>
+            <span class="port-in" title="Drop a connection here" aria-hidden="true"></span>
 
             <div class="fn-head">
-              <span class="fn-ico-box" :class="`bg-${node.category}`">
+              <span class="fn-ico-box" :class="`bg-${node.category}`" aria-hidden="true">
                 <Zap v-if="node.category === 'trigger'" :size="14" />
                 <Layers v-else-if="node.category === 'framework'" :size="14" />
                 <Database v-else-if="node.category === 'database'" :size="14" />
@@ -800,70 +991,109 @@ onBeforeUnmount(() => {
               </span>
             </div>
 
-            <!-- Right Output Handle: Drag to Connect OR Click to Chain New Node! -->
+            <!-- Right handle: drag to connect to another step, or click / press Enter to add the next step -->
             <button
+              type="button"
               class="port-out"
-              title="Drag to connect to another node · Click to add next node"
+              title="Drag to another step to connect them, or click to add the next step"
+              :aria-label="`Add the next step after ${node.title}`"
               @pointerdown="startDragWire($event, node)"
+              @keydown.enter.prevent.stop="openNodeBrowser(node.id, 'nodes')"
+              @keydown.space.prevent.stop="openNodeBrowser(node.id, 'nodes')"
             >
-              <Plus :size="13" />
+              <Plus :size="13" aria-hidden="true" />
             </button>
           </div>
         </div>
 
-        <!-- Floating Bottom-Left n8n Canvas Controls HUD -->
-        <div class="canvas-hud" @pointerdown.stop>
-          <button :disabled="undoStack.length === 0" title="Undo (Ctrl+Z)" @click="undoFlow"><Undo2 :size="15" /></button>
-          <button :disabled="redoStack.length === 0" title="Redo (Ctrl+Y)" @click="redoFlow"><Redo2 :size="15" /></button>
-          <div class="hud-div"></div>
-          <button title="Zoom Out" @click="zoom = Math.max(0.4, +(zoom - 0.15).toFixed(2))"><ZoomOut :size="15" /></button>
-          <span class="mono hud-pct">{{ Math.round(zoom * 100) }}%</span>
-          <button title="Zoom In" @click="zoom = Math.min(1.8, +(zoom + 0.15).toFixed(2))"><ZoomIn :size="15" /></button>
-          <div class="hud-div"></div>
-          <button title="Fit All Nodes to View" @click="fitView"><Maximize :size="14" /> Fit</button>
-          <button title="Auto-Arrange Cleanly" @click="autoArrangeNodes"><LayoutGrid :size="14" /> Arrange</button>
+        <!-- Nothing on the canvas yet -->
+        <div v-if="flowNodes.length === 0" class="canvas-empty" @pointerdown.stop>
+          <Workflow :size="22" aria-hidden="true" />
+          <strong>No steps yet</strong>
+          <span>Add a step to say when something happens and what to do next, or start from a template.</span>
+          <div class="canvas-empty-btns">
+            <button type="button" class="add-node-cta" @click="openNodeBrowser(null, 'nodes')">
+              <Plus :size="14" aria-hidden="true" /> Add Step
+            </button>
+            <button type="button" class="tool-btn" @click="openNodeBrowser(null, 'templates')">
+              <Sparkles :size="13" aria-hidden="true" /> Templates
+            </button>
+          </div>
         </div>
 
-        <div v-if="!codeDrawerOpen" class="canvas-help">
-          Middle-drag / Right-drag / Space-drag to pan · Scroll to zoom · Left-drag box to multi-select · Drag <strong>+</strong> port to wire
+        <!-- Canvas controls, bottom left -->
+        <div class="canvas-hud" role="toolbar" aria-label="Canvas controls" @pointerdown.stop>
+          <button type="button" :disabled="undoStack.length === 0" title="Undo (Ctrl+Z)" aria-label="Undo" @click="undoFlow"><Undo2 :size="15" aria-hidden="true" /></button>
+          <button type="button" :disabled="redoStack.length === 0" title="Redo (Ctrl+Y)" aria-label="Redo" @click="redoFlow"><Redo2 :size="15" aria-hidden="true" /></button>
+          <div class="hud-div"></div>
+          <button type="button" title="Zoom out" aria-label="Zoom out" @click="zoom = Math.max(0.4, +(zoom - 0.15).toFixed(2))"><ZoomOut :size="15" aria-hidden="true" /></button>
+          <span class="mono hud-pct" :aria-label="`Zoom ${Math.round(zoom * 100)} percent`">{{ Math.round(zoom * 100) }}%</span>
+          <button type="button" title="Zoom in" aria-label="Zoom in" @click="zoom = Math.min(1.8, +(zoom + 0.15).toFixed(2))"><ZoomIn :size="15" aria-hidden="true" /></button>
+          <div class="hud-div"></div>
+          <button type="button" title="Show every step in view" @click="fitView"><Maximize :size="14" aria-hidden="true" /> Fit</button>
+          <button type="button" title="Line the steps up in tidy columns" @click="autoArrangeNodes"><LayoutGrid :size="14" aria-hidden="true" /> Arrange</button>
         </div>
 
-        <!-- Floating Searchable n8n Node Browser Drawer (Left Overlay — Zero Permanent Space Cost!) -->
-        <aside v-if="nodeBrowserOpen" class="floating-browser" @pointerdown.stop>
+        <div class="canvas-help" role="status">
+          <template v-if="selectedEdgeId">
+            Connection selected. Press <span class="kbd">Delete</span> to remove it, or <span class="kbd">Esc</span> to keep it.
+          </template>
+          <template v-else>
+            Scroll to zoom. Hold <span class="kbd">Space</span> and drag to move around. Drag from a <strong>+</strong> to connect two steps.
+            To remove a connection, click it, then press <span class="kbd">Delete</span>.
+          </template>
+        </div>
+
+        <!-- Step picker (left overlay, only while open) -->
+        <aside
+          v-if="nodeBrowserOpen"
+          ref="browserEl"
+          class="floating-browser"
+          role="dialog"
+          :aria-label="browserTab === 'nodes' ? 'Add a step' : 'Start from a template'"
+          @pointerdown.stop
+          @keydown.esc.stop.prevent="closeNodeBrowser"
+        >
           <div class="fb-head">
             <div class="fb-tabs">
-              <button :class="{ active: browserTab === 'nodes' }" @click="browserTab = 'nodes'">Nodes</button>
-              <button :class="{ active: browserTab === 'templates' }" @click="browserTab = 'templates'">Starter Flows</button>
+              <button type="button" :class="{ active: browserTab === 'nodes' }" :aria-pressed="browserTab === 'nodes'" @click="browserTab = 'nodes'">Steps</button>
+              <button type="button" :class="{ active: browserTab === 'templates' }" :aria-pressed="browserTab === 'templates'" @click="browserTab = 'templates'">Templates</button>
             </div>
-            <button class="icon-x" @click="nodeBrowserOpen = false"><X :size="15" /></button>
+            <button type="button" class="icon-x" title="Close (Esc)" aria-label="Close" @click="closeNodeBrowser"><X :size="15" aria-hidden="true" /></button>
           </div>
 
           <template v-if="browserTab === 'nodes'">
             <div class="fb-search-wrap">
-              <Search :size="14" class="muted" />
+              <Search :size="14" class="muted" aria-hidden="true" />
               <input
                 ref="browserInputRef"
                 v-model="browserSearch"
-                placeholder="Search triggers, SQL, money, items…"
+                type="text"
+                aria-label="Search steps"
+                placeholder="Search steps, for example: money, item, database"
               />
             </div>
 
-            <div class="fb-cats">
-              <button :class="{ active: browserCategory === 'all' }" @click="browserCategory = 'all'">All</button>
-              <button :class="{ active: browserCategory === 'trigger' }" @click="browserCategory = 'trigger'">Triggers</button>
-              <button :class="{ active: browserCategory === 'framework' }" @click="browserCategory = 'framework'">Framework</button>
-              <button :class="{ active: browserCategory === 'database' }" @click="browserCategory = 'database'">SQL</button>
-              <button :class="{ active: browserCategory === 'action' }" @click="browserCategory = 'action'">Actions</button>
+            <div class="fb-cats" role="group" aria-label="Kind of step">
+              <button type="button" :class="{ active: browserCategory === 'all' }" :aria-pressed="browserCategory === 'all'" @click="browserCategory = 'all'">All</button>
+              <button type="button" :class="{ active: browserCategory === 'trigger' }" :aria-pressed="browserCategory === 'trigger'" @click="browserCategory = 'trigger'">Triggers</button>
+              <button type="button" :class="{ active: browserCategory === 'framework' }" :aria-pressed="browserCategory === 'framework'" @click="browserCategory = 'framework'">Framework</button>
+              <button type="button" :class="{ active: browserCategory === 'database' }" :aria-pressed="browserCategory === 'database'" @click="browserCategory = 'database'">Database</button>
+              <button type="button" :class="{ active: browserCategory === 'action' }" :aria-pressed="browserCategory === 'action'" @click="browserCategory = 'action'">Actions</button>
             </div>
 
             <div class="fb-list">
+              <p v-if="filteredCatalog.length === 0" class="fb-empty" role="status">
+                No steps match. Try another word, or choose All.
+              </p>
               <button
                 v-for="item in filteredCatalog"
                 :key="item.kind"
+                type="button"
                 class="fb-item"
                 @click="addNodeFromBrowser(item.kind)"
               >
-                <span class="fn-ico-box" :class="`bg-${item.category}`">
+                <span class="fn-ico-box" :class="`bg-${item.category}`" aria-hidden="true">
                   <Zap v-if="item.category === 'trigger'" :size="14" />
                   <Layers v-else-if="item.category === 'framework'" :size="14" />
                   <Database v-else-if="item.category === 'database'" :size="14" />
@@ -873,15 +1103,17 @@ onBeforeUnmount(() => {
                   <strong>{{ item.title }}</strong>
                   <span>{{ item.subtitle }}</span>
                 </div>
-                <ChevronRight :size="14" class="muted" />
+                <ChevronRight :size="14" class="muted" aria-hidden="true" />
               </button>
             </div>
           </template>
 
           <div v-else class="fb-list">
+            <p class="fb-empty">Picking a template replaces the steps on the canvas. Ctrl+Z brings them back.</p>
             <button
               v-for="tpl in FLOW_TEMPLATES"
               :key="tpl.id"
+              type="button"
               class="fb-tpl-card"
               @click="loadTemplate(tpl.id)"
             >
@@ -891,10 +1123,16 @@ onBeforeUnmount(() => {
           </div>
         </aside>
 
-        <!-- Floating Slide-Over Node Inspector (Right Overlay — ONLY Appears When a Node is Selected!) -->
-        <aside v-if="selectedNode" class="floating-inspector" @pointerdown.stop>
+        <!-- Step settings (right overlay, only while a step is selected) -->
+        <aside
+          v-if="selectedNode"
+          class="floating-inspector"
+          role="region"
+          :aria-label="`Settings for ${selectedNode.title}`"
+          @pointerdown.stop
+        >
           <div class="fi-head">
-            <span class="fn-ico-box" :class="`bg-${selectedNode.category}`">
+            <span class="fn-ico-box" :class="`bg-${selectedNode.category}`" aria-hidden="true">
               <Zap v-if="selectedNode.category === 'trigger'" :size="14" />
               <Layers v-else-if="selectedNode.category === 'framework'" :size="14" />
               <Database v-else-if="selectedNode.category === 'database'" :size="14" />
@@ -902,55 +1140,56 @@ onBeforeUnmount(() => {
             </span>
             <div class="fi-title-wrap">
               <strong>{{ selectedNode.title }}</strong>
-              <span class="mono muted">{{ selectedNode.side.toUpperCase() }} · {{ selectedNode.category }}</span>
+              <span class="muted">{{ CATEGORY_LABELS[selectedNode.category] }} · {{ SIDE_LABELS[selectedNode.side] }}</span>
             </div>
-            <button class="icon-x danger" title="Delete Node (Del)" @click="deleteSelectedNodes(selectedNode.id)">
-              <Trash2 :size="15" />
+            <button type="button" class="icon-x danger" title="Remove step (Delete)" aria-label="Remove this step" @click="deleteSelectedNodes(selectedNode.id)">
+              <Trash2 :size="15" aria-hidden="true" />
             </button>
-            <button class="icon-x" title="Close Inspector (Esc)" @click="activeNodeId = null">
-              <X :size="15" />
+            <button type="button" class="icon-x" title="Close (Esc)" aria-label="Close step settings" @click="activeNodeId = null">
+              <X :size="15" aria-hidden="true" />
             </button>
           </div>
 
           <div class="fi-body">
             <label class="fld">
-              <span>Display Title</span>
+              <span>Name shown on the step</span>
               <input v-model="selectedNode.title" />
             </label>
 
-            <!-- Human-Friendly Typed Controls per Node Kind -->
+            <!-- Hand-built controls for each kind of step -->
             <template v-if="selectedNode.kind === 'trigger_nui'">
               <label class="fld">
-                <span>Visual NUI Button Callback Name</span>
+                <span>Button's action name</span>
                 <input v-model="selectedNode.config.callbackName" class="mono" placeholder="selectItem" />
+                <small class="fld-hint">Use the same name you gave the button in the Interface part, under "When clicked, tell Lua".</small>
               </label>
               <label class="fld">
-                <span>Server NetEvent Name</span>
+                <span>Event sent to the server</span>
                 <input v-model="selectedNode.config.serverEvent" class="mono" placeholder="scout:flow:selectItem" />
               </label>
             </template>
 
             <template v-else-if="selectedNode.kind === 'trigger_prompt'">
               <label class="fld">
-                <span>Prompt Label</span>
+                <span>Prompt text</span>
                 <input v-model="selectedNode.config.label" />
               </label>
               <label class="fld">
-                <span>RDR3 Control Key</span>
-                <select v-model="selectedNode.config.controlHash" class="mono">
-                  <option value="0x760A9C6F">[G] INPUT_INTERACT_OPTION1 (0x760A9C6F)</option>
-                  <option value="0xCEFD9220">[E] INPUT_OPEN_DOOR (0xCEFD9220)</option>
-                  <option value="0xE30CD707">[R] INPUT_RELOAD (0xE30CD707)</option>
-                  <option value="0xD9D0E1C0">[SPACE] INPUT_JUMP (0xD9D0E1C0)</option>
-                  <option value="0x4CC0E2FE">[B] INPUT_OPEN_SATCHEL (0x4CC0E2FE)</option>
+                <span>Key</span>
+                <select v-model="selectedNode.config.controlHash">
+                  <option value="0x760A9C6F" title="INPUT_INTERACT_OPTION1 (0x760A9C6F)">G: Interact</option>
+                  <option value="0xCEFD9220" title="INPUT_ENTER (0xCEFD9220)">E: Enter</option>
+                  <option value="0xE30CD707" title="INPUT_RELOAD (0xE30CD707)">R: Reload</option>
+                  <option value="0xD9D0E1C0" title="INPUT_JUMP (0xD9D0E1C0)">Space: Jump</option>
+                  <option value="0x4CC0E2FE" title="INPUT_OPEN_SATCHEL_MENU (0x4CC0E2FE)">B: Open satchel</option>
                 </select>
               </label>
               <label class="fld">
-                <span>World Coordinates (x, y, z)</span>
+                <span>Where (x, y, z)</span>
                 <input v-model="selectedNode.config.coords" class="mono" />
               </label>
               <label class="fld">
-                <span>Activation Distance (meters)</span>
+                <span>How close the player must be (meters)</span>
                 <input v-model="selectedNode.config.distance" type="number" step="0.5" class="mono" />
               </label>
             </template>
@@ -958,17 +1197,17 @@ onBeforeUnmount(() => {
             <template v-else-if="selectedNode.kind === 'fw_money'">
               <div class="fld-row">
                 <label class="fld">
-                  <span>Operation</span>
+                  <span>What to do</span>
                   <select v-model="selectedNode.config.mode">
-                    <option value="remove">Charge / Remove</option>
-                    <option value="add">Reward / Add</option>
+                    <option value="remove">Take from the player</option>
+                    <option value="add">Give to the player</option>
                   </select>
                 </label>
                 <label class="fld">
                   <span>Currency</span>
                   <select v-model="selectedNode.config.currency">
-                    <option value="cash">Cash ($)</option>
-                    <option value="gold">Gold Bars</option>
+                    <option value="cash">Cash</option>
+                    <option value="gold">Gold</option>
                   </select>
                 </label>
               </div>
@@ -976,90 +1215,122 @@ onBeforeUnmount(() => {
                 <span>Amount</span>
                 <input v-model="selectedNode.config.amount" type="number" step="1" class="mono" />
               </label>
+              <p v-if="flowStudioState.framework !== 'vorp'" class="fld-hint" role="note">
+                Scout writes this step for VORP only. For your framework it leaves a marked note in the code where you add the call yourself.
+              </p>
             </template>
 
             <template v-else-if="selectedNode.kind === 'fw_item'">
               <div class="fld-row">
                 <label class="fld">
-                  <span>Action</span>
+                  <span>What to do</span>
                   <select v-model="selectedNode.config.mode">
-                    <option value="add">Give Item</option>
-                    <option value="remove">Take Item</option>
+                    <option value="add">Give the item</option>
+                    <option value="remove">Take the item</option>
                   </select>
                 </label>
                 <label class="fld">
-                  <span>Quantity</span>
+                  <span>How many</span>
                   <input v-model="selectedNode.config.count" type="number" min="1" class="mono" />
                 </label>
               </div>
               <label class="fld">
-                <span>Item ID</span>
+                <span>Item name, as your inventory knows it</span>
                 <input v-model="selectedNode.config.item" class="mono" />
               </label>
+              <p v-if="flowStudioState.framework !== 'vorp'" class="fld-hint" role="note">
+                Scout writes this step for VORP only. For your framework it leaves a marked note in the code where you add the call yourself.
+              </p>
             </template>
 
             <template v-else-if="selectedNode.category === 'database'">
               <label class="fld">
-                <span>Target SQL Table ({{ flowStudioState.dbDriver }})</span>
+                <span>Table</span>
                 <select v-model="selectedNode.config.table" class="mono">
                   <option v-for="t in sqlTables" :key="t.id" :value="t.name">{{ t.name }}</option>
                   <option v-if="!sqlTables.some((t) => t.name === selectedNode!.config.table)" :value="selectedNode.config.table">
                     {{ selectedNode.config.table }}
                   </option>
                 </select>
+                <small v-if="sqlTables.length === 0" class="fld-hint">No tables yet. Add one in the Database part.</small>
               </label>
               <label v-if="selectedNode.config.columns !== undefined" class="fld">
-                <span>Insert Columns (auto-parameterized ?)</span>
+                <span>Columns to fill, separated by commas</span>
                 <input v-model="selectedNode.config.columns" class="mono" />
               </label>
               <label v-if="selectedNode.config.whereCol !== undefined" class="fld">
-                <span>Filter WHERE Column</span>
+                <span>Column that holds the character ID</span>
                 <input v-model="selectedNode.config.whereCol" class="mono" />
+                <small class="fld-hint">Only rows that belong to the player's character are used.</small>
               </label>
-              <label v-if="selectedNode.config.setCol !== undefined" class="fld">
-                <span>Set Column = Value</span>
+              <div v-if="selectedNode.config.setCol !== undefined" class="fld" role="group" aria-label="Change a column to a new value">
+                <span>Change this column to this value</span>
                 <div class="fld-row">
-                  <input v-model="selectedNode.config.setCol" class="mono" placeholder="status" />
-                  <input v-model="selectedNode.config.setVal" class="mono" placeholder="completed" />
+                  <input v-model="selectedNode.config.setCol" class="mono" placeholder="status" aria-label="Column to change" />
+                  <input v-model="selectedNode.config.setVal" class="mono" placeholder="completed" aria-label="New value" />
                 </div>
-              </label>
+              </div>
             </template>
 
-            <!-- Fallback Clean Inputs for Remaining Nodes -->
+            <!-- Plain inputs for the kinds of step that have no hand-built controls -->
             <template v-else>
               <label v-for="key in Object.keys(selectedNode.config)" :key="key" class="fld">
-                <span>{{ key }}</span>
+                <span>{{ configLabel(key) }}</span>
                 <input v-model="selectedNode.config[key]" class="mono" />
               </label>
+              <p v-if="Object.keys(selectedNode.config).length === 0" class="fld-hint">This step has no settings.</p>
             </template>
 
-            <button class="chain-btn" @click="openNodeBrowser(selectedNode.id, 'nodes')">
-              <Plus :size="14" /> Add Next Connected Step
+            <button type="button" class="chain-btn" @click="openNodeBrowser(selectedNode.id, 'nodes')">
+              <Plus :size="14" aria-hidden="true" /> Add the Next Step
             </button>
           </div>
         </aside>
       </div>
 
-      <!-- VIEW 2: Full-Width Spacious Supabase-Style Visual SQL Schema Designer -->
+      <!-- VIEW 2: Database tables -->
       <div v-else class="sql-grid">
         <aside class="sql-rail">
-          <div class="sec-head"><Table2 :size="13" /> Tables ({{ sqlTables.length }})</div>
+          <div class="sec-head"><Table2 :size="13" aria-hidden="true" /> Tables ({{ sqlTables.length }})</div>
           <div class="new-tbl-row">
-            <input v-model="newTableName" placeholder="new_table_name…" @keydown.enter="createTable" />
-            <button class="add-btn" title="Create Table" @click="createTable"><Plus :size="14" /></button>
+            <input
+              v-model="newTableName"
+              type="text"
+              aria-label="Name for a new table"
+              placeholder="new_table_name"
+              @keydown.enter="createTable"
+            />
+            <button type="button" class="add-btn" title="Create table" aria-label="Create table" @click="createTable"><Plus :size="14" aria-hidden="true" /></button>
           </div>
-          <div class="tbl-list">
+          <p v-if="sqlTables.length === 0" class="sql-empty" role="status">
+            No tables yet. Type a name above and press Enter to create one.
+          </p>
+          <div v-else class="tbl-list">
             <div
               v-for="tbl in sqlTables"
               :key="tbl.id"
               class="tbl-row"
               :class="{ active: selectedTableId === tbl.id }"
-              @click="selectedTableId = tbl.id"
             >
-              <Table2 :size="14" class="ico-database" />
-              <span class="mono">{{ tbl.name }}</span>
-              <span class="col-cnt">{{ tbl.columns.length }}</span>
-              <button class="icon-x danger sm" @click.stop="deleteTable(tbl.id)"><Trash2 :size="12" /></button>
+              <button
+                type="button"
+                class="tbl-pick"
+                :aria-pressed="selectedTableId === tbl.id"
+                @click="selectedTableId = tbl.id"
+              >
+                <Table2 :size="14" class="ico-database" aria-hidden="true" />
+                <span class="mono">{{ tbl.name }}</span>
+                <span class="col-cnt" :title="`${tbl.columns.length} columns`">{{ tbl.columns.length }}</span>
+              </button>
+              <button
+                type="button"
+                class="icon-x danger sm"
+                title="Remove table"
+                :aria-label="`Remove the table ${tbl.name}`"
+                @click="deleteTable(tbl.id)"
+              >
+                <Trash2 :size="12" aria-hidden="true" />
+              </button>
             </div>
           </div>
         </aside>
@@ -1068,98 +1339,124 @@ onBeforeUnmount(() => {
           <template v-if="selectedTable">
             <div class="sql-tbl-head">
               <div class="sql-tbl-meta">
-                <input v-model="selectedTable.name" class="tbl-title-in mono" />
-                <input v-model="selectedTable.description" class="tbl-desc-in" placeholder="Describe what this table stores…" />
+                <input v-model="selectedTable.name" class="tbl-title-in mono" aria-label="Table name" />
+                <input
+                  v-model="selectedTable.description"
+                  class="tbl-desc-in"
+                  aria-label="What this table stores"
+                  placeholder="Describe what this table stores…"
+                />
               </div>
               <div class="sql-head-btns">
-                <button class="tool-btn" @click="codeDrawerOpen = true; codeDrawerTab = 'schema'">
-                  <Code2 :size="13" /> View SQL
+                <button type="button" class="tool-btn" title="Show the SQL that creates these tables" @click="codeDrawerOpen = true; codeDrawerTab = 'schema'">
+                  <Code2 :size="13" aria-hidden="true" /> View SQL
                 </button>
-                <button class="btn-primary" @click="addColumn()">
-                  <Plus :size="14" /> Add Column
+                <button type="button" class="btn-primary" @click="addColumn()">
+                  <Plus :size="14" aria-hidden="true" /> Add Column
                 </button>
               </div>
             </div>
 
-            <!-- Quick-Add RedM Preset Columns -->
-            <div class="preset-col-bar">
-              <span class="muted">Quick-add RedM columns:</span>
-              <button @click="addColumn({ name: 'char_id', type: 'VARCHAR(64)' })">+ char_id</button>
-              <button @click="addColumn({ name: 'identifier', type: 'VARCHAR(64)' })">+ identifier</button>
-              <button @click="addColumn({ name: 'coords', type: 'JSON' })">+ coords (JSON)</button>
-              <button @click="addColumn({ name: 'metadata', type: 'JSON' })">+ metadata (JSON)</button>
-              <button @click="addColumn({ name: 'created_at', type: 'TIMESTAMP', defaultVal: 'CURRENT_TIMESTAMP' })">+ created_at</button>
+            <!-- Columns most RedM tables need -->
+            <div class="preset-col-bar" role="group" aria-label="Add a common column">
+              <span class="muted">Add a common column:</span>
+              <button type="button" title="The character this row belongs to" @click="addColumn({ name: 'char_id', type: 'VARCHAR(64)' })">char_id</button>
+              <button type="button" title="The player's account identifier" @click="addColumn({ name: 'identifier', type: 'VARCHAR(64)' })">identifier</button>
+              <button type="button" title="A position in the world" @click="addColumn({ name: 'coords', type: 'JSON' })">coords</button>
+              <button type="button" title="Any extra details" @click="addColumn({ name: 'metadata', type: 'JSON' })">metadata</button>
+              <button type="button" title="When the row was created, filled in for you" @click="addColumn({ name: 'created_at', type: 'TIMESTAMP', defaultVal: 'CURRENT_TIMESTAMP' })">created_at</button>
             </div>
 
-            <div class="col-table">
-              <div class="col-head-row">
-                <span>Column Name</span>
-                <span>SQL Data Type</span>
-                <span>Default Value</span>
-                <span>Constraints</span>
+            <p v-if="selectedTable.columns.length === 0" class="sql-empty" role="status">
+              This table has no columns. Add one with Add Column.
+            </p>
+            <div v-else class="col-table">
+              <div class="col-head-row" aria-hidden="true">
+                <span>Column name</span>
+                <span>Type</span>
+                <span>Default</span>
+                <span>Options</span>
                 <span></span>
               </div>
-              <div v-for="col in selectedTable.columns" :key="col.id" class="col-row">
-                <input v-model="col.name" class="mono" />
-                <select v-model="col.type" class="mono">
-                  <option value="INT">INT</option>
-                  <option value="VARCHAR(64)">VARCHAR(64)</option>
-                  <option value="VARCHAR(128)">VARCHAR(128)</option>
-                  <option value="DECIMAL(10,2)">DECIMAL(10,2)</option>
-                  <option value="BOOLEAN">BOOLEAN</option>
-                  <option value="TEXT">TEXT</option>
-                  <option value="JSON">JSON</option>
-                  <option value="TIMESTAMP">TIMESTAMP</option>
+              <div v-for="col in selectedTable.columns" :key="col.id" class="col-row" role="group" :aria-label="`Column ${col.name}`">
+                <input v-model="col.name" class="mono" aria-label="Column name" />
+                <select v-model="col.type" aria-label="Type">
+                  <option v-for="t in SQL_TYPE_LABELS" :key="t.value" :value="t.value">{{ t.label }}</option>
                 </select>
-                <input v-model="col.defaultVal" class="mono" placeholder="NULL" />
+                <input v-model="col.defaultVal" class="mono" aria-label="Default value" placeholder="No default" />
                 <div class="flag-pills">
-                  <button :class="{ on: col.primary }" title="Primary Key" @click="col.primary = !col.primary">
-                    <KeyRound :size="12" /> PK
+                  <button
+                    type="button"
+                    :class="{ on: col.primary }"
+                    :aria-pressed="Boolean(col.primary)"
+                    title="Key: the column that tells rows apart (PRIMARY KEY)"
+                    @click="col.primary = !col.primary"
+                  >
+                    <KeyRound :size="12" aria-hidden="true" /> Key
                   </button>
-                  <button :class="{ on: col.notNull }" title="NOT NULL" @click="col.notNull = !col.notNull">NN</button>
-                  <button :class="{ on: col.autoInc }" title="AUTO_INCREMENT" @click="col.autoInc = !col.autoInc">AI</button>
+                  <button
+                    type="button"
+                    :class="{ on: col.notNull }"
+                    :aria-pressed="Boolean(col.notNull)"
+                    title="Required: every row must have a value here (NOT NULL)"
+                    @click="col.notNull = !col.notNull"
+                  >
+                    Required
+                  </button>
+                  <button
+                    type="button"
+                    :class="{ on: col.autoInc }"
+                    :aria-pressed="Boolean(col.autoInc)"
+                    title="Auto number: the database fills in 1, 2, 3 and so on (AUTO_INCREMENT)"
+                    @click="col.autoInc = !col.autoInc"
+                  >
+                    Auto Number
+                  </button>
                 </div>
-                <button class="icon-x danger sm" title="Remove column" @click="removeColumn(col.id)">
-                  <Trash2 :size="13" />
+                <button type="button" class="icon-x danger sm" title="Remove column" :aria-label="`Remove the column ${col.name}`" @click="removeColumn(col.id)">
+                  <Trash2 :size="13" aria-hidden="true" />
                 </button>
               </div>
             </div>
           </template>
+          <p v-else class="sql-empty" role="status">
+            {{ sqlTables.length === 0 ? 'Create a table on the left to start adding columns.' : 'Pick a table on the left to change its columns.' }}
+          </p>
         </div>
       </div>
 
-      <!-- Spacious Full-Width Slide-Up Live Code Drawer (Readable, Zero Cramped Wrapping!) -->
-      <section v-if="codeDrawerOpen" class="code-drawer">
+      <!-- Code these steps and tables produce -->
+      <section v-if="codeDrawerOpen" class="code-drawer" aria-label="Code">
         <div class="cd-head">
           <div class="cd-tabs">
-            <button :class="{ active: codeDrawerTab === 'server' }" @click="codeDrawerTab = 'server'">
+            <button type="button" :class="{ active: codeDrawerTab === 'server' }" :aria-pressed="codeDrawerTab === 'server'" @click="codeDrawerTab = 'server'">
               server/flow.lua
             </button>
-            <button :class="{ active: codeDrawerTab === 'client' }" @click="codeDrawerTab = 'client'">
+            <button type="button" :class="{ active: codeDrawerTab === 'client' }" :aria-pressed="codeDrawerTab === 'client'" @click="codeDrawerTab = 'client'">
               client/flow.lua
             </button>
-            <button :class="{ active: codeDrawerTab === 'schema' }" @click="codeDrawerTab = 'schema'">
+            <button type="button" :class="{ active: codeDrawerTab === 'schema' }" :aria-pressed="codeDrawerTab === 'schema'" @click="codeDrawerTab = 'schema'">
               sql/schema.sql
             </button>
-            <button :class="{ active: codeDrawerTab === 'db' }" @click="codeDrawerTab = 'db'">
+            <button type="button" :class="{ active: codeDrawerTab === 'db' }" :aria-pressed="codeDrawerTab === 'db'" @click="codeDrawerTab = 'db'">
               server/db.lua ({{ flowStudioState.dbDriver }})
             </button>
           </div>
           <div class="cd-actions">
-            <button class="tool-btn" @click="copyDrawerCode">
-              <Check v-if="copiedCode" :size="13" class="ok" />
-              <Copy v-else :size="13" />
+            <button type="button" class="tool-btn" @click="copyDrawerCode">
+              <Check v-if="copiedCode" :size="13" class="ok" aria-hidden="true" />
+              <Copy v-else :size="13" aria-hidden="true" />
               {{ copiedCode ? 'Copied' : 'Copy' }}
             </button>
-            <button class="btn-primary" @click="openActiveDrawerFile">
-              <FileCode2 :size="13" /> Open in Code Editor
+            <button type="button" class="btn-primary" title="Opens this file in the editor so you can change it by hand" @click="openActiveDrawerFile">
+              <FileCode2 :size="13" aria-hidden="true" /> Open in Editor
             </button>
-            <button class="icon-x" title="Close Code Drawer" @click="codeDrawerOpen = false">
-              <X :size="15" />
+            <button type="button" class="icon-x" title="Close" aria-label="Close the code" @click="codeDrawerOpen = false">
+              <X :size="15" aria-hidden="true" />
             </button>
           </div>
         </div>
-        <pre class="cd-pre mono">{{ activeDrawerCode }}</pre>
+        <pre class="cd-pre mono" tabindex="0" aria-label="Code">{{ activeDrawerCode }}</pre>
       </section>
     </div>
   </div>
@@ -1176,6 +1473,16 @@ onBeforeUnmount(() => {
 .muted { color: var(--muted); }
 .ok { color: var(--ok); }
 .spacer { flex: 1; }
+
+/* One visible focus ring for every control here. Several rules below remove the browser outline. */
+.flow-studio button:focus-visible,
+.flow-studio input:focus-visible,
+.flow-studio select:focus-visible,
+.flow-studio pre:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+.flow-studio pre:focus-visible { outline-offset: -2px; }
 
 .flow-bar {
   display: flex;
@@ -1316,14 +1623,19 @@ onBeforeUnmount(() => {
   pointer-events: none;
   transform: translate(2000px, 2000px);
 }
-.edge-group { pointer-events: stroke; cursor: pointer; }
+.edge-group { pointer-events: stroke; cursor: pointer; outline: none; }
 .edge-hit { fill: none; stroke: transparent; stroke-width: 16; }
 .edge-line { fill: none; stroke: rgba(231, 107, 107, 0.78); stroke-width: 2.4; transition: stroke 120ms; }
-.edge-del-bg { fill: #1b1a18; stroke: var(--acc); stroke-width: 1.4; opacity: 0; transition: opacity 120ms; pointer-events: all; }
-.edge-del-x { fill: #ffffff; font-size: 12px; font-weight: 700; opacity: 0; pointer-events: none; transition: opacity 120ms; }
 .edge-group:hover .edge-line { stroke: #ffffff; stroke-width: 3; }
-.edge-group:hover .edge-del-bg,
-.edge-group:hover .edge-del-x { opacity: 1; }
+/* Keyboard focus and selection are drawn on the line itself: an outline on an SVG group is a loose box. */
+.edge-group:focus-visible .edge-line { stroke: #ffffff; stroke-width: 4; }
+.edge-group.selected .edge-line { stroke: #ffffff; stroke-width: 3.4; stroke-dasharray: 9 5; }
+/* The remove button only exists while a connection is selected. */
+.edge-del { pointer-events: all; cursor: pointer; outline: none; }
+.edge-del-bg { fill: #1b1a18; stroke: var(--acc); stroke-width: 1.6; }
+.edge-del-x { fill: none; stroke: #ffffff; stroke-width: 1.8; stroke-linecap: round; pointer-events: none; }
+.edge-del:hover .edge-del-bg { fill: var(--acc); }
+.edge-del:focus-visible .edge-del-bg { stroke: #ffffff; stroke-width: 2.6; }
 .edge-draft { fill: none; stroke: var(--ok); stroke-width: 2.4; stroke-dasharray: 6 4; }
 
 .flow-node {
@@ -1341,6 +1653,12 @@ onBeforeUnmount(() => {
 }
 .flow-node:active { cursor: grabbing; }
 .flow-node.selected { outline: 2px solid var(--acc); outline-offset: 2px; }
+/* Focus adds a soft halo so it can be told apart from "selected", which uses the same ring. */
+.flow-node:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 6px var(--acc-soft), 0 10px 28px rgba(0, 0, 0, 0.45);
+}
 .flow-node.drop-ready:hover { outline: 2px solid var(--ok); outline-offset: 2px; }
 .cat-border-trigger { border-top: 3px solid #e76b6b; }
 .cat-border-framework { border-top: 3px solid #e0a44a; }
@@ -1444,14 +1762,41 @@ onBeforeUnmount(() => {
   bottom: 16px;
   right: 16px;
   z-index: 350;
-  padding: 5px 11px;
+  max-width: min(470px, calc(100% - 330px));
+  padding: 6px 11px;
   border-radius: 8px;
   background: rgba(18, 17, 16, 0.86);
   border: 1px solid var(--line);
   color: var(--muted);
   font-size: 11px;
+  line-height: 1.7;
   pointer-events: none;
 }
+.canvas-help .kbd { font-size: 10px; padding: 1px 5px; }
+
+/* Shown in the middle of the canvas while it has no steps */
+.canvas-empty {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 300;
+  width: min(360px, calc(100% - 48px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 22px 20px;
+  border-radius: 12px;
+  background: rgba(24, 22, 20, 0.94);
+  border: 1px solid var(--line2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+.canvas-empty strong { color: var(--text); font-size: 14px; }
+.canvas-empty-btns { display: flex; gap: 8px; margin-top: 6px; }
 
 /* Floating Searchable Node Browser (Left Overlay) */
 .floating-browser {
@@ -1504,8 +1849,11 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--text);
   font-size: 12px;
-  outline: none;
 }
+/* The ring goes on the whole search box, not the bare input inside it. */
+.flow-studio .fb-search-wrap input:focus-visible { outline: none; }
+.fb-search-wrap:focus-within { outline: 2px solid var(--acc); outline-offset: 1px; }
+.fb-empty { margin: 4px 2px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
 .fb-cats {
   display: flex;
   gap: 4px;
@@ -1612,6 +1960,7 @@ onBeforeUnmount(() => {
 .fld input:focus,
 .fld select:focus { border-color: var(--acc-border); }
 .fld-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.fld-hint { margin: 0; font-size: 10.5px; line-height: 1.45; color: var(--faint); }
 .chain-btn {
   display: inline-flex;
   align-items: center;
@@ -1698,16 +2047,32 @@ onBeforeUnmount(() => {
 .tbl-row {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 9px;
+  gap: 4px;
+  padding-right: 5px;
   border-radius: 8px;
   background: var(--subtle);
   border: 1px solid var(--line);
-  cursor: pointer;
   font-size: 12px;
 }
 .tbl-row.active { border-color: var(--acc-border); background: var(--surface); }
+/* The row's name is a real button, so it can be reached and pressed from the keyboard. */
+.tbl-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 4px 7px 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
 .tbl-row .mono { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sql-empty { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .col-cnt { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
 
 .sql-editor-pane {
@@ -1768,7 +2133,7 @@ onBeforeUnmount(() => {
 .col-head-row,
 .col-row {
   display: grid;
-  grid-template-columns: 1.3fr 1.2fr 1fr 142px 28px;
+  grid-template-columns: 1.3fr 1.2fr 1fr 214px 28px;
   align-items: center;
   gap: 8px;
 }
@@ -1808,8 +2173,8 @@ onBeforeUnmount(() => {
   border: 1px solid var(--line2);
   background: var(--subtle);
   color: var(--muted);
-  font-family: var(--mono);
   font-size: 10.5px;
+  white-space: nowrap;
   cursor: pointer;
 }
 .flag-pills button.on { background: var(--acc-soft); border-color: var(--acc-border); color: var(--acc); font-weight: 700; }

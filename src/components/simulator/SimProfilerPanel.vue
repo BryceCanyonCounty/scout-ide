@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { Activity, Terminal, Clock, CheckCircle2, AlertTriangle, Cpu } from 'lucide-vue-next';
+import { Activity, Terminal, Clock, CheckCircle2, AlertTriangle, Cpu, XCircle } from 'lucide-vue-next';
 import type { SimResult } from '@/composables/useBackend';
 
 const props = defineProps<{
@@ -19,33 +19,64 @@ const budgetPct = computed(() => {
   const ms = props.result?.resmon?.estimated_ms ?? 0;
   return Math.min(100, Math.round((ms / 0.2) * 100));
 });
+
+function count(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+// The backend sends the rating as a lowercase word. Show it as plain text, not only as a colour.
+const RATING_LABELS: Record<string, string> = {
+  excellent: 'Very light',
+  good: 'Light',
+  heavy: 'Heavy',
+  critical: 'Too heavy',
+};
+const ratingLabel = computed(() => {
+  const r = props.result?.resmon?.rating ?? '';
+  return RATING_LABELS[r] ?? r;
+});
+
+const loopSummary = computed(() => {
+  const r = props.result?.resmon;
+  if (!r || r.thread_count === 0) return 'No loops';
+  return `${count(r.thread_count, 'loop', 'loops')}, waiting ${r.avg_wait_ms} ms on average`;
+});
+
+const everyFrameSummary = computed(() => {
+  const n = props.result?.resmon?.wait_zero_ticks ?? 0;
+  if (n === 0) return 'Nothing runs every frame.';
+  return `${count(n, 'wait', 'waits')} of 5 ms or less. A loop like that runs every frame.`;
+});
 </script>
 
 <template>
   <div class="sim-prof">
     <div v-if="!result" class="sim-empty">
-      Press <span class="kbd">F5</span> or click <strong>Simulate</strong> to execute your active Lua script in Scout's embedded Lua 5.4 Cfx/RedM VM with live <strong>resmon Profiler</strong> &amp; <strong>Event Timeline</strong>.
+      Press <span class="kbd">F5</span> to run this Lua file here. No game or server needed.
     </div>
 
     <template v-else>
       <div class="prof-subbar">
-        <button :class="{ active: view === 'console' }" @click="view = 'console'">
-          <Terminal :size="12" /> Console ({{ result.logs.length }})
+        <button type="button" :class="{ active: view === 'console' }" :aria-pressed="view === 'console'" @click="view = 'console'">
+          <Terminal :size="12" aria-hidden="true" /> Output ({{ result.logs.length }})
         </button>
-        <button :class="{ active: view === 'resmon' }" @click="view = 'resmon'">
-          <Activity :size="12" /> Resmon Profiler
-          <span class="resmon-pill" :class="`r-${result.resmon.rating}`">
-            {{ result.resmon.estimated_ms.toFixed(3) }}ms
+        <button type="button" :class="{ active: view === 'resmon' }" :aria-pressed="view === 'resmon'" @click="view = 'resmon'">
+          <Activity :size="12" aria-hidden="true" /> Performance
+          <span class="resmon-pill" :class="`r-${result.resmon.rating}`" :title="`Estimated cost per frame: ${ratingLabel}`">
+            {{ result.resmon.estimated_ms.toFixed(3) }} ms
           </span>
         </button>
-        <button :class="{ active: view === 'timeline' }" @click="view = 'timeline'">
-          <Clock :size="12" /> Event Timeline ({{ result.timeline.length }})
+        <button type="button" :class="{ active: view === 'timeline' }" :aria-pressed="view === 'timeline'" @click="view = 'timeline'">
+          <Clock :size="12" aria-hidden="true" /> Timeline ({{ result.timeline.length }})
         </button>
       </div>
 
       <!-- 1. Console Output -->
       <div v-if="view === 'console'" class="prof-body">
-        <div v-if="result.error" class="sim-line sim-error mono">✕ {{ result.error }}</div>
+        <div v-if="result.error" class="sim-line sim-error mono" role="alert">
+          <XCircle :size="13" class="sim-error-ico" aria-hidden="true" />
+          <span>Stopped on an error: {{ result.error }}</span>
+        </div>
         <div
           v-for="(log, idx) in result.logs"
           :key="idx"
@@ -56,56 +87,59 @@ const budgetPct = computed(() => {
           <span>{{ log.message }}</span>
         </div>
         <div v-if="result.logs.length === 0 && result.ok" class="clean-ok">
-          <CheckCircle2 :size="13" /> Executed cleanly with zero runtime errors ({{ result.duration_ms }}ms).
+          <CheckCircle2 :size="13" aria-hidden="true" /> Ran with no errors.
         </div>
       </div>
 
-      <!-- 2. Live Resmon Profiler -->
+      <!-- 2. Performance -->
       <div v-else-if="view === 'resmon'" class="prof-body resmon-view">
         <div class="resmon-cards">
           <div class="metric-card">
-            <span class="m-lbl">Est. Frame Cost</span>
+            <span class="m-lbl">Estimated cost per frame</span>
             <div class="m-val-row">
               <strong class="mono" :class="`t-${result.resmon.rating}`">{{ result.resmon.estimated_ms.toFixed(3) }} ms</strong>
-              <span class="resmon-pill" :class="`r-${result.resmon.rating}`">{{ result.resmon.rating }}</span>
+              <span class="resmon-pill" :class="`r-${result.resmon.rating}`">{{ ratingLabel }}</span>
             </div>
-            <div class="budget-bar">
+            <div class="budget-bar" aria-hidden="true">
               <div class="budget-fill" :class="`b-${result.resmon.rating}`" :style="{ width: `${budgetPct}%` }"></div>
             </div>
+            <span class="m-sub">
+              An estimate of what RedM's resource monitor will show (type <code class="mono">resmon</code> in the F8 console). Under 0.20 ms is good.
+            </span>
           </div>
 
           <div class="metric-card">
-            <span class="m-lbl">Threads &amp; Sleep</span>
-            <strong class="mono">{{ result.resmon.thread_count }} thr · {{ result.resmon.avg_wait_ms }}ms avg</strong>
-            <span class="m-sub">{{ result.resmon.wait_zero_ticks }} Wait(0) tick(s)</span>
+            <span class="m-lbl">Loops</span>
+            <strong>{{ loopSummary }}</strong>
+            <span class="m-sub">{{ everyFrameSummary }}</span>
           </div>
 
           <div class="metric-card">
-            <span class="m-lbl">RedM Activity</span>
-            <strong class="mono">{{ result.resmon.native_calls }} natives · {{ result.resmon.event_calls }} events</strong>
-            <span class="m-sub">{{ result.resmon.sql_calls }} SQL query(ies) · {{ result.duration_ms }}ms run</span>
+            <span class="m-lbl">What it called</span>
+            <strong>{{ count(result.resmon.native_calls, 'native', 'natives') }}, {{ count(result.resmon.event_calls, 'event', 'events') }}</strong>
+            <span class="m-sub">{{ count(result.resmon.sql_calls, 'database query', 'database queries') }}. The run took {{ result.duration_ms }} ms.</span>
           </div>
         </div>
 
         <div class="advice-list">
           <div v-for="(tip, i) in result.resmon.advice" :key="i" class="advice-row">
-            <AlertTriangle v-if="result.resmon.wait_zero_ticks > 0 && i === 0" :size="13" class="warn" />
-            <Cpu v-else :size="13" class="ok" />
+            <AlertTriangle v-if="result.resmon.wait_zero_ticks > 0 && i === 0" :size="13" class="warn" aria-label="Warning" />
+            <Cpu v-else :size="13" class="ok" aria-hidden="true" />
             <span>{{ tip }}</span>
           </div>
         </div>
       </div>
 
-      <!-- 3. Microsecond Event & Native Timeline -->
+      <!-- 3. Timeline -->
       <div v-else class="prof-body timeline-view">
         <div v-if="result.timeline.length === 0" class="clean-ok">
-          No thread, native, event, or SQL timeline spans recorded in this run.
+          Nothing to show for this run.
         </div>
         <div v-for="(ev, idx) in result.timeline" :key="idx" class="tl-row">
-          <span class="tl-time mono">+{{ (ev.at_us / 1000).toFixed(2) }}ms</span>
+          <span class="tl-time mono">+{{ (ev.at_us / 1000).toFixed(2) }} ms</span>
           <span class="tl-kind mono" :class="`tk-${ev.kind}`">{{ ev.kind }}</span>
           <span class="tl-lbl mono">{{ ev.label }}</span>
-          <div class="tl-track">
+          <div class="tl-track" aria-hidden="true">
             <div
               class="tl-bar"
               :class="`tb-${ev.kind}`"
@@ -168,6 +202,7 @@ const budgetPct = computed(() => {
   color: var(--text);
   font-weight: 600;
 }
+.prof-subbar button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
 
 .resmon-pill {
   font-family: var(--mono);
@@ -208,7 +243,8 @@ const budgetPct = computed(() => {
 .sim-native { color: var(--ok); }
 .sim-event { color: var(--info); }
 .sim-warn { color: var(--warn); }
-.sim-error { color: var(--err); background: var(--err-bg); }
+.sim-error { color: var(--err); background: var(--err-bg); align-items: center; }
+.sim-error-ico { flex-shrink: 0; }
 .clean-ok { display: flex; align-items: center; gap: 6px; color: var(--ok); font-size: 12px; padding: 6px; }
 
 .resmon-cards {
@@ -227,7 +263,8 @@ const budgetPct = computed(() => {
 }
 .m-lbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); font-weight: 700; }
 .m-val-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.m-sub { font-size: 11px; color: var(--muted); }
+.m-sub { font-size: 11px; color: var(--muted); line-height: 1.4; }
+.metric-card > strong { font-size: 12px; }
 .t-excellent, .t-good { color: var(--ok); }
 .t-heavy { color: var(--warn); }
 .t-critical { color: var(--err); }

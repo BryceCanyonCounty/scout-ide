@@ -548,13 +548,12 @@ pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
         ),
     ];
 
+    // Same exclusion rule as the packager (`is_excluded_from_release`): folders that never ship are
+    // not scanned, and a file is only reported as "excluded from zip" when the packager really skips it.
     for entry in WalkDir::new(target_dir)
         .max_depth(6)
         .into_iter()
-        .filter_entry(|e| {
-            let n = e.file_name().to_string_lossy();
-            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | ".venv")
-        })
+        .filter_entry(|e| !(e.file_type().is_dir() && is_excluded_release_entry(e)))
         .flatten()
     {
         if !entry.file_type().is_file() {
@@ -562,16 +561,17 @@ pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
         }
         file_count += 1;
         let path = entry.path();
-        let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if fname == ".env" || fname.ends_with(".env.local") {
-            score -= 20;
-            issues.push(ReleaseAuditIssue {
-                severity: "error".into(),
-                category: "secret".into(),
-                message: "Sensitive `.env` file present inside resource folder — will be excluded from zip".into(),
-                file_path: path.to_string_lossy().to_string(),
-                line: 1,
-            });
+        if is_excluded_release_entry(&entry) {
+            if is_env_file_name(&entry.file_name().to_string_lossy()) {
+                // Left out of the zip, so the release is safe: worth knowing, not a fault.
+                issues.push(ReleaseAuditIssue {
+                    severity: "info".into(),
+                    category: "secret".into(),
+                    message: "Settings file that can hold passwords or keys. It is left out of the zip.".into(),
+                    file_path: path.to_string_lossy().to_string(),
+                    line: 1,
+                });
+            }
             continue;
         }
         let ext = path
@@ -612,6 +612,71 @@ pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
     })
 }
 
+/// Folders and files with these exact names (any letter case) never go into a release zip:
+/// version control, AI assistant data (`.scout` holds chat transcripts and memory), dependency and
+/// build folders, earlier release output, and OS clutter.
+const RELEASE_EXCLUDED_NAMES: &[&str] = &[
+    ".git",
+    ".scout",
+    ".agents",
+    ".claude",
+    "node_modules",
+    "target",
+    ".venv",
+    "_scout_releases",
+    ".ds_store",
+];
+
+/// Environment / secrets files: `.env`, `.env.<anything>` (`.env.local`, `.env.production`, …),
+/// `<name>.env` and `<name>.env.local`.
+fn is_env_file_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == ".env" || n.starts_with(".env.") || n.ends_with(".env") || n.ends_with(".env.local")
+}
+
+/// THE rule for what stays out of a release zip, by file or folder name. The pre-release audit and
+/// the packager both use it, so what the audit says is excluded is exactly what the zip leaves out.
+fn is_excluded_from_release(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    RELEASE_EXCLUDED_NAMES.contains(&n.as_str())
+        || is_env_file_name(&n)
+        || n.ends_with(".bak")
+        || n.ends_with(".log")
+}
+
+/// `is_excluded_from_release` for a directory-walk entry. The folder being packaged itself
+/// (depth 0) is never excluded, whatever it is called.
+fn is_excluded_release_entry(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() > 0 && is_excluded_from_release(&entry.file_name().to_string_lossy())
+}
+
+/// Every file under `target_dir` that goes into the release zip, as paths relative to `target_dir`.
+/// An excluded folder is skipped together with everything inside it.
+fn collect_release_files(target_dir: &Path) -> Vec<PathBuf> {
+    WalkDir::new(target_dir)
+        .into_iter()
+        .filter_entry(|e| !is_excluded_release_entry(e))
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| e.path().strip_prefix(target_dir).ok().map(Path::to_path_buf))
+        .collect()
+}
+
+/// Copies the release files into `stage_res` (the folder that gets zipped), keeping their relative
+/// paths. Returns how many files were copied.
+fn stage_release_files(target_dir: &Path, stage_res: &Path) -> Result<usize> {
+    let mut included = 0usize;
+    for rel in collect_release_files(target_dir) {
+        let dest = stage_res.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(target_dir.join(&rel), &dest)?;
+        included += 1;
+    }
+    Ok(included)
+}
+
 pub fn package_resource_zip(target_dir: &Path, out_zip_path: Option<&Path>) -> Result<PackageZipResult> {
     if !target_dir.is_dir() {
         return Err(anyhow!("Target directory does not exist"));
@@ -636,31 +701,13 @@ pub fn package_resource_zip(target_dir: &Path, out_zip_path: Option<&Path>) -> R
     let stage_res = stage_root.join(&res_name);
     fs::create_dir_all(&stage_res)?;
 
-    let mut included = 0usize;
-    for entry in WalkDir::new(target_dir)
-        .into_iter()
-        .filter_entry(|e| {
-            let n = e.file_name().to_string_lossy();
-            !matches!(
-                n.as_ref(),
-                ".git" | "node_modules" | "target" | ".venv" | "_scout_releases" | ".DS_Store"
-            ) && !n.ends_with(".env")
-                && !n.ends_with(".bak")
-                && !n.ends_with(".log")
-        })
-        .flatten()
-    {
-        if !entry.file_type().is_file() {
-            continue;
+    let included = match stage_release_files(target_dir, &stage_res) {
+        Ok(count) => count,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage_root);
+            return Err(err);
         }
-        let rel = entry.path().strip_prefix(target_dir)?;
-        let dest = stage_res.join(rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(entry.path(), &dest)?;
-        included += 1;
-    }
+    };
 
     if final_zip.exists() {
         let _ = fs::remove_file(&final_zip);
@@ -706,4 +753,250 @@ pub fn package_resource_zip(target_dir: &Path, out_zip_path: Option<&Path>) -> R
         files_included: included,
         size_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// A unique folder under the system temp dir, removed again when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "scout_release_test_{}_{}_{}",
+                tag,
+                std::process::id(),
+                nanos
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    /// Files that belong in a release.
+    const SHIPPED: &[&str] = &[
+        "fxmanifest.lua",
+        "config.lua",
+        "client/main.lua",
+        "client/env.lua",
+        "server/main.lua",
+        "server/environment.lua",
+        "html/index.html",
+        "html/logo.png",
+    ];
+
+    /// Files that must never be packaged.
+    const PRIVATE: &[&str] = &[
+        ".git/config",
+        ".git/objects/ab/cdef",
+        ".scout/sessions/2026-12-09.jsonl",
+        ".scout/memory/MEMORY.md",
+        ".scout/skills/my-skill/SKILL.md",
+        ".agents/skills/other/SKILL.md",
+        ".claude/settings.local.json",
+        "node_modules/left-pad/index.js",
+        "html/node_modules/vue/index.js",
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".env.example",
+        "server/.env",
+        "server/.env.local",
+        "server/prod.env",
+        "server/db.env.local",
+        "html/.ENV",
+        "html/.Env.Staging",
+        "debug.log",
+        "client/main.lua.bak",
+        ".DS_Store",
+        "_scout_releases/old-release.zip",
+        "target/debug/build.txt",
+        ".venv/pyvenv.cfg",
+    ];
+
+    fn build_resource(parent: &Path, name: &str) -> PathBuf {
+        let root = parent.join(name);
+        for rel in SHIPPED {
+            write(&root, rel, "-- shipped\n");
+        }
+        for rel in PRIVATE {
+            write(&root, rel, "private\n");
+        }
+        write(
+            &root,
+            "fxmanifest.lua",
+            "fx_version 'cerulean'\ngame 'rdr3'\nrdr3_warning 'x'\nlua54 'yes'\n",
+        );
+        root
+    }
+
+    fn slashed(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    fn as_set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn files_under(root: &Path) -> BTreeSet<String> {
+        WalkDir::new(root)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| slashed(e.path().strip_prefix(root).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn exclusion_rule_covers_private_folders_and_every_env_file() {
+        for name in [
+            ".git", ".scout", ".agents", ".claude", "node_modules", "target", ".venv",
+            "_scout_releases", ".DS_Store", ".env", ".env.local", ".env.production",
+            ".env.development.local", ".ENV", ".Env.Local", "prod.env", "db.env.local",
+            "server.log", "main.lua.bak", ".Scout", ".GIT",
+        ] {
+            assert!(is_excluded_from_release(name), "{name} should be excluded");
+        }
+        for name in [
+            "fxmanifest.lua", "config.lua", "env.lua", "environment.lua", ".envrc", "envs",
+            "scout", "agents", "claude.lua", "git", ".gitignore", "logs", "catalog", "main.lua",
+            "index.html", "stream",
+        ] {
+            assert!(!is_excluded_from_release(name), "{name} should be packaged");
+        }
+    }
+
+    #[test]
+    fn packaged_file_list_leaves_out_everything_private() {
+        let tmp = TempDir::new("list");
+        let root = build_resource(&tmp.0, "my_resource");
+
+        let listed: BTreeSet<String> = collect_release_files(&root).iter().map(|p| slashed(p)).collect();
+
+        for rel in PRIVATE {
+            assert!(!listed.contains(*rel), "{rel} must not be packaged");
+        }
+        assert_eq!(listed, as_set(SHIPPED));
+    }
+
+    #[test]
+    fn staged_copy_contains_only_the_release_files() {
+        let tmp = TempDir::new("stage");
+        let root = build_resource(&tmp.0, "my_resource");
+        let stage = tmp.0.join("stage").join("my_resource");
+        fs::create_dir_all(&stage).unwrap();
+
+        let copied = stage_release_files(&root, &stage).unwrap();
+
+        assert_eq!(copied, SHIPPED.len());
+        assert_eq!(files_under(&stage), as_set(SHIPPED));
+        assert!(!stage.join(".scout").exists());
+        assert!(!stage.join(".agents").exists());
+        assert!(!stage.join(".env.local").exists());
+        assert!(!stage.join(".env.production").exists());
+    }
+
+    #[test]
+    fn audit_and_packager_agree_on_what_is_excluded() {
+        let tmp = TempDir::new("audit");
+        let root = build_resource(&tmp.0, "my_resource");
+        // A secret in a file that ships must still be reported; the same secret inside a folder
+        // that never ships is not the release's problem.
+        let webhook = "local hook = 'https://discord.com/api/webhooks/123456/abc-DEF_ghi'\n";
+        write(&root, "server/main.lua", webhook);
+        write(&root, ".scout/notes.lua", webhook);
+
+        let report = audit_release(&root).unwrap();
+        let packaged: BTreeSet<String> = collect_release_files(&root).iter().map(|p| slashed(p)).collect();
+
+        let promised_excluded: BTreeSet<String> = report
+            .issues
+            .iter()
+            .filter(|i| i.category == "secret" && i.message.contains("left out of the zip"))
+            .map(|i| slashed(Path::new(&i.file_path).strip_prefix(&root).unwrap()))
+            .collect();
+
+        // Everything the audit says is excluded really is.
+        for rel in &promised_excluded {
+            assert!(!packaged.contains(rel), "audit says {rel} is excluded but it is packaged");
+        }
+        // Every env file that is left out is reported.
+        assert_eq!(
+            promised_excluded,
+            as_set(&[
+                ".env",
+                ".env.local",
+                ".env.production",
+                ".env.example",
+                "server/.env",
+                "server/.env.local",
+                "server/prod.env",
+                "server/db.env.local",
+                "html/.ENV",
+                "html/.Env.Staging",
+            ])
+        );
+
+        let webhook_hits: Vec<String> = report
+            .issues
+            .iter()
+            .filter(|i| i.message.contains("Discord webhook"))
+            .map(|i| slashed(Path::new(&i.file_path).strip_prefix(&root).unwrap()))
+            .collect();
+        assert_eq!(webhook_hits, vec!["server/main.lua"]);
+    }
+
+    #[test]
+    fn a_resource_folder_with_an_excluded_name_is_still_packaged() {
+        let tmp = TempDir::new("rootname");
+        let root = tmp.0.join("target");
+        write(&root, "fxmanifest.lua", "fx_version 'cerulean'\n");
+        write(&root, "client/main.lua", "print('hi')\n");
+        write(&root, ".env.local", "SECRET=1\n");
+
+        let listed: BTreeSet<String> = collect_release_files(&root).iter().map(|p| slashed(p)).collect();
+        assert_eq!(listed, as_set(&["fxmanifest.lua", "client/main.lua"]));
+    }
+
+    /// End to end on Windows: build the real zip and read its entry names back.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn real_release_zip_contains_no_private_files() {
+        let tmp = TempDir::new("zip");
+        let root = build_resource(&tmp.0, "my_resource");
+        let zip_path = tmp.0.join("out").join("my_resource.zip");
+        fs::create_dir_all(zip_path.parent().unwrap()).unwrap();
+
+        let result = package_resource_zip(&root, Some(&zip_path)).unwrap();
+        assert_eq!(result.files_included, SHIPPED.len());
+
+        let archive = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+        let entries: BTreeSet<String> = archive
+            .file_names()
+            .map(|n| n.expect("readable zip entry name").replace('\\', "/"))
+            .filter(|n| !n.ends_with('/'))
+            .collect();
+
+        let expected: BTreeSet<String> = SHIPPED.iter().map(|rel| format!("my_resource/{}", rel)).collect();
+        assert_eq!(entries, expected);
+    }
 }

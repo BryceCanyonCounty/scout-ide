@@ -69,6 +69,18 @@ const inspectorTab = ref<'composer' | 'network' | 'mocks'>('composer');
 const networkFilter = ref('');
 const copiedId = ref<string | null>(null);
 const selectedNetId = ref<string | null>(null);
+// Shown under the message box when the JSON cannot be read.
+const sendError = ref('');
+// One short line for things that have no other place to show (and for screen readers).
+const statusLine = ref('');
+let statusTimer: number | undefined;
+function announce(text: string) {
+  statusLine.value = text;
+  window.clearTimeout(statusTimer);
+  statusTimer = window.setTimeout(() => {
+    statusLine.value = '';
+  }, 4000);
+}
 
 const msgPayload = ref(
   JSON.stringify(
@@ -122,8 +134,8 @@ const DEFAULT_DEMO_HTML = `<!doctype html>
     <div id="notice" class="notice"></div>
     <div id="items" class="items"></div>
     <div class="foot">
-      <span>Press ESC or Close</span>
-      <button class="close" id="closeBtn">Close NUI</button>
+      <span>Press Esc or Close</span>
+      <button class="close" id="closeBtn">Close</button>
     </div>
   </div>
   <script>
@@ -192,16 +204,70 @@ const DEFAULT_DEMO_HTML = `<!doctype html>
 </body>
 </html>`;
 
-// Bidirectional Cfx.re NUI runtime shim (`GetParentResourceName` + async mockable `fetch('https://<res>/<cb>')`)
 const compiledDesignHtml = computed(() =>
   compileVisualNuiHtml(designWidgets.value, props.resourceName)
 );
 
+// True when the preview shows the HTML file from the editor rather than the design.
+const showingOwnFile = computed(() => !designDirty.value && Boolean(props.htmlContent?.trim()));
+
+/**
+ * Files the page links to that this preview cannot load. The page is shown from a string, so a
+ * relative path such as `style.css`, an absolute path such as `/app.js`, and game-only addresses
+ * (`nui://...`, `https://cfx-nui-<resource>/...`) all have nothing to load from.
+ */
+function findLinkedFiles(html: string): string[] {
+  const found = new Set<string>();
+  const tagRe =
+    /<(?:script|img|link|source|video|audio|iframe|embed)\b[^>]*?\s(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+  // Look at the page's own tags only: not comments, and not HTML that a script builds as text.
+  const markup = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/(<script\b[^>]*>)[\s\S]*?<\/script>/gi, '$1');
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(markup)) !== null) {
+    const url = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (!url || url.startsWith('#')) continue;
+    if (/['"+${}<>\s]/.test(url)) continue;
+    if (/^(?:data|blob|about|javascript|mailto):/i.test(url)) continue;
+    if (/^(?:https?:)?\/\//i.test(url) && !/^(?:https?:)?\/\/cfx-nui-/i.test(url)) continue;
+    found.add(url);
+  }
+  return Array.from(found);
+}
+
+const linkedFiles = computed(() => (showingOwnFile.value ? findLinkedFiles(props.htmlContent) : []));
+const linkedFilesNote = computed(() => {
+  const files = linkedFiles.value;
+  if (files.length === 0) return '';
+  const shown = files.slice(0, 3).join(', ');
+  const more = files.length > 3 ? ` and ${files.length - 3} more` : '';
+  return `This preview shows a single file. Linked files are not loaded: ${shown}${more}.`;
+});
+
+/**
+ * Adds the helper script without pushing the page into quirks mode: right after the opening
+ * `<head ...>` tag when there is one (any case, with or without attributes), otherwise after
+ * `<html ...>`, otherwise after the doctype. A page with no doctype is in quirks mode in the game
+ * too, so there the script simply goes first.
+ */
+function injectShim(html: string, shim: string): string {
+  const after = (m: RegExpExecArray) => html.slice(0, m.index + m[0].length) + shim + html.slice(m.index + m[0].length);
+  const head = /<head(?:\s[^>]*)?>/i.exec(html);
+  if (head) return after(head);
+  const root = /<html(?:\s[^>]*)?>/i.exec(html);
+  if (root) return after(root);
+  const doctype = /<!doctype[^>]*>/i.exec(html);
+  if (doctype) return after(doctype);
+  return shim + html;
+}
+
+// Stand-in for the game's side of the interface: `GetParentResourceName`, and `fetch('https://<resource>/<action>')`
+// calls that are passed to this panel and answered with a test reply.
 const srcDoc = computed(() => {
-  const base =
-    !designDirty.value && props.htmlContent?.trim()
-      ? props.htmlContent
-      : compiledDesignHtml.value || DEFAULT_DEMO_HTML;
+  const base = showingOwnFile.value
+    ? props.htmlContent
+    : compiledDesignHtml.value || DEFAULT_DEMO_HTML;
   const safeRes = props.resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_preview';
   const shim = `<script>
     window.GetParentResourceName = () => '${safeRes}';
@@ -243,10 +309,7 @@ const srcDoc = computed(() => {
       return __origFetch(url, opts);
     };
   <\/script>`;
-  if (base.includes('<head>')) {
-    return base.replace('<head>', '<head>' + shim);
-  }
-  return shim + base;
+  return injectShim(base, shim);
 });
 
 const frameKey = ref(0);
@@ -274,30 +337,26 @@ function pushNetworkEntry(entry: NuiNetworkEntry) {
 }
 
 function dispatchPayload(rawJson: string, label?: string) {
+  let parsed: any;
   try {
-    const parsed = JSON.parse(rawJson);
-    const pretty = JSON.stringify(parsed, null, 2);
-    iframeRef.value?.contentWindow?.postMessage(parsed, '*');
-    pushNetworkEntry({
-      id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      dir: 'lua-to-nui',
-      time: new Date().toLocaleTimeString(),
-      endpoint: label || `SendNUIMessage(${parsed.action ?? 'payload'})`,
-      payload: pretty,
-      status: 200,
-      latencyMs: 1,
-    });
+    parsed = JSON.parse(rawJson);
   } catch (err) {
-    pushNetworkEntry({
-      id: `err-${Date.now()}`,
-      dir: 'lua-to-nui',
-      time: new Date().toLocaleTimeString(),
-      endpoint: 'JSON_PARSE_ERROR',
-      payload: String(err),
-      status: 400,
-      latencyMs: 0,
-    });
+    const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+    sendError.value = `Nothing was sent, because this is not valid JSON. Check for a missing comma, quote or bracket.${detail}`;
+    return;
   }
+  sendError.value = '';
+  const pretty = JSON.stringify(parsed, null, 2);
+  iframeRef.value?.contentWindow?.postMessage(parsed, '*');
+  pushNetworkEntry({
+    id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    dir: 'lua-to-nui',
+    time: new Date().toLocaleTimeString(),
+    endpoint: label || `SendNUIMessage(${parsed?.action ?? 'payload'})`,
+    payload: pretty,
+    status: 200,
+    latencyMs: 1,
+  });
 }
 
 function sendNuiMessage() {
@@ -309,7 +368,7 @@ function replayEntry(entry: NuiNetworkEntry) {
     msgPayload.value = entry.payload;
     dispatchPayload(entry.payload, `Replay · ${entry.endpoint.replace(/^Replay · /, '')}`);
   } else {
-    // Load intercepted NUI callback into mock rule editor
+    // Open the test reply for this action, creating one if there is none yet
     const cbName = entry.endpoint;
     const existing = mockRules.value.find((m) => m.endpoint === cbName);
     if (!existing) {
@@ -324,18 +383,34 @@ function replayEntry(entry: NuiNetworkEntry) {
   }
 }
 
-function copyLuaStub(entry: NuiNetworkEntry) {
+async function copyLuaStub(entry: NuiNetworkEntry) {
   let snippet = '';
   if (entry.dir === 'nui-to-lua') {
     snippet = `RegisterNUICallback('${entry.endpoint}', function(data, cb)\n    -- Payload: ${entry.payload.replace(/\s+/g, ' ').slice(0, 120)}\n    cb({ ok = true })\nend)`;
   } else {
     snippet = `SendNUIMessage(${entry.payload})`;
   }
-  navigator.clipboard?.writeText(snippet);
+  try {
+    await navigator.clipboard.writeText(snippet);
+  } catch {
+    announce('Could not copy to the clipboard.');
+    return;
+  }
+  announce('Copied the Lua code.');
   copiedId.value = entry.id;
   window.setTimeout(() => {
     if (copiedId.value === entry.id) copiedId.value = null;
   }, 1500);
+}
+
+function isValidJson(text: string): boolean {
+  if (!text.trim()) return true;
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function simulateEscapeKey() {
@@ -363,7 +438,7 @@ function applyPreset(kind: 'open' | 'close' | 'hud' | 'notify') {
     msgPayload.value = JSON.stringify({ action: 'close' }, null, 2);
   } else if (kind === 'notify') {
     msgPayload.value = JSON.stringify(
-      { action: 'notify', message: 'Horse stabled safely in Valentine!', cash: 412.75 },
+      { action: 'notify', message: 'Your horse is stabled in Valentine.', cash: 412.75 },
       null,
       2
     );
@@ -414,6 +489,9 @@ function wireAllNuiStack() {
 }
 
 function onWindowMessage(ev: MessageEvent) {
+  // Only listen to this preview's own frame. Any other window or frame is ignored.
+  const frameWindow = iframeRef.value?.contentWindow;
+  if (!frameWindow || ev.source !== frameWindow) return;
   if (!ev.data || !ev.data.__scoutNuiCb) return;
   const { reqId, endpoint, body } = ev.data as { reqId: string; endpoint: string; body: string };
   const rule = mockRules.value.find((m) => m.endpoint === endpoint);
@@ -445,62 +523,71 @@ function onWindowMessage(ev: MessageEvent) {
 }
 
 onMounted(() => window.addEventListener('message', onWindowMessage));
-onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
+onBeforeUnmount(() => {
+  window.removeEventListener('message', onWindowMessage);
+  window.clearTimeout(statusTimer);
+});
 </script>
 
 <template>
   <div class="nui-sandbox">
     <div class="nui-bar">
-      <div class="seg mode-seg" title="Switch between Wix/Xcode Visual Designer & Live Interactive Preview">
-        <button :class="{ active: studioMode === 'design' }" @click="studioMode = 'design'">
-          <PenTool :size="11" /> Design
+      <div class="seg mode-seg" role="group" aria-label="Design or preview" title="Design or preview">
+        <button type="button" :class="{ active: studioMode === 'design' }" :aria-pressed="studioMode === 'design'" @click="studioMode = 'design'">
+          <PenTool :size="11" aria-hidden="true" /> Design
         </button>
-        <button :class="{ active: studioMode === 'preview' }" @click="studioMode = 'preview'">
-          <Eye :size="11" /> Live Preview
+        <button type="button" :class="{ active: studioMode === 'preview' }" :aria-pressed="studioMode === 'preview'" @click="studioMode = 'preview'">
+          <Eye :size="11" aria-hidden="true" /> Preview
         </button>
       </div>
 
-      <span class="mono title">{{ resourceName }}</span>
+      <span class="mono title" title="Resource name">{{ resourceName }}</span>
 
-      <div v-if="studioMode === 'preview'" class="seg" title="Viewport Aspect Ratio">
-        <button :class="{ active: viewport === 'full' }" @click="viewport = 'full'"><Maximize2 :size="11" /> Fill</button>
-        <button :class="{ active: viewport === '1080p' }" @click="viewport = '1080p'"><Monitor :size="11" /> 16:9</button>
-        <button :class="{ active: viewport === 'ultrawide' }" @click="viewport = 'ultrawide'">21:9</button>
-        <button :class="{ active: viewport === 'compact' }" @click="viewport = 'compact'">HUD</button>
+      <div v-if="studioMode === 'preview'" class="seg" role="group" aria-label="Preview size" title="Preview size">
+        <button type="button" :class="{ active: viewport === 'full' }" :aria-pressed="viewport === 'full'" title="Fill the space" @click="viewport = 'full'"><Maximize2 :size="11" aria-hidden="true" /> Fill</button>
+        <button type="button" :class="{ active: viewport === '1080p' }" :aria-pressed="viewport === '1080p'" title="Widescreen, 16:9" @click="viewport = '1080p'"><Monitor :size="11" aria-hidden="true" /> 16:9</button>
+        <button type="button" :class="{ active: viewport === 'ultrawide' }" :aria-pressed="viewport === 'ultrawide'" title="Ultrawide, 21:9" @click="viewport = 'ultrawide'">21:9</button>
+        <button type="button" :class="{ active: viewport === 'compact' }" :aria-pressed="viewport === 'compact'" title="A small window" @click="viewport = 'compact'">Small</button>
       </div>
 
       <button
         v-else
+        type="button"
         class="tool-btn"
         :class="{ active: snapGrid }"
-        title="Snap widgets to 8px grid"
+        :aria-pressed="snapGrid"
+        title="Line elements up to an 8-pixel grid while you move or resize them"
         @click="snapGrid = !snapGrid"
       >
-        <Grid :size="12" /> Snap 8px
+        <Grid :size="12" aria-hidden="true" /> Snap to Grid
       </button>
 
-      <div class="seg" title="Stage Backdrop">
-        <button :class="{ active: backdrop === 'frontier' }" @click="backdrop = 'frontier'">Frontier</button>
-        <button :class="{ active: backdrop === 'dark' }" @click="backdrop = 'dark'">Dark</button>
-        <button :class="{ active: backdrop === 'checker' }" @click="backdrop = 'checker'">Alpha</button>
+      <div class="seg" role="group" aria-label="Background behind the interface" title="Background behind the interface">
+        <button type="button" :class="{ active: backdrop === 'frontier' }" :aria-pressed="backdrop === 'frontier'" @click="backdrop = 'frontier'">Sunset</button>
+        <button type="button" :class="{ active: backdrop === 'dark' }" :aria-pressed="backdrop === 'dark'" @click="backdrop = 'dark'">Dark</button>
+        <button type="button" :class="{ active: backdrop === 'checker' }" :aria-pressed="backdrop === 'checker'" @click="backdrop = 'checker'">Transparent</button>
       </div>
 
       <div class="spacer"></div>
 
       <template v-if="studioMode === 'preview'">
-        <button class="tool-btn" title="Send Escape keydown event to NUI iframe" @click="simulateEscapeKey">
-          <Keyboard :size="12" /> ESC
+        <button type="button" class="tool-btn" title="Sends the Esc key to the interface, as if the player pressed it" @click="simulateEscapeKey">
+          <Keyboard :size="12" aria-hidden="true" /> Press Esc
         </button>
-        <button class="tool-btn" title="Reload NUI Sandbox" @click="frameKey++">
-          <RefreshCw :size="12" /> Reload
+        <button type="button" class="tool-btn" title="Reload the preview" @click="frameKey++">
+          <RefreshCw :size="12" aria-hidden="true" /> Reload
         </button>
       </template>
       <template v-else>
-        <button class="tool-btn acc" title="Test your visual layout interactively in Live Preview" @click="studioMode = 'preview'">
-          <Eye :size="12" /> Test Live
+        <button type="button" class="tool-btn acc" title="Try your design in the preview" @click="studioMode = 'preview'">
+          <Eye :size="12" aria-hidden="true" /> Try It Out
         </button>
       </template>
     </div>
+
+    <p v-if="studioMode === 'preview' && linkedFilesNote" class="stage-note" role="note">
+      {{ linkedFilesNote }}
+    </p>
 
     <NuiVisualDesigner
       v-if="studioMode === 'design'"
@@ -522,71 +609,95 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
           ref="iframeRef"
           :srcdoc="srcDoc"
           sandbox="allow-scripts"
+          title="Interface preview"
           class="nui-frame"
           :class="`vp-${viewport}`"
         ></iframe>
       </div>
 
-      <!-- Pro NUI DevTools Inspector Dock -->
-      <aside class="nui-controls">
-        <div class="insp-tabs">
-          <button :class="{ active: inspectorTab === 'composer' }" @click="inspectorTab = 'composer'">
-            <Send :size="11" /> Message
+      <!-- Tools for trying the interface: send it a message, watch what it sends, set test replies -->
+      <aside class="nui-controls" aria-label="Preview tools">
+        <div class="insp-tabs" role="group" aria-label="Preview tools">
+          <button type="button" :class="{ active: inspectorTab === 'composer' }" :aria-pressed="inspectorTab === 'composer'" @click="inspectorTab = 'composer'">
+            <Send :size="11" aria-hidden="true" /> Send
           </button>
-          <button :class="{ active: inspectorTab === 'network' }" @click="inspectorTab = 'network'">
-            <Activity :size="11" /> Network
+          <button type="button" :class="{ active: inspectorTab === 'network' }" :aria-pressed="inspectorTab === 'network'" @click="inspectorTab = 'network'">
+            <Activity :size="11" aria-hidden="true" /> Activity
             <span v-if="networkLog.length" class="tab-pill">{{ networkLog.length }}</span>
           </button>
-          <button :class="{ active: inspectorTab === 'mocks' }" @click="inspectorTab = 'mocks'">
-            <SlidersHorizontal :size="11" /> Mocks
+          <button type="button" :class="{ active: inspectorTab === 'mocks' }" :aria-pressed="inspectorTab === 'mocks'" @click="inspectorTab = 'mocks'">
+            <SlidersHorizontal :size="11" aria-hidden="true" /> Test Replies
           </button>
         </div>
 
-        <!-- TAB 1: SendNUIMessage Composer + Quick Live Feed -->
+        <!-- Tab 1: send a message to the interface, with the latest activity under it -->
         <template v-if="inspectorTab === 'composer'">
           <div class="ctrl-head">
-            <span>SendNUIMessage</span>
-            <div class="presets">
-              <button @click="applyPreset('open')">Open</button>
-              <button @click="applyPreset('notify')">Toast</button>
-              <button @click="applyPreset('hud')">HUD</button>
-              <button @click="applyPreset('close')">Close</button>
+            <span>Message from Lua</span>
+            <div class="presets" role="group" aria-label="Sample messages">
+              <button type="button" title="Send a sample message that opens the interface" @click="applyPreset('open')">Open</button>
+              <button type="button" title="Send a sample notice" @click="applyPreset('notify')">Notice</button>
+              <button type="button" title="Send sample health, stamina and money values" @click="applyPreset('hud')">Stats</button>
+              <button type="button" title="Send a message that closes the interface" @click="applyPreset('close')">Close</button>
             </div>
           </div>
-          <textarea v-model="msgPayload" class="json-area" spellcheck="false"></textarea>
-          <button class="btn-primary" @click="sendNuiMessage">
-            <Send :size="12" /> Dispatch SendNUIMessage
+          <p class="empty-hint">The same data your Lua sends with <code>SendNUIMessage</code>, written as JSON.</p>
+          <textarea
+            v-model="msgPayload"
+            class="json-area"
+            spellcheck="false"
+            aria-label="Message to send, as JSON"
+            :aria-invalid="sendError ? 'true' : undefined"
+          ></textarea>
+          <p v-if="sendError" class="send-error" role="alert">{{ sendError }}</p>
+          <button type="button" class="btn-primary" @click="sendNuiMessage">
+            <Send :size="12" aria-hidden="true" /> Send to Interface
           </button>
 
           <div class="ctrl-head cb-head">
-            <span>Recent Traffic ({{ networkLog.length }})</span>
-            <button v-if="networkLog.length" class="clear-btn" title="Clear log" @click="networkLog = []">
-              <Trash2 :size="12" />
+            <span>Latest activity ({{ networkLog.length }})</span>
+            <button
+              v-if="networkLog.length"
+              type="button"
+              class="clear-btn"
+              title="Clear the activity list"
+              aria-label="Clear the activity list"
+              @click="networkLog = []"
+            >
+              <Trash2 :size="12" aria-hidden="true" />
             </button>
           </div>
           <div class="cb-list">
             <div v-if="networkLog.length === 0" class="empty-hint">
-              Click any button in the NUI preview or dispatch a message to trace <code>SendNUIMessage</code> ↔ <code>RegisterNUICallback</code> traffic.
+              Nothing yet. Click a button in the preview or send a message, and it shows up here.
             </div>
             <div v-for="entry in networkLog.slice(0, 12)" :key="entry.id" class="cb-row">
               <div class="cb-top">
                 <span class="dir-pill" :class="entry.dir === 'lua-to-nui' ? 'out' : 'in'">
-                  <ArrowUpRight v-if="entry.dir === 'lua-to-nui'" :size="10" />
-                  <ArrowDownLeft v-else :size="10" />
-                  {{ entry.dir === 'lua-to-nui' ? 'OUT' : 'CB' }}
+                  <ArrowUpRight v-if="entry.dir === 'lua-to-nui'" :size="10" aria-hidden="true" />
+                  <ArrowDownLeft v-else :size="10" aria-hidden="true" />
+                  {{ entry.dir === 'lua-to-nui' ? 'From Lua' : 'To Lua' }}
                 </span>
                 <span class="mono cb-ep">{{ entry.endpoint }}</span>
                 <div class="cb-mini-actions">
                   <button
+                    type="button"
                     class="mini-ico"
-                    :title="entry.dir === 'lua-to-nui' ? 'Replay SendNUIMessage' : 'Configure Mock Response'"
+                    :title="entry.dir === 'lua-to-nui' ? 'Send this again' : 'Set the test reply for this'"
+                    :aria-label="entry.dir === 'lua-to-nui' ? `Send ${entry.endpoint} again` : `Set the test reply for ${entry.endpoint}`"
                     @click="replayEntry(entry)"
                   >
-                    <RotateCcw :size="10" />
+                    <RotateCcw :size="10" aria-hidden="true" />
                   </button>
-                  <button class="mini-ico" title="Copy Lua snippet" @click="copyLuaStub(entry)">
-                    <Check v-if="copiedId === entry.id" :size="10" class="ok" />
-                    <Copy v-else :size="10" />
+                  <button
+                    type="button"
+                    class="mini-ico"
+                    title="Copy as Lua"
+                    :aria-label="`Copy ${entry.endpoint} as Lua`"
+                    @click="copyLuaStub(entry)"
+                  >
+                    <Check v-if="copiedId === entry.id" :size="10" class="ok" aria-hidden="true" />
+                    <Copy v-else :size="10" aria-hidden="true" />
                   </button>
                 </div>
               </div>
@@ -595,46 +706,62 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
           </div>
         </template>
 
-        <!-- TAB 2: Full Network Inspector & Replay -->
+        <!-- Tab 2: everything sent in either direction -->
         <template v-else-if="inspectorTab === 'network'">
           <div class="net-filter-row">
-            <input v-model="networkFilter" placeholder="Filter endpoints or JSON…" />
-            <button v-if="networkLog.length" class="clear-btn" title="Clear Network Log" @click="networkLog = []">
-              <Trash2 :size="12" />
+            <input v-model="networkFilter" placeholder="Filter by name or content" aria-label="Filter the activity list" />
+            <button
+              v-if="networkLog.length"
+              type="button"
+              class="clear-btn"
+              title="Clear the activity list"
+              aria-label="Clear the activity list"
+              @click="networkLog = []"
+            >
+              <Trash2 :size="12" aria-hidden="true" />
             </button>
           </div>
           <div class="cb-list">
-            <div v-if="filteredNetworkLog.length === 0" class="empty-hint">
-              No NUI network messages recorded yet. Interact with the stage or send a preset!
+            <div v-if="networkLog.length === 0" class="empty-hint">
+              Nothing yet. Click a button in the preview, or send a message from the Send tab.
+            </div>
+            <div v-else-if="filteredNetworkLog.length === 0" class="empty-hint">
+              Nothing matches that filter. Try a shorter word.
             </div>
             <div
               v-for="entry in filteredNetworkLog"
               :key="entry.id"
-              class="cb-row clickable"
-              :class="{ selected: selectedNetId === entry.id }"
+              class="cb-row"
+              :class="{ clickable: Boolean(entry.response), selected: selectedNetId === entry.id }"
               @click="selectedNetId = selectedNetId === entry.id ? null : entry.id"
             >
-              <div class="cb-top">
+              <component
+                :is="entry.response ? 'button' : 'div'"
+                class="cb-top cb-toggle"
+                :type="entry.response ? 'button' : undefined"
+                :aria-expanded="entry.response ? selectedNetId === entry.id : undefined"
+                :title="entry.response ? (selectedNetId === entry.id ? 'Hide the reply' : 'Show the reply') : undefined"
+              >
                 <span class="dir-pill" :class="entry.dir === 'lua-to-nui' ? 'out' : 'in'">
-                  {{ entry.dir === 'lua-to-nui' ? 'LUA→NUI' : 'NUI→LUA' }}
+                  {{ entry.dir === 'lua-to-nui' ? 'From Lua' : 'To Lua' }}
                 </span>
                 <span class="mono cb-ep">{{ entry.endpoint }}</span>
-                <span class="muted mono">{{ entry.latencyMs }}ms</span>
-              </div>
+                <span v-if="entry.dir === 'nui-to-lua'" class="muted mono" title="Delay before the reply">{{ entry.latencyMs }} ms</span>
+              </component>
               <pre class="mono cb-pre">{{ entry.payload }}</pre>
               <template v-if="entry.response && selectedNetId === entry.id">
-                <div class="resp-label">Mock cb() Response ({{ entry.status }} OK):</div>
+                <div class="resp-label">Pretend reply from Lua</div>
                 <pre class="mono cb-pre resp">{{ entry.response }}</pre>
               </template>
               <div class="cb-foot">
                 <span class="muted mono">{{ entry.time }}</span>
                 <div class="cb-mini-actions">
-                  <button class="pill-mini" @click.stop="replayEntry(entry)">
-                    <RotateCcw :size="10" /> {{ entry.dir === 'lua-to-nui' ? 'Replay' : 'Edit Mock' }}
+                  <button type="button" class="pill-mini" @click.stop="replayEntry(entry)">
+                    <RotateCcw :size="10" aria-hidden="true" /> {{ entry.dir === 'lua-to-nui' ? 'Send Again' : 'Edit Test Reply' }}
                   </button>
-                  <button class="pill-mini" @click.stop="copyLuaStub(entry)">
-                    <Check v-if="copiedId === entry.id" :size="10" class="ok" />
-                    <Copy v-else :size="10" /> Lua
+                  <button type="button" class="pill-mini" @click.stop="copyLuaStub(entry)">
+                    <Check v-if="copiedId === entry.id" :size="10" class="ok" aria-hidden="true" />
+                    <Copy v-else :size="10" aria-hidden="true" /> Copy Lua
                   </button>
                 </div>
               </div>
@@ -642,35 +769,65 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
           </div>
         </template>
 
-        <!-- TAB 3: Mock RegisterNUICallback Response Rules -->
+        <!-- Tab 3: what Lua "answers" when the interface calls it -->
         <template v-else>
           <p class="empty-hint">
-            Define mocked Lua <code>cb({ ... })</code> JSON responses &amp; simulated latency for <code>fetch('https://{{ resourceName }}/&lt;endpoint&gt;')</code>.
+            Choose what Lua answers when the interface calls it. Add the action name a button sends, then write
+            the reply as JSON. The preview uses these in place of your <code>RegisterNUICallback</code> code.
           </p>
           <div class="net-filter-row">
             <input
               v-model="newMockEndpoint"
-              placeholder="New callback name (e.g. buyHorse)"
+              placeholder="Action name, for example: buyHorse"
+              aria-label="Action name for a new test reply"
               @keydown.enter="addMockRule"
             />
-            <button class="add-mock-btn" @click="addMockRule"><Plus :size="12" /> Add</button>
+            <button type="button" class="add-mock-btn" @click="addMockRule"><Plus :size="12" aria-hidden="true" /> Add</button>
           </div>
           <div class="cb-list">
+            <p v-if="mockRules.length === 0" class="empty-hint">
+              No test replies yet. Without one, the preview answers every action with <code>{ "ok": true }</code>.
+            </p>
             <div v-for="rule in mockRules" :key="rule.id" class="mock-card">
               <div class="mock-head">
                 <span class="mono ok">/{{ rule.endpoint }}</span>
-                <label class="delay-label">
-                  <input v-model.number="rule.delayMs" type="number" min="0" max="2000" step="10" />
+                <label class="delay-label" title="How long to wait before replying, in milliseconds">
+                  <input
+                    v-model.number="rule.delayMs"
+                    type="number"
+                    min="0"
+                    max="2000"
+                    step="10"
+                    :aria-label="`Delay before the reply to ${rule.endpoint}, in milliseconds`"
+                  />
                   <span>ms</span>
                 </label>
-                <button class="clear-btn" title="Remove rule" @click="removeMockRule(rule.id)">
-                  <Trash2 :size="11" />
+                <button
+                  type="button"
+                  class="clear-btn"
+                  title="Remove this test reply"
+                  :aria-label="`Remove the test reply for ${rule.endpoint}`"
+                  @click="removeMockRule(rule.id)"
+                >
+                  <Trash2 :size="11" aria-hidden="true" />
                 </button>
               </div>
-              <textarea v-model="rule.responseJson" class="mock-json" rows="3" spellcheck="false"></textarea>
+              <textarea
+                v-model="rule.responseJson"
+                class="mock-json"
+                rows="3"
+                spellcheck="false"
+                :aria-label="`Reply to ${rule.endpoint}, as JSON`"
+                :aria-invalid="isValidJson(rule.responseJson) ? undefined : 'true'"
+              ></textarea>
+              <p v-if="!isValidJson(rule.responseJson)" class="send-error">
+                This reply is not valid JSON, so the interface cannot read it. Check for a missing comma, quote or bracket.
+              </p>
             </div>
           </div>
         </template>
+
+        <p class="status-line" role="status">{{ statusLine }}</p>
       </aside>
     </div>
   </div>
@@ -694,6 +851,28 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
 }
 .title { font-size: 12px; color: var(--text); white-space: nowrap; }
 .mono { font-family: var(--mono); }
+
+/* One clear keyboard focus ring for everything in the preview. */
+.nui-sandbox button:focus-visible,
+.nui-sandbox input:focus-visible,
+.nui-sandbox textarea:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+.nui-sandbox .cb-list button:focus-visible,
+.nui-sandbox .cb-list input:focus-visible,
+.nui-sandbox .cb-list textarea:focus-visible { outline-offset: -2px; }
+
+.stage-note {
+  margin: 0;
+  padding: 6px 12px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-bottom: 1px solid var(--warn-line);
+  overflow-wrap: anywhere;
+}
 .muted { color: var(--muted); font-size: 10.5px; }
 .ok { color: var(--ok); }
 .spacer { flex: 1; }
@@ -717,7 +896,13 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
   font-size: 11px;
   cursor: pointer;
 }
-.seg button.active { background: var(--acc-soft); color: var(--acc); font-weight: 600; }
+/* The chosen option is bold and underlined as well as coloured. */
+.seg button.active {
+  background: var(--acc-soft);
+  color: var(--acc);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 var(--acc);
+}
 .tool-btn {
   display: inline-flex;
   align-items: center;
@@ -732,7 +917,13 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
   white-space: nowrap;
 }
 .tool-btn:hover { border-color: var(--acc-border); }
-.tool-btn.active { background: var(--acc-soft); border-color: var(--acc-border); color: var(--acc); }
+.tool-btn.active {
+  background: var(--acc-soft);
+  border-color: var(--acc-border);
+  color: var(--acc);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 var(--acc);
+}
 .tool-btn.acc { background: var(--acc); border-color: var(--acc); color: var(--on-acc); font-weight: 600; }
 
 .nui-body {
@@ -808,7 +999,8 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
 .insp-tabs button.active {
   background: var(--surface);
   color: var(--text);
-  box-shadow: var(--hairline);
+  font-weight: 600;
+  box-shadow: var(--hairline), inset 0 -2px 0 var(--acc);
 }
 .tab-pill {
   font-family: var(--mono);
@@ -850,8 +1042,13 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
   font-family: var(--mono);
   font-size: 11px;
   padding: 8px;
-  outline: none;
 }
+.json-area[aria-invalid='true'],
+.mock-json[aria-invalid='true'] { border-color: var(--err); }
+.send-error { margin: 0; font-size: 11px; line-height: 1.45; color: var(--err); overflow-wrap: anywhere; }
+.status-line { margin: 0; min-height: 0; font-size: 11px; color: var(--muted); }
+/* Kept in the page while empty, so screen readers announce the next message. */
+.status-line:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .btn-primary {
   display: inline-flex;
   justify-content: center;
@@ -886,7 +1083,6 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
   background: var(--code);
   color: var(--text);
   font-size: 11.5px;
-  outline: none;
 }
 .add-mock-btn {
   display: inline-flex;
@@ -922,6 +1118,17 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
 .cb-row.clickable { cursor: pointer; }
 .cb-row.selected { border-color: var(--acc-border); background: var(--surface); }
 .cb-top { display: flex; align-items: center; gap: 5px; }
+/* The top line of an activity row. It is a button when there is a reply to show or hide. */
+.cb-toggle {
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+button.cb-toggle { cursor: pointer; border-radius: 4px; }
 .dir-pill {
   display: inline-flex;
   align-items: center;
@@ -1037,6 +1244,5 @@ onBeforeUnmount(() => window.removeEventListener('message', onWindowMessage));
   color: var(--text);
   font-family: var(--mono);
   font-size: 10.5px;
-  outline: none;
 }
 </style>

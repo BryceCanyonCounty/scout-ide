@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   LayoutDashboard,
   MapPin,
@@ -21,7 +21,7 @@ import {
   Save,
 } from 'lucide-vue-next';
 import { flowStudioState } from '@/components/flow/flowModel';
-import type { ResourceInfo } from '@/composables/useBackend';
+import { backend, friendlyError, type ResourceInfo } from '@/composables/useBackend';
 import {
   RESOURCE_PARTS,
   partCounts,
@@ -44,8 +44,16 @@ const props = defineProps<{
   part: ResourcePartId;
   viewMode: StudioViewMode;
   resources: ResourceInfo[];
+  resourceFiles?: Array<{ name: string; path: string; relPath: string; context: string }>;
+  diskRevision?: number;
   workspaceRoot: string | null;
   saving?: boolean;
+  /**
+   * Asked before "New" throws away the parts on screen to start another draft. Return false
+   * (or a promise of false) to stay on the current resource. Picking an existing resource
+   * goes through the `bind` event instead, so the parent decides there.
+   */
+  confirmDiscard?: () => boolean | Promise<boolean>;
 }>();
 
 const emit = defineEmits<{
@@ -53,23 +61,39 @@ const emit = defineEmits<{
   (e: 'update:viewMode', v: StudioViewMode): void;
   (e: 'ask-scout', part: ResourcePartId): void;
   (e: 'open-files', files: Array<{ path: string; name: string; content: string; context: string }>): void;
+  (e: 'open-disk-file', path: string): void;
+  (e: 'save-disk-file', payload: { path: string; content: string }): void;
+  (e: 'load-server-map'): void;
   (e: 'bind', resource: ResourceInfo): void;
   (e: 'save'): void;
 }>();
 
 const menuOpen = ref(false);
 const draftName = ref('');
+const draftError = ref<string | null>(null);
+const switchBtn = ref<HTMLButtonElement | null>(null);
+const menuEl = ref<HTMLElement | null>(null);
 
-function createDraft() {
+async function createDraft() {
   const name = draftName.value.trim();
   if (!name) return;
-  draftName.value = '';
-  menuOpen.value = false;
+  draftError.value = null;
   try {
+    if (props.confirmDiscard && !(await props.confirmDiscard())) return;
     startDraftResource(name);
+    draftName.value = '';
+    closeMenu(true);
   } catch (err) {
+    // The menu stays open with the name still in the box, so the user can try again.
     console.error('[Resource Studio] could not start draft', err);
+    draftError.value = `Could not start ${name}. ${friendlyError(err)}`;
+    menuOpen.value = true;
   }
+}
+
+function pickResource(r: ResourceInfo) {
+  closeMenu(true);
+  emit('bind', r);
 }
 
 function renameDraft(ev: Event) {
@@ -87,7 +111,7 @@ function shortPath(p: string): string {
 
 const statusLabel = computed(() => {
   if (!resourcePath.value) return 'Draft';
-  if (!lastSavedAt.value) return resourceIsExisting.value ? 'Linked' : 'Not saved';
+  if (!lastSavedAt.value) return resourceIsExisting.value ? 'Existing resource' : 'Not saved';
   return hasUnsavedChanges.value ? 'Unsaved changes' : 'Saved';
 });
 const statusTone = computed(() => {
@@ -98,23 +122,53 @@ const statusTone = computed(() => {
 const statusTitle = computed(() =>
   resourcePath.value
     ? resourceIsExisting.value
-      ? 'Editing an existing resource. Studio parts are saved into its scout/ folder so your hand-written files are never overwritten.'
-      : 'Saved as a full resource folder in your workspace.'
-    : 'This resource only exists in Scout IDE so far. Click "Save to Workspace" to create the folder.'
+      ? 'You are editing a resource that was already in your folder. What you build here is saved in its scout/ folder, so the files you wrote yourself are left alone.'
+      : 'Saved as its own resource folder inside your server folder.'
+    : 'This resource only exists in Scout IDE so far. Click "Save to Folder" to create it in your server folder.'
 );
 const saveTitle = computed(() =>
   resourcePath.value
     ? resourceIsExisting.value
-      ? `Write generated parts to ${shortPath(resourcePath.value)}/scout/ (never overwrites your own files)`
-      : `Write files to ${shortPath(resourcePath.value)}`
-    : 'Create this resource folder in your workspace'
+      ? `Save what you built here to ${shortPath(resourcePath.value)}/scout/. The files you wrote yourself are left alone.`
+      : `Save the files to ${shortPath(resourcePath.value)}`
+    : 'Create this resource in your server folder'
 );
 
-function closeMenu() {
+/** Closes the resource picker. Pass true to hand the keyboard back to the button that opened it. */
+function closeMenu(returnFocus = false) {
+  if (!menuOpen.value) return;
   menuOpen.value = false;
+  draftError.value = null;
+  if (returnFocus) switchBtn.value?.focus();
 }
-onMounted(() => window.addEventListener('click', closeMenu));
-onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
+function onWindowClick() {
+  closeMenu();
+}
+onMounted(() => window.addEventListener('click', onWindowClick));
+onBeforeUnmount(() => window.removeEventListener('click', onWindowClick));
+
+// Opening the picker moves the keyboard into it: onto the current resource, or the first thing in it.
+watch(menuOpen, async (open) => {
+  if (!open) return;
+  await nextTick();
+  const start =
+    menuEl.value?.querySelector<HTMLElement>('.res-item.current') ??
+    menuEl.value?.querySelector<HTMLElement>('button, input');
+  start?.focus();
+});
+
+function onMenuKeydown(ev: KeyboardEvent) {
+  if (ev.key !== 'Escape' || !menuOpen.value) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  closeMenu(true);
+}
+
+/** Leaving the picker with Tab closes it, so it never stays open behind the keyboard. */
+function onAnchorFocusOut(ev: FocusEvent) {
+  const next = ev.relatedTarget as Node | null;
+  if (next && !(ev.currentTarget as HTMLElement).contains(next)) closeMenu();
+}
 
 const ICONS: Record<ResourcePartId, unknown> = {
   overview: LayoutDashboard,
@@ -128,28 +182,118 @@ const ICONS: Record<ResourcePartId, unknown> = {
 
 const activeDef = computed(() => RESOURCE_PARTS.find((p) => p.id === props.part) ?? RESOURCE_PARTS[0]);
 // Overview / Prompts / Assets already render their own code previews inline — Split/Code add nothing there.
-const supportsCodeView = computed(() => !['overview', 'prompts', 'assets'].includes(props.part));
+const hasRealDiskFiles = computed(() => Boolean(resourceIsExisting.value && props.resourceFiles?.length));
+const supportsCodeView = computed(
+  () => hasRealDiskFiles.value || !['overview', 'prompts', 'assets'].includes(props.part)
+);
 const effectiveView = computed<StudioViewMode>(() => (supportsCodeView.value ? props.viewMode : 'visual'));
 const code = computed(() => partCode(props.part));
 const codeLines = computed(() => code.value.code.split('\n'));
 const copied = ref(false);
+
+// Real editable file backing the Studio Split / Code pane when working on an existing resource
+const activeDiskFilePath = ref<string>('');
+const activeDiskContent = ref<string>('');
+const activeDiskSavedContent = ref<string>('');
+const diskFileDirty = computed(() => activeDiskContent.value !== activeDiskSavedContent.value);
+
+function pickBestDiskFileForPart(partId: ResourcePartId): string {
+  const list = props.resourceFiles ?? [];
+  if (!list.length) return '';
+  if (partId === 'overview') {
+    return list.find((f) => f.relPath.toLowerCase() === 'fxmanifest.lua')?.path ?? list[0].path;
+  }
+  if (partId === 'interface') {
+    return list.find((f) => f.relPath.toLowerCase().endsWith('.html'))?.path ?? list[0].path;
+  }
+  if (partId === 'database') {
+    return (
+      list.find((f) => f.relPath.toLowerCase().endsWith('.sql'))?.path ??
+      list.find((f) => f.relPath.toLowerCase().startsWith('server/'))?.path ??
+      list[0].path
+    );
+  }
+  return (
+    list.find((f) => f.relPath.toLowerCase().startsWith('client/') && f.relPath.toLowerCase().endsWith('.lua'))?.path ??
+    list.find((f) => f.relPath.toLowerCase().endsWith('.lua') && f.relPath.toLowerCase() !== 'fxmanifest.lua')?.path ??
+    list[0].path
+  );
+}
+
+async function loadDiskFileIntoPane(path: string) {
+  if (!path) {
+    activeDiskContent.value = '';
+    activeDiskSavedContent.value = '';
+    return;
+  }
+  try {
+    const text = await backend.readFile(path);
+    activeDiskContent.value = text;
+    activeDiskSavedContent.value = text;
+  } catch {
+    activeDiskContent.value = '';
+    activeDiskSavedContent.value = '';
+  }
+}
+
+function saveActiveDiskFile() {
+  if (!activeDiskFilePath.value) return;
+  emit('save-disk-file', { path: activeDiskFilePath.value, content: activeDiskContent.value });
+  activeDiskSavedContent.value = activeDiskContent.value;
+}
+
+watch(
+  [() => props.resourceFiles, () => props.part],
+  ([files, partId]) => {
+    if (!files?.length) {
+      activeDiskFilePath.value = '';
+      return;
+    }
+    const stillValid = files.some((f) => f.path === activeDiskFilePath.value);
+    const nextPath = stillValid && diskFileDirty.value ? activeDiskFilePath.value : pickBestDiskFileForPart(partId);
+    if (nextPath !== activeDiskFilePath.value) {
+      activeDiskFilePath.value = nextPath;
+      void loadDiskFileIntoPane(nextPath);
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => props.diskRevision,
+  () => {
+    if (activeDiskFilePath.value && !diskFileDirty.value) {
+      void loadDiskFileIntoPane(activeDiskFilePath.value);
+    }
+  }
+);
 
 const fileCount = computed(() => {
   const f = assembledFiles.value;
   return [f.fxmanifest, f.configLua, f.clientLua, f.serverLua, f.sql, f.html].filter((s) => s && !s.startsWith('-- No SQL') && !s.startsWith('<!-- Visual NUI disabled')).length;
 });
 
+const copyFailed = ref(false);
+
 async function copyCode() {
   try {
     await navigator.clipboard.writeText(code.value.code);
+    copyFailed.value = false;
     copied.value = true;
     window.setTimeout(() => (copied.value = false), 1200);
   } catch {
-    // ignore
+    copyFailed.value = true;
+    window.setTimeout(() => (copyFailed.value = false), 2400);
   }
 }
 
 function openAsFiles() {
+  if (resourceIsExisting.value && props.resourceFiles?.length) {
+    for (const rf of props.resourceFiles.slice(0, 4)) {
+      emit('open-disk-file', rf.path);
+    }
+    return;
+  }
   const f = assembledFiles.value;
   emit('open-files', [
     { path: `${f.res}/fxmanifest.lua`, name: 'fxmanifest.lua', content: f.fxmanifest, context: 'manifest' },
@@ -165,40 +309,58 @@ function openAsFiles() {
     <!-- Resource identity + approach switcher (one resource, three ways to build it) -->
     <header class="st-head">
       <div class="st-id">
-        <div class="res-anchor" @click.stop>
-          <button class="res-switch" :class="{ open: menuOpen }" title="Switch which resource you're editing" @click="menuOpen = !menuOpen">
-            <span class="res-ico"><Package :size="16" /></span>
+        <div class="res-anchor" @click.stop @keydown="onMenuKeydown" @focusout="onAnchorFocusOut">
+          <button
+            ref="switchBtn"
+            type="button"
+            class="res-switch"
+            :class="{ open: menuOpen }"
+            title="Choose which resource you are editing"
+            aria-haspopup="dialog"
+            :aria-expanded="menuOpen"
+            @click="menuOpen = !menuOpen"
+          >
+            <span class="res-ico"><Package :size="16" aria-hidden="true" /></span>
             <span class="res-text">
               <strong class="res-name">{{ resourceName || 'untitled_resource' }}</strong>
-              <small class="res-path">{{ resourcePath ? shortPath(resourcePath) : 'Draft — not saved to disk yet' }}</small>
+              <small class="res-path">{{ resourcePath ? shortPath(resourcePath) : 'Not saved yet' }}</small>
             </span>
-            <ChevronDown :size="14" class="res-chev" />
+            <ChevronDown :size="14" class="res-chev" aria-hidden="true" />
           </button>
           <Transition name="res-pop">
-            <div v-if="menuOpen" class="res-menu">
-              <div class="res-sec">Edit a resource in this workspace</div>
-              <div v-if="!workspaceRoot" class="res-empty">Open a workspace folder to edit your existing resources.</div>
-              <div v-else-if="!resources.length" class="res-empty">No resources (fxmanifest.lua) found in this workspace yet.</div>
+            <div v-if="menuOpen" ref="menuEl" class="res-menu" role="dialog" aria-label="Choose a resource">
+              <div class="res-sec">Edit a resource in this folder</div>
+              <div v-if="!workspaceRoot" class="res-empty">Open your server folder to edit the resources in it.</div>
+              <div v-else-if="!resources.length" class="res-empty">No resources in this folder yet.</div>
               <div v-else class="res-list">
                 <button
                   v-for="r in resources"
                   :key="r.path"
+                  type="button"
                   class="res-item"
                   :class="{ current: r.path === resourcePath }"
                   :title="r.path"
-                  @click="menuOpen = false; emit('bind', r)"
+                  :aria-current="r.path === resourcePath ? 'true' : undefined"
+                  @click="pickResource(r)"
                 >
-                  <Package :size="13" />
+                  <Package :size="13" aria-hidden="true" />
                   <span class="res-item-name">{{ r.name }}</span>
-                  <span class="res-item-cat">{{ r.category || 'root' }}</span>
-                  <Check v-if="r.path === resourcePath" :size="13" class="res-check" />
+                  <span v-if="r.category" class="res-item-cat">{{ r.category }}</span>
+                  <Check v-if="r.path === resourcePath" :size="13" class="res-check" aria-hidden="true" />
                 </button>
               </div>
               <div class="res-sec">Or start something new</div>
               <form class="res-new" @submit.prevent="createDraft">
-                <input v-model="draftName" placeholder="new_resource_name" spellcheck="false" />
-                <button type="submit" :disabled="!draftName.trim()"><Plus :size="13" /> New</button>
+                <input
+                  v-model="draftName"
+                  aria-label="Name for the new resource"
+                  placeholder="new_resource_name"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+                <button type="submit" :disabled="!draftName.trim()"><Plus :size="13" aria-hidden="true" /> New</button>
               </form>
+              <p v-if="draftError" class="res-error" role="alert">{{ draftError }}</p>
               <template v-if="!resourceIsExisting">
                 <div class="res-sec">Rename this draft</div>
                 <input
@@ -207,7 +369,7 @@ function openAsFiles() {
                   spellcheck="false"
                   aria-label="Resource name"
                   @input="renameDraft"
-                  @keydown.enter="menuOpen = false"
+                  @keydown.enter="closeMenu(true)"
                 />
               </template>
             </div>
@@ -215,57 +377,88 @@ function openAsFiles() {
         </div>
 
         <span class="res-status" :class="statusTone" :title="statusTitle">
-          <span class="dot"></span>{{ statusLabel }}
+          <span class="dot" aria-hidden="true"></span>{{ statusLabel }}
         </span>
 
-        <select v-model="framework" class="st-select" aria-label="Framework" title="Framework this resource targets">
+        <select v-model="framework" class="st-select" aria-label="Framework" title="Framework this resource is built for">
           <option value="feather">Feather</option>
           <option value="vorp">VORP</option>
           <option value="bcc">BCC</option>
           <option value="rsg">RSG</option>
           <option value="standalone">Standalone</option>
         </select>
-        <select v-model="flowStudioState.dbDriver" class="st-select" aria-label="Database driver" title="Database driver">
+        <select
+          v-model="flowStudioState.dbDriver"
+          class="st-select"
+          aria-label="Database library"
+          title="Database library this resource uses"
+        >
           <option value="oxmysql">oxmysql</option>
           <option value="feathersql">FeatherSQL</option>
         </select>
       </div>
 
-      <div v-if="supportsCodeView" class="st-approach" role="tablist" aria-label="How do you want to build?">
-        <button :class="{ active: effectiveView === 'visual' }" title="Build visually" @click="emit('update:viewMode', 'visual')">
-          <Eye :size="13" /> Visual
+      <div v-if="supportsCodeView" class="st-approach" role="group" aria-label="How do you want to build?">
+        <button
+          type="button"
+          :class="{ active: effectiveView === 'visual' }"
+          :aria-pressed="effectiveView === 'visual'"
+          title="Build visually"
+          @click="emit('update:viewMode', 'visual')"
+        >
+          <Eye :size="13" aria-hidden="true" /> Visual
         </button>
         <button
+          type="button"
           :class="{ active: effectiveView === 'split' }"
-          title="Visual and its live code, side by side"
+          :aria-pressed="effectiveView === 'split'"
+          title="The visual builder and its code, side by side"
           @click="emit('update:viewMode', 'split')"
         >
-          <Columns2 :size="13" /> Split
+          <Columns2 :size="13" aria-hidden="true" /> Split
         </button>
         <button
+          type="button"
           :class="{ active: effectiveView === 'code' }"
+          :aria-pressed="effectiveView === 'code'"
           title="See the exact code this part produces"
           @click="emit('update:viewMode', 'code')"
         >
-          <Code2 :size="13" /> Code
+          <Code2 :size="13" aria-hidden="true" /> Code
         </button>
       </div>
 
       <div class="st-actions">
-        <button class="st-btn ai" title="Ask Scout AI to work on this part" @click="emit('ask-scout', part)">
-          <Sparkles :size="13" /> Ask Scout
+        <button
+          v-if="part === 'map' && resources.length > 1"
+          type="button"
+          class="st-btn"
+          title="Plot blips and zones from every script in your open server"
+          @click="emit('load-server-map')"
+        >
+          <MapPin :size="13" aria-hidden="true" /> All Server Scripts
         </button>
-        <button class="st-btn" title="Open this resource's generated files in the editor to hand-code them" @click="openAsFiles">
-          <FileCode2 :size="13" /> Open Files
+        <button type="button" class="st-btn ai" title="Ask Scout to work on this part" @click="emit('ask-scout', part)">
+          <Sparkles :size="13" aria-hidden="true" /> Ask Scout
         </button>
         <button
+          type="button"
+          class="st-btn"
+          title="Open this resource's files in the editor to change them by hand"
+          @click="openAsFiles"
+        >
+          <FileCode2 :size="13" aria-hidden="true" /> Open Files
+        </button>
+        <button
+          type="button"
           class="st-btn save"
           :class="{ pending: hasUnsavedChanges }"
           :disabled="saving"
+          :aria-busy="saving"
           :title="saveTitle"
           @click="emit('save')"
         >
-          <Save :size="13" /> {{ saving ? 'Saving…' : resourcePath ? 'Save' : 'Save to Workspace' }}
+          <Save :size="13" aria-hidden="true" /> {{ saving ? 'Saving…' : resourcePath ? 'Save' : 'Save to Folder' }}
         </button>
       </div>
     </header>
@@ -277,12 +470,15 @@ function openAsFiles() {
         <button
           v-for="p in RESOURCE_PARTS"
           :key="p.id"
+          type="button"
           class="st-part"
           :class="{ active: part === p.id, dim: !partEnabled[p.id] }"
-          :title="`${p.hint} → ${p.compilesTo}`"
+          :title="`${p.label}: ${p.hint}. Saved to ${p.compilesTo}.`"
+          :aria-label="partCounts[p.id] !== null ? `${p.label}, ${partCounts[p.id]} added` : p.label"
+          :aria-current="part === p.id ? 'page' : undefined"
           @click="emit('update:part', p.id)"
         >
-          <component :is="ICONS[p.id]" :size="15" class="st-part-ico" />
+          <component :is="ICONS[p.id]" :size="15" class="st-part-ico" aria-hidden="true" />
           <span class="st-part-text">
             <strong>{{ p.label }}</strong>
             <small>{{ p.hint }}</small>
@@ -290,13 +486,31 @@ function openAsFiles() {
           <span v-if="partCounts[p.id] !== null" class="st-count">{{ partCounts[p.id] }}</span>
         </button>
 
+        <div v-if="resourceFiles?.length" class="st-files-sec">
+          <div class="st-parts-label">Files on disk <span>({{ resourceFiles.length }})</span></div>
+          <div class="st-files-list">
+            <button
+              v-for="rf in resourceFiles.slice(0, 14)"
+              :key="rf.path"
+              type="button"
+              class="st-file-row"
+              :title="`Open ${rf.relPath} in editor`"
+              @click="emit('open-disk-file', rf.path)"
+            >
+              <FileCode2 :size="12" aria-hidden="true" />
+              <span class="st-file-rel">{{ rf.relPath }}</span>
+              <span class="st-file-ctx">{{ rf.context.slice(0, 3).toUpperCase() }}</span>
+            </button>
+          </div>
+        </div>
+
         <div class="st-flow-note">
           <div class="st-note-row">
             <span class="st-note-k">{{ activeDef.label }} writes to</span>
             <span class="st-note-v">{{ activeDef.compilesTo }}</span>
           </div>
           <div class="st-note-foot">
-            <span class="dot"></span>{{ fileCount }} files, one resource. Build visually, ask Scout, or open the files — it's all the same project.
+            <span class="dot" aria-hidden="true"></span>{{ fileCount }} {{ fileCount === 1 ? 'file' : 'files' }}, one resource. Build visually, ask Scout, or open the files. It is all the same resource.
           </div>
         </div>
       </nav>
@@ -308,25 +522,62 @@ function openAsFiles() {
         </div>
       </section>
 
-      <!-- Live code pane: exactly what this part compiles to -->
+      <!-- Live code pane: edits the real file on disk for existing resources, or previews generated code for drafts -->
       <aside v-if="effectiveView !== 'visual'" class="st-code">
         <div class="st-code-head">
-          <FileCode2 :size="13" />
-          <span class="st-code-file">{{ code.file }}</span>
-          <span class="st-live"><span class="dot"></span>Live</span>
-          <button class="st-icon" :title="copied ? 'Copied' : 'Copy'" @click="copyCode">
-            <Check v-if="copied" :size="13" />
-            <Copy v-else :size="13" />
+          <FileCode2 :size="13" aria-hidden="true" />
+          <select
+            v-if="hasRealDiskFiles"
+            class="st-file-select"
+            :value="activeDiskFilePath"
+            aria-label="Select resource file to edit"
+            @change="activeDiskFilePath = ($event.target as HTMLSelectElement).value; loadDiskFileIntoPane(activeDiskFilePath)"
+          >
+            <option v-for="rf in resourceFiles" :key="rf.path" :value="rf.path">{{ rf.relPath }}</option>
+          </select>
+          <span v-else class="st-code-file">{{ code.file }}</span>
+          <span v-if="hasRealDiskFiles && diskFileDirty" class="st-dirty-dot" title="Unsaved edits — press Ctrl+S">Unsaved</span>
+          <span v-else class="st-live" title="Synced directly with your resource">
+            <span class="dot" aria-hidden="true"></span>Live
+          </span>
+          <button
+            v-if="hasRealDiskFiles && diskFileDirty"
+            type="button"
+            class="st-mini-save"
+            title="Save file to disk & live-reload (Ctrl+S)"
+            @click="saveActiveDiskFile"
+          >
+            Save
+          </button>
+          <span class="st-copy-note" role="status">{{ copied ? 'Copied' : copyFailed ? 'Could not copy' : '' }}</span>
+          <button
+            type="button"
+            class="st-icon"
+            :title="copied ? 'Copied' : 'Copy this code'"
+            aria-label="Copy this code"
+            @click="copyCode"
+          >
+            <Check v-if="copied" :size="13" aria-hidden="true" />
+            <Copy v-else :size="13" aria-hidden="true" />
           </button>
         </div>
-        <div class="st-code-body">
+        <div v-if="hasRealDiskFiles" class="st-code-body real-edit">
+          <textarea
+            v-model="activeDiskContent"
+            class="st-real-editor"
+            spellcheck="false"
+            aria-label="Edit resource file"
+            @keydown.ctrl.s.prevent.stop="saveActiveDiskFile"
+          ></textarea>
+        </div>
+        <div v-else class="st-code-body">
           <div class="st-gutter">
             <span v-for="(_, i) in codeLines" :key="i">{{ i + 1 }}</span>
           </div>
           <pre class="st-pre"><code>{{ code.code }}</code></pre>
         </div>
         <div class="st-code-foot">
-          {{ activeDef.label }} → {{ activeDef.compilesTo }}
+          {{ hasRealDiskFiles ? 'Editing real file on disk — Ctrl+S saves, syncs Visual & triggers Live Reload.' : `${activeDef.label} writes to ${activeDef.compilesTo}` }}
         </div>
       </aside>
     </div>
@@ -377,7 +628,6 @@ function openAsFiles() {
   font-family: var(--mono);
   font-size: 13px;
   font-weight: 600;
-  outline: none;
   transition: border-color 140ms var(--ease), background 140ms var(--ease);
 }
 .st-name:hover { background: var(--chip); }
@@ -506,7 +756,7 @@ function openAsFiles() {
   cursor: pointer;
 }
 .res-item:hover { background: var(--chip); }
-.res-item.current { background: var(--acc-soft); }
+.res-item.current { background: var(--acc-soft); font-weight: 600; }
 .res-item-name { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .res-item-cat { font-size: 10.5px; color: var(--muted); }
 .res-check { color: var(--acc); }
@@ -523,11 +773,38 @@ function openAsFiles() {
   color: var(--text);
   font-family: var(--mono);
   font-size: 12px;
-  outline: none;
 }
 .res-rename { width: calc(100% - 8px); margin: 0 4px 6px; }
 .res-new input:focus,
 .res-rename:focus { border-color: var(--acc-border); }
+.res-new input:focus-visible,
+.res-rename:focus-visible,
+.res-new button:focus-visible,
+.res-switch:focus-visible,
+.st-select:focus-visible,
+.st-approach button:focus-visible,
+.st-btn:focus-visible,
+.st-icon:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+.res-item:focus-visible,
+.st-part:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: -2px;
+}
+.res-error {
+  margin: 0 4px 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--err-bg);
+  border: 1px solid var(--err-line);
+  color: var(--err);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.st-copy-note { font-size: 10.5px; color: var(--muted); }
 .res-new button {
   display: inline-flex;
   align-items: center;
@@ -774,6 +1051,50 @@ function openAsFiles() {
   font-size: 11.5px;
 }
 .st-code-file { flex: 1; font-family: var(--mono); color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-file-select {
+  flex: 1;
+  min-width: 0;
+  background: var(--subtle);
+  border: 1px solid var(--line2);
+  border-radius: 5px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 2px 6px;
+}
+.st-dirty-dot {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--warn);
+}
+.st-mini-save {
+  border: 1px solid var(--ok-line);
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.st-code-body.real-edit {
+  padding: 0;
+  overflow: hidden;
+}
+.st-real-editor {
+  width: 100%;
+  height: 100%;
+  resize: none;
+  border: none;
+  outline: none;
+  background: var(--code);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  padding: 12px 14px;
+  tab-size: 4;
+}
 .st-live { display: inline-flex; align-items: center; font-size: 10.5px; color: var(--ok); }
 .st-icon {
   display: inline-flex;
@@ -806,6 +1127,57 @@ function openAsFiles() {
   user-select: none;
   background: var(--code);
 }
+.st-files-sec {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.st-files-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+.st-file-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text2);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.st-file-row:hover {
+  background: var(--chip);
+  color: var(--text);
+}
+.st-file-rel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.st-file-ctx {
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+  flex-shrink: 0;
+}
 .st-pre {
   margin: 0;
   padding: 10px 14px 10px 4px;
@@ -821,7 +1193,7 @@ function openAsFiles() {
 
 @media (max-width: 1180px) {
   .st-parts { width: 64px; }
-  .st-part-text, .st-count, .st-flow-note, .st-parts-label { display: none; }
+  .st-part-text, .st-count, .st-flow-note, .st-parts-label, .st-files-sec { display: none; }
   .st-part { justify-content: center; }
   .st-kicker { display: none; }
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { EditorState, StateEffect, StateField, Compartment, RangeSetBuilder } from '@codemirror/state';
+import { Annotation, EditorState, StateEffect, StateField, Compartment, RangeSetBuilder } from '@codemirror/state';
 import {
   EditorView,
   Decoration,
@@ -61,6 +61,7 @@ import { setDiagnostics, lintGutter, type Diagnostic as CmDiagnostic } from '@co
 import { tags as t } from '@lezer/highlight';
 import type { Diagnostic, RedLookupEntry, SymbolResolution } from '@/composables/useBackend';
 import { prefs } from '@/composables/usePreferences';
+import { getShortcutKeys } from '@/composables/useKeybindings';
 
 const props = withDefaults(
   defineProps<{
@@ -82,9 +83,23 @@ const emit = defineEmits<{
   (e: 'save'): void;
   (e: 'format'): void;
   (e: 'select-symbol', entry: RedLookupEntry): void;
-  (e: 'cursor-change', pos: { line: number; col: number; selectedLines: number; selectedChars: number; selectedText: string }): void;
+  (
+    e: 'cursor-change',
+    pos: {
+      line: number;
+      col: number;
+      selectedLines: number;
+      selectedChars: number;
+      selectedText: string;
+      /** Start and end of the main selection, as character offsets into the editor text. */
+      selectionFrom: number;
+      selectionTo: number;
+    }
+  ): void;
   (e: 'context-menu', payload: { x: number; y: number; selectedText: string }): void;
   (e: 'accept-ghost'): void;
+  /** The suggestion on screen went away because the text or the cursor changed. The parent should clear `ghostText`. */
+  (e: 'dismiss-ghost'): void;
   (e: 'trigger-fim'): void;
   (e: 'goto-definition', payload: { token: string; lineText: string }): void;
 }>();
@@ -98,8 +113,39 @@ const wrapCompartment = new Compartment();
 const setSymbolMapEffect = StateEffect.define<Map<string, RedLookupEntry | null>>();
 const setGhostEffect = StateEffect.define<string | null>();
 const setDiagLinesEffect = StateEffect.define<Array<{ line: number; severity: 'error' | 'warning' | 'info' }>>();
+/** Marks the one transaction that inserts an accepted suggestion, so it is not reported as a dismissal. */
+const ghostAccepted = Annotation.define<boolean>();
 
-// Inline Ghost Text Widget (for Phase 3 local 1.5B SLM FIM / Next-Edit Prediction!)
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICON_CHECK = ['M20 6 9 17l-5-5'];
+const ICON_ALERT = [
+  'm21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3',
+  'M12 9v4',
+  'M12 17h.01',
+];
+
+/** A small line icon made from fixed path data (no HTML strings). */
+function lineIcon(paths: string[], size = 10): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2.6');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.style.flexShrink = '0';
+  for (const d of paths) {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', d);
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
+// Inline suggestion shown in faint text after the cursor
 class GhostTextWidget extends WidgetType {
   constructor(readonly text: string) {
     super();
@@ -122,43 +168,65 @@ class ScoutSymbolWidget extends WidgetType {
   constructor(
     readonly token: string,
     readonly entry: RedLookupEntry | null,
+    /** Part of equality, so the pill is redrawn when the name style preference changes. */
+    readonly nativeCase: string,
     readonly onSelect: (entry: RedLookupEntry) => void
   ) {
     super();
   }
 
   eq(other: ScoutSymbolWidget) {
-    return this.token === other.token && this.entry?.id === other.entry?.id;
+    return (
+      this.token === other.token &&
+      this.entry?.id === other.entry?.id &&
+      this.nativeCase === other.nativeCase
+    );
   }
 
-  toDOM() {
+  toDOM(edView: EditorView) {
     const span = document.createElement('span');
     if (!this.entry) {
       span.className = 'cm-scout-pill cm-scout-pill--unknown';
-      span.textContent = '⚠ unverified hash';
-      span.title = `${this.token} not found in RedLookup RDR3/CFX DB`;
+      span.append(lineIcon(ICON_ALERT), 'Hash not found');
+      span.title = 'This hash is not in RedLookup. Check for a typo.';
       return span;
     }
 
     const e = this.entry;
+    let shownName = e.name;
     if (e.kind === 'native') {
       span.className = 'cm-scout-pill cm-scout-pill--native';
-      const label = prefs.nativeCase === 'pascal' && e.camel_name ? e.camel_name : e.name;
-      span.textContent = `✓ ${label}`;
-      span.title = `${e.namespace ?? 'RDR3'} · ${e.apiset ?? 'client'} · ${e.hash_hex}`;
+      shownName = this.nativeCase === 'pascal' && e.camel_name ? e.camel_name : e.name;
+      span.append(lineIcon(ICON_CHECK), shownName);
+      span.title = `${e.namespace ?? 'RDR3'} · ${e.apiset ?? 'client'} · ${e.hash_hex}. Click for details.`;
     } else if (e.kind === 'control') {
       span.className = 'cm-scout-pill cm-scout-pill--control';
       span.textContent = `[${e.key_hint ?? '?'}] ${e.name}`;
-      span.title = `${e.name} (${e.hash_hex})`;
+      span.title = `${e.name} (${e.hash_hex}). Click for details.`;
     } else {
       span.className = 'cm-scout-pill cm-scout-pill--asset';
       span.textContent = `${e.kind}: ${e.hash_hex}`;
-      span.title = `${e.kind} · ${e.name} · ${e.hash_hex}`;
+      span.title = `${e.kind} · ${e.name} · ${e.hash_hex}. Click for details.`;
     }
 
+    // The pill acts as a button: reachable with Tab, opened with Enter or Space.
+    span.setAttribute('role', 'button');
+    span.tabIndex = 0;
+    span.setAttribute('aria-label', `Show details for ${shownName}`);
     span.addEventListener('mousedown', (ev) => {
       ev.preventDefault();
       this.onSelect(e);
+    });
+    span.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.onSelect(e);
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        edView.focus();
+      }
     });
     return span;
   }
@@ -210,7 +278,7 @@ function buildInlineDecorations(
       item.pos,
       item.pos,
       Decoration.widget({
-        widget: new ScoutSymbolWidget(item.token, item.entry, onSelect),
+        widget: new ScoutSymbolWidget(item.token, item.entry, prefs.nativeCase, onSelect),
         side: 1,
       })
     );
@@ -218,33 +286,33 @@ function buildInlineDecorations(
   return builder.finish();
 }
 
-// Built-in instant RedM/Cfx Lua autocomplete suggestions
+// Built-in RedM autocomplete. The note beside each entry says what it does, in plain words.
 const REDM_COMPLETIONS = [
-  { label: 'CreateThread', type: 'function', info: 'Cfx.re async coroutine thread' },
-  { label: 'Wait', type: 'function', info: 'Yield thread for ms milliseconds' },
-  { label: 'RegisterNetEvent', type: 'function', info: 'Register networked Cfx event' },
-  { label: 'AddEventHandler', type: 'function', info: 'Attach local/net event listener' },
-  { label: 'TriggerServerEvent', type: 'function', info: 'Client -> Server network event' },
-  { label: 'TriggerClientEvent', type: 'function', info: 'Server -> Client network event' },
-  { label: 'Citizen.InvokeNative', type: 'function', info: 'Invoke RDR3 native by 64-bit hex hash' },
-  { label: 'GetCurrentResourceName', type: 'function', info: 'Current resource folder name' },
-  { label: 'PlayerPedId', type: 'function', info: 'Local player Ped handle' },
-  { label: 'GetEntityCoords', type: 'function', info: 'Returns vector3 world coordinates' },
-  { label: 'UiPromptRegisterBegin', type: 'function', info: 'Begin RDR3 native UI prompt' },
-  { label: 'UiPromptSetControlAction', type: 'function', info: 'Bind control hash to prompt' },
-  { label: 'UiPromptSetText', type: 'function', info: 'Set prompt label via CreateVarString' },
-  { label: 'UiPromptSetHoldMode', type: 'function', info: 'Enable hold-to-confirm prompt' },
-  { label: 'UiPromptRegisterEnd', type: 'function', info: 'Finalize UI prompt registration' },
-  { label: 'UiPromptDelete', type: 'function', info: 'Clean up UI prompt on onResourceStop' },
-  { label: 'SendNUIMessage', type: 'function', info: 'Send JSON message to ui_page NUI' },
-  { label: 'RegisterNUICallback', type: 'function', info: 'Handle fetch() callback from NUI' },
-  { label: 'SetNuiFocus', type: 'function', info: 'Toggle NUI mouse & keyboard focus' },
-  { label: 'MySQL.prepare.await', type: 'function', info: 'oxmysql cached prepared statement' },
-  { label: "exports['feather-core']:RequireSession(src)", type: 'keyword', info: 'Feather Framework session contract' },
-  { label: 'exports.vorp_core:GetCore()', type: 'keyword', info: 'Modern VORP Core export' },
-  { label: "exports['bcc-utils'].initiate()", type: 'keyword', info: 'BCC Utils API (Prompts/Blips/RPC)' },
-  { label: "exports['rsg-core']:GetCoreObject()", type: 'keyword', info: 'RSG-Core framework object' },
-  { label: "exports['redem_roleplay']:RedEM()", type: 'keyword', info: 'RedEM:RP 2023 Reboot core' },
+  { label: 'CreateThread', type: 'function', info: 'Starts a loop or task that runs alongside the rest of your script' },
+  { label: 'Wait', type: 'function', info: 'Pauses this loop for a number of milliseconds' },
+  { label: 'RegisterNetEvent', type: 'function', info: 'Lets an event be sent between the client and the server' },
+  { label: 'AddEventHandler', type: 'function', info: 'Runs your function when an event happens' },
+  { label: 'TriggerServerEvent', type: 'function', info: 'Sends an event from the client to the server' },
+  { label: 'TriggerClientEvent', type: 'function', info: 'Sends an event from the server to a player' },
+  { label: 'Citizen.InvokeNative', type: 'function', info: 'Calls a game native by its hash' },
+  { label: 'GetCurrentResourceName', type: 'function', info: 'The name of the resource this script is in' },
+  { label: 'PlayerPedId', type: 'function', info: "The local player's character" },
+  { label: 'GetEntityCoords', type: 'function', info: 'Where something is in the world, as a vector3' },
+  { label: 'UiPromptRegisterBegin', type: 'function', info: 'Starts setting up an on-screen prompt' },
+  { label: 'UiPromptSetControlAction', type: 'function', info: 'Sets which key the prompt uses' },
+  { label: 'UiPromptSetText', type: 'function', info: 'Sets the prompt text (pass a CreateVarString value)' },
+  { label: 'UiPromptSetHoldMode', type: 'function', info: 'Makes the player hold the key to confirm' },
+  { label: 'UiPromptRegisterEnd', type: 'function', info: 'Finishes setting up the prompt' },
+  { label: 'UiPromptDelete', type: 'function', info: 'Removes the prompt. Call it when your resource stops' },
+  { label: 'SendNUIMessage', type: 'function', info: "Sends data to your resource's interface page" },
+  { label: 'RegisterNUICallback', type: 'function', info: 'Runs your function when the interface page sends something back' },
+  { label: 'SetNuiFocus', type: 'function', info: 'Gives the mouse and keyboard to the interface, or takes them back' },
+  { label: 'MySQL.prepare.await', type: 'function', info: 'Runs a database query with oxmysql and waits for the result' },
+  { label: "exports['feather-core']:RequireSession(src)", type: 'keyword', info: "Feather Framework: the player's session" },
+  { label: 'exports.vorp_core:GetCore()', type: 'keyword', info: 'VORP Core: the current way to get the core' },
+  { label: "exports['bcc-utils'].initiate()", type: 'keyword', info: 'BCC Utils: helpers for prompts, blips and more' },
+  { label: "exports['rsg-core']:GetCoreObject()", type: 'keyword', info: 'RSG Core: gets the core object' },
+  { label: "exports['redem_roleplay']:RedEM()", type: 'keyword', info: 'RedEM:RP: gets the core' },
 ];
 
 function redmCompletionSource(context: CompletionContext) {
@@ -360,7 +428,15 @@ const scoutEditorTheme = EditorView.theme({
     padding: '4px 8px',
     fontFamily: 'var(--mono)',
     fontSize: '12px',
-    outline: 'none',
+  },
+  // Visible keyboard focus for the find panel and the clickable pills in the code
+  '.cm-textfield:focus-visible, .cm-button:focus-visible, .cm-search input:focus-visible': {
+    outline: '2px solid var(--acc)',
+    outlineOffset: '1px',
+  },
+  '.cm-scout-pill:focus-visible': {
+    outline: '2px solid var(--acc)',
+    outlineOffset: '1px',
   },
   '.cm-button': {
     backgroundImage: 'none',
@@ -488,6 +564,11 @@ const ghostDecorationField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
+/** True while a suggestion is actually drawn in the editor (not just held by the parent). */
+function ghostIsShown(state: EditorState): boolean {
+  return state.field(ghostDecorationField, false)?.size ? true : false;
+}
+
 const diagLineDecorationsField = StateField.define<DecorationSet>({
   create() {
     return Decoration.none;
@@ -540,13 +621,27 @@ const redmHoverTooltip = hoverTooltip(
         dom.className = 'cm-redm-hover';
 
         if (!entry) {
-          dom.innerHTML = `
-            <div class="rh-top">
-              <span class="rh-kind rh-err">UNVERIFIED HASH</span>
-              <code class="rh-hash">${word}</code>
-            </div>
-            <p class="rh-desc">Not found in the local RedLookup RDR3/Cfx.re database. Press <strong>Ctrl+K</strong> to find a verified native hash.</p>
-          `;
+          // Built from nodes with textContent: nothing from the file is ever parsed as HTML.
+          const top = document.createElement('div');
+          top.className = 'rh-top';
+          const kind = document.createElement('span');
+          kind.className = 'rh-kind rh-err';
+          kind.textContent = 'Hash not found';
+          const hash = document.createElement('code');
+          hash.className = 'rh-hash';
+          hash.textContent = word;
+          top.append(kind, hash);
+
+          const desc = document.createElement('p');
+          desc.className = 'rh-desc';
+          const keys = document.createElement('strong');
+          keys.textContent = getShortcutKeys('redlookup') || 'Ctrl+K';
+          desc.append(
+            'This hash is not in RedLookup. Check for a typo, or press ',
+            keys,
+            ' to search for the right one.'
+          );
+          dom.append(top, desc);
           return { dom };
         }
 
@@ -626,22 +721,28 @@ const redmHoverTooltip = hoverTooltip(
         const actions = document.createElement('div');
         actions.className = 'rh-actions';
 
+        // mousedown is cancelled so the editor keeps its cursor; click does the work, so the
+        // buttons also answer to Enter and Space.
         const inspectBtn = document.createElement('button');
+        inspectBtn.type = 'button';
         inspectBtn.className = 'rh-btn rh-btn-acc';
-        inspectBtn.textContent = 'Inspect in RedLookup';
-        inspectBtn.addEventListener('mousedown', (ev) => {
-          ev.preventDefault();
-          emit('select-symbol', entry);
-        });
+        inspectBtn.textContent = 'See Details';
+        inspectBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+        inspectBtn.addEventListener('click', () => emit('select-symbol', entry));
         actions.appendChild(inspectBtn);
 
         const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
         copyBtn.className = 'rh-btn';
         copyBtn.textContent = 'Copy Hash';
-        copyBtn.addEventListener('mousedown', (ev) => {
-          ev.preventDefault();
-          navigator.clipboard?.writeText(entry.hash_hex);
-          copyBtn.textContent = 'Copied ✓';
+        copyBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+        copyBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(entry.hash_hex);
+            copyBtn.textContent = 'Copied';
+          } catch {
+            copyBtn.textContent = 'Could not copy';
+          }
           window.setTimeout(() => (copyBtn.textContent = 'Copy Hash'), 1200);
         });
         actions.appendChild(copyBtn);
@@ -731,8 +832,12 @@ onMounted(() => {
       ghostDecorationField,
       redmHoverTooltip,
       keymap.of([
+        // Save and Tidy code are handled here and must not also reach the window-level shortcut
+        // handler, which would run them a second time. `stopPropagation` makes CodeMirror call
+        // event.stopPropagation() once the command has run.
         {
           key: 'Shift-Alt-f',
+          stopPropagation: true,
           run: () => {
             emit('format');
             return true;
@@ -740,6 +845,7 @@ onMounted(() => {
         },
         {
           key: 'Shift-Alt-F',
+          stopPropagation: true,
           run: () => {
             emit('format');
             return true;
@@ -753,9 +859,10 @@ onMounted(() => {
           },
         },
         {
+          // Only swallow Escape while a suggestion is really on screen.
           key: 'Escape',
           run: (v) => {
-            if (props.ghostText) {
+            if (props.ghostText && ghostIsShown(v.state)) {
               v.dispatch({ effects: setGhostEffect.of(null) });
               emit('accept-ghost');
               return true;
@@ -764,14 +871,18 @@ onMounted(() => {
           },
         },
         {
+          // Tab accepts a suggestion only while it is really on screen; otherwise it indents.
           key: 'Tab',
           run: (v) => {
-            if (props.ghostText) {
+            const ghost = props.ghostText;
+            if (ghost && ghostIsShown(v.state)) {
               const sel = v.state.selection.main;
               v.dispatch({
-                changes: { from: sel.from, to: sel.to, insert: props.ghostText },
-                selection: { anchor: sel.from + props.ghostText.length },
+                changes: { from: sel.from, to: sel.to, insert: ghost },
+                selection: { anchor: sel.from + ghost.length },
                 effects: setGhostEffect.of(null),
+                annotations: ghostAccepted.of(true),
+                userEvent: 'input.complete',
               });
               emit('accept-ghost');
               return true;
@@ -789,6 +900,7 @@ onMounted(() => {
         },
         {
           key: 'Mod-s',
+          stopPropagation: true,
           run: () => {
             emit('save');
             return true;
@@ -802,7 +914,9 @@ onMounted(() => {
         indentWithTab,
         ...closeBracketsKeymap,
         ...completionKeymap,
-        ...defaultKeymap,
+        // Ctrl+I belongs to Ask Scout. CodeMirror's own Ctrl+I ("select parent syntax") ran first
+        // and widened the selection, so Ask Scout then edited more than the user had selected.
+        ...defaultKeymap.filter((binding) => binding.key !== 'Mod-i'),
         ...searchKeymap,
         ...historyKeymap,
         ...foldKeymap,
@@ -810,6 +924,17 @@ onMounted(() => {
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
           emit('update:modelValue', update.state.doc.toString());
+        }
+        // A suggestion disappears from the screen as soon as the text or the cursor changes.
+        // Tell the parent, so a later Tab cannot insert a suggestion nobody can see. The
+        // transaction that shows a suggestion changes neither; the one that accepts it is marked.
+        if (
+          props.ghostText &&
+          update.transactions.some(
+            (tr) => (tr.docChanged || tr.selection !== undefined) && !tr.annotation(ghostAccepted)
+          )
+        ) {
+          emit('dismiss-ghost');
         }
         if (update.selectionSet) {
           const sel = update.state.selection.main;
@@ -825,6 +950,8 @@ onMounted(() => {
             selectedLines,
             selectedChars,
             selectedText,
+            selectionFrom: sel.from,
+            selectionTo: sel.to,
           });
         }
       }),
@@ -838,18 +965,45 @@ onMounted(() => {
 
   pushSymbols();
   pushDiagnostics();
+
+  // A suggestion made for another editor is not shown in this one, so it must not stay armed.
+  if (props.ghostText) emit('dismiss-ghost');
+
+  // The parent mounts a fresh editor for each tab. Take the keyboard when nothing else has it
+  // (the previous editor was just removed, or a tab was clicked), but never pull it away from a
+  // field the user is typing in, such as the chat box or a search field.
+  const active = document.activeElement;
+  if (!active || active === document.body) view.focus();
 });
 
 watch(
   () => props.modelValue,
-  (next) => {
+  (incoming) => {
     if (!view) return;
     const current = view.state.doc.toString();
-    if (next !== current) {
-      view.dispatch({
-        changes: { from: 0, to: current.length, insert: next },
-      });
+    // The editor keeps line breaks as "\n". Compare like with like, so a file with Windows line
+    // endings is not seen as changed (and a lone "\r" is never inserted as an extra line).
+    const next = incoming.replace(/\r\n?/g, '\n');
+    if (next === current) return;
+    // Replace only the part that differs (skip the shared start and end). The cursor and scroll
+    // position then stay where they were when the change is somewhere else, for example after
+    // Tidy code or an edit made by Scout, instead of jumping to the top of the file.
+    const max = Math.min(current.length, next.length);
+    let start = 0;
+    while (start < max && current.charCodeAt(start) === next.charCodeAt(start)) start++;
+    let endCurrent = current.length;
+    let endNext = next.length;
+    while (
+      endCurrent > start &&
+      endNext > start &&
+      current.charCodeAt(endCurrent - 1) === next.charCodeAt(endNext - 1)
+    ) {
+      endCurrent--;
+      endNext--;
     }
+    view.dispatch({
+      changes: { from: start, to: endCurrent, insert: next.slice(start, endNext) },
+    });
   }
 );
 
@@ -935,9 +1089,14 @@ function runCommand(cmd: 'comment' | 'find' | 'selectAll' | 'duplicate' | 'moveU
       view.dispatch({ changes: { from: sel.from, to: sel.to, insert: '' } });
     }
   } else if (cmd === 'paste') {
-    navigator.clipboard.readText().then((txt) => {
-      if (txt) insertAtCursor(txt);
-    });
+    navigator.clipboard
+      .readText()
+      .then((txt) => {
+        if (txt) insertAtCursor(txt);
+      })
+      .catch(() => {
+        /* clipboard not readable: nothing to paste */
+      });
   }
   view.focus();
 }
@@ -976,7 +1135,14 @@ function getTokenAtCursor(): { token: string; lineText: string } | null {
   return { token: ident, lineText: text };
 }
 
-defineExpose({ insertAtCursor, jumpToLine, runCommand, getCursorContext, getTokenAtCursor });
+/** Start, end and text of the main selection, as character offsets into the editor text. */
+function getSelectionRange(): { from: number; to: number; text: string } | null {
+  if (!view) return null;
+  const sel = view.state.selection.main;
+  return { from: sel.from, to: sel.to, text: view.state.sliceDoc(sel.from, sel.to) };
+}
+
+defineExpose({ insertAtCursor, jumpToLine, runCommand, getCursorContext, getTokenAtCursor, getSelectionRange });
 
 onBeforeUnmount(() => {
   view?.destroy();

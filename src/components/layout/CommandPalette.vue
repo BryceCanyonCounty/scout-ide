@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue';
 import { Command, FileCode2, Search } from 'lucide-vue-next';
 import { ctxShort, ctxTitle } from '@/composables/useContextBadge';
+import { getShortcutKeys } from '@/composables/useKeybindings';
 
 export interface IdeCommand {
   id: string;
@@ -34,6 +35,29 @@ const emit = defineEmits<{
 const query = ref('');
 const selectedIdx = ref(0);
 const inputRef = ref<HTMLInputElement | null>(null);
+const modalEl = ref<HTMLElement | null>(null);
+const listEl = ref<HTMLElement | null>(null);
+// What had the keyboard before the palette opened, so it can be handed back on close.
+let returnFocusTo: HTMLElement | null = null;
+
+function restoreFocus() {
+  const el = returnFocusTo;
+  returnFocusTo = null;
+  if (el?.isConnected) el.focus({ preventScroll: true });
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      returnFocusTo = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    } else {
+      // Closed with Escape, a click outside or by the parent. After a command or file is
+      // chosen this is already empty, so focus the command moved is left alone.
+      restoreFocus();
+    }
+  }
+);
 
 watch(
   () => [props.open, props.mode],
@@ -73,41 +97,81 @@ const activeCount = computed(() =>
   props.mode === 'commands' ? filteredCommands.value.length : filteredFiles.value.length
 );
 
+/** Id of the highlighted row, so a screen reader follows the arrow keys while typing stays in the box. */
+const activeOptionId = computed(() =>
+  activeCount.value > 0 ? `cp-option-${selectedIdx.value}` : undefined
+);
+
+const emptyText = computed(() => {
+  if (props.mode === 'commands') return 'No commands match.';
+  return props.files.length === 0
+    ? 'Open your server folder first to find its files here.'
+    : 'No files match.';
+});
+
 watch(query, () => {
   selectedIdx.value = 0;
 });
 
+function runCommand(cmd: IdeCommand) {
+  // Hand the keyboard back first, so a command that moves focus itself wins.
+  restoreFocus();
+  emit('close');
+  cmd.run();
+}
+
+function openFile(file: QuickFileItem) {
+  restoreFocus();
+  emit('close');
+  emit('open-file', file.path);
+}
+
 function executeCurrent() {
   if (props.mode === 'commands') {
     const item = filteredCommands.value[selectedIdx.value];
-    if (item) {
-      emit('close');
-      item.run();
-    }
+    if (item) runCommand(item);
   } else {
     const item = filteredFiles.value[selectedIdx.value];
-    if (item) {
-      emit('close');
-      emit('open-file', item.path);
-    }
+    if (item) openFile(item);
   }
+}
+
+async function moveSelection(delta: number) {
+  if (activeCount.value === 0) return;
+  selectedIdx.value = (selectedIdx.value + delta + activeCount.value) % activeCount.value;
+  await nextTick();
+  listEl.value?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+}
+
+/** Tab and Shift+Tab stay inside the palette while it is open. */
+function keepTabInside(ev: KeyboardEvent) {
+  const stops = Array.from(
+    modalEl.value?.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href]') ?? []
+  ).filter((el) => el.tabIndex >= 0 && !el.hasAttribute('disabled'));
+  ev.preventDefault();
+  if (!stops.length) return;
+  const at = stops.indexOf(document.activeElement as HTMLElement);
+  const next = ev.shiftKey ? (at <= 0 ? stops.length - 1 : at - 1) : at === stops.length - 1 ? 0 : at + 1;
+  stops[next].focus();
 }
 
 function onKeydown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
     ev.preventDefault();
+    ev.stopPropagation();
     emit('close');
+  } else if (ev.key === 'Tab') {
+    keepTabInside(ev);
   } else if (ev.key === 'ArrowDown') {
     ev.preventDefault();
-    if (activeCount.value > 0) {
-      selectedIdx.value = (selectedIdx.value + 1) % activeCount.value;
-    }
+    moveSelection(1);
   } else if (ev.key === 'ArrowUp') {
     ev.preventDefault();
-    if (activeCount.value > 0) {
-      selectedIdx.value = (selectedIdx.value - 1 + activeCount.value) % activeCount.value;
-    }
+    moveSelection(-1);
   } else if (ev.key === 'Enter') {
+    // Enter on the Commands / Files switch presses that button, not the highlighted row.
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest('.cp-tabs')) return;
     ev.preventDefault();
     executeCurrent();
   }
@@ -117,29 +181,46 @@ function onKeydown(ev: KeyboardEvent) {
 <template>
   <Teleport to="body">
     <div v-if="open" class="cp-backdrop" @mousedown.self="emit('close')">
-      <div class="cp-modal" @keydown="onKeydown">
+      <div
+        ref="modalEl"
+        class="cp-modal"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="mode === 'commands' ? 'Commands' : 'Open a file'"
+        tabindex="-1"
+        @keydown="onKeydown"
+      >
         <div class="cp-head">
-          <Command v-if="mode === 'commands'" :size="15" class="cp-icon" />
-          <Search v-else :size="15" class="cp-icon" />
+          <Command v-if="mode === 'commands'" :size="15" class="cp-icon" aria-hidden="true" />
+          <Search v-else :size="15" class="cp-icon" aria-hidden="true" />
           <input
             ref="inputRef"
             v-model="query"
             class="cp-input"
-            :placeholder="
-              mode === 'commands'
-                ? 'Type a Scout IDE command (Format, Simulate, HMR, Theme, Agent)…'
-                : 'Jump to any file in your RedM workspace (fxmanifest, client, server, ui)…'
-            "
+            type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="cp-listbox"
+            aria-autocomplete="list"
+            :aria-activedescendant="activeOptionId"
+            :aria-label="mode === 'commands' ? 'Search commands' : 'Search files by name'"
+            autocomplete="off"
+            spellcheck="false"
+            :placeholder="mode === 'commands' ? 'Type a command…' : 'Type a file name…'"
           />
-          <div class="cp-tabs">
+          <div class="cp-tabs" role="group" aria-label="What to search">
             <button
+              type="button"
               :class="{ active: mode === 'commands' }"
+              :aria-pressed="mode === 'commands'"
               @click="emit('switch-mode', 'commands')"
             >
               Commands
             </button>
             <button
+              type="button"
               :class="{ active: mode === 'files' }"
+              :aria-pressed="mode === 'files'"
               @click="emit('switch-mode', 'files')"
             >
               Files ({{ files.length }})
@@ -147,54 +228,70 @@ function onKeydown(ev: KeyboardEvent) {
           </div>
         </div>
 
-        <div class="cp-list">
-          <template v-if="mode === 'commands'">
-            <div v-if="filteredCommands.length === 0" class="cp-empty">
-              No matching Scout IDE commands.
-            </div>
-            <button
-              v-for="(cmd, idx) in filteredCommands"
-              :key="cmd.id"
-              class="cp-row"
-              :class="{ active: idx === selectedIdx }"
-              @mouseenter="selectedIdx = idx"
-              @click="emit('close'); cmd.run()"
-            >
-              <div class="cp-left">
-                <span class="cp-cat">{{ cmd.category }}</span>
-                <span class="cp-label">{{ cmd.label }}</span>
-              </div>
-              <span v-if="cmd.shortcut" class="cp-kbd">{{ cmd.shortcut }}</span>
-            </button>
-          </template>
+        <div ref="listEl" class="cp-list">
+          <div v-if="activeCount === 0" class="cp-empty" role="status">{{ emptyText }}</div>
 
-          <template v-else>
-            <div v-if="filteredFiles.length === 0" class="cp-empty">
-              {{ files.length === 0 ? 'Open a RedM server or resource folder first to quick-open files.' : 'No matching workspace files.' }}
-            </div>
-            <button
-              v-for="(f, idx) in filteredFiles"
-              :key="f.path"
-              class="cp-row"
-              :class="{ active: idx === selectedIdx }"
-              @mouseenter="selectedIdx = idx"
-              @click="emit('close'); emit('open-file', f.path)"
-            >
-              <div class="cp-left">
-                <FileCode2 :size="13" class="cp-file-icon" />
-                <span class="cp-label">{{ f.name }}</span>
-                <span class="cp-rel">{{ f.relPath }}</span>
-              </div>
-              <span class="cp-badge" :title="ctxTitle(f.context)">{{ ctxShort(f.context) }}</span>
-            </button>
-          </template>
+          <div
+            id="cp-listbox"
+            class="cp-options"
+            role="listbox"
+            :aria-label="mode === 'commands' ? 'Commands' : 'Files'"
+          >
+            <template v-if="mode === 'commands'">
+              <button
+                v-for="(cmd, idx) in filteredCommands"
+                :id="`cp-option-${idx}`"
+                :key="cmd.id"
+                type="button"
+                class="cp-row"
+                :class="{ active: idx === selectedIdx }"
+                role="option"
+                tabindex="-1"
+                :aria-selected="idx === selectedIdx"
+                @mouseenter="selectedIdx = idx"
+                @click="runCommand(cmd)"
+              >
+                <div class="cp-left">
+                  <span class="cp-cat">{{ cmd.category }}</span>
+                  <span class="cp-label">{{ cmd.label }}</span>
+                </div>
+                <span v-if="cmd.shortcut" class="cp-kbd">{{ cmd.shortcut }}</span>
+              </button>
+            </template>
+
+            <template v-else>
+              <button
+                v-for="(f, idx) in filteredFiles"
+                :id="`cp-option-${idx}`"
+                :key="f.path"
+                type="button"
+                class="cp-row"
+                :class="{ active: idx === selectedIdx }"
+                role="option"
+                tabindex="-1"
+                :aria-selected="idx === selectedIdx"
+                @mouseenter="selectedIdx = idx"
+                @click="openFile(f)"
+              >
+                <div class="cp-left">
+                  <FileCode2 :size="13" class="cp-file-icon" aria-hidden="true" />
+                  <span class="cp-label">{{ f.name }}</span>
+                  <span class="cp-rel">{{ f.relPath }}</span>
+                </div>
+                <span class="cp-badge" :title="ctxTitle(f.context)">{{ ctxShort(f.context) }}</span>
+              </button>
+            </template>
+          </div>
         </div>
 
         <div class="cp-foot">
-          <span>↑↓ Navigate</span>
-          <span>↵ Execute</span>
-          <span>Esc Close</span>
-          <span class="cp-right">Ctrl+Shift+P Commands · Ctrl+P Quick Open · Ctrl+K RedLookup</span>
+          <span>Up and Down to move</span>
+          <span>{{ mode === 'commands' ? 'Enter to run' : 'Enter to open' }}</span>
+          <span>Esc to close</span>
+          <span class="cp-right">
+            {{ getShortcutKeys('commandPalette') }} commands · {{ getShortcutKeys('quickOpen') }} files ·
+            {{ getShortcutKeys('redlookup') }} RedLookup
+          </span>
         </div>
       </div>
     </div>
@@ -231,6 +328,10 @@ function onKeydown(ev: KeyboardEvent) {
   border-bottom: 1px solid var(--line);
   background: var(--bar);
 }
+/* The search box has no ring of its own: the whole header shows where the keyboard is. */
+.cp-head:focus-within {
+  box-shadow: inset 0 -2px 0 var(--acc);
+}
 .cp-icon {
   color: var(--acc);
   flex-shrink: 0;
@@ -266,10 +367,16 @@ function onKeydown(ev: KeyboardEvent) {
   color: var(--acc);
   font-weight: 600;
 }
+.cp-tabs button:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
 .cp-list {
   flex: 1;
   overflow-y: auto;
   padding: 6px;
+}
+.cp-options {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -298,6 +405,7 @@ function onKeydown(ev: KeyboardEvent) {
 .cp-row.active {
   background: var(--acc-soft);
   color: var(--text);
+  box-shadow: inset 2px 0 0 var(--acc);
 }
 .cp-left {
   display: flex;
@@ -351,7 +459,6 @@ function onKeydown(ev: KeyboardEvent) {
   padding: 7px 12px;
   border-top: 1px solid var(--line);
   background: var(--bar);
-  font-family: var(--mono);
   font-size: 10.5px;
   color: var(--faint);
 }

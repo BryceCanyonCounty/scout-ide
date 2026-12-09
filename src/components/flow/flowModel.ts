@@ -1,4 +1,24 @@
 import { reactive, ref } from 'vue';
+import { escapeLuaString } from '@/components/map/mapStudioModel';
+
+/** Text typed into a step, made safe to sit inside a quoted Lua string. */
+const lstr = (v: unknown, fallback = ''): string => escapeLuaString(String(v ?? '').trim() || fallback);
+/** A table, column, command or sprite name: letters, digits and underscores only. */
+const ident = (v: unknown, fallback: string): string => String(v ?? '').trim().replace(/[^A-Za-z0-9_]/g, '') || fallback;
+/** An event or callback name: also allows `:`, `-` and `.`. */
+const eventName = (v: unknown, fallback: string): string => String(v ?? '').trim().replace(/[^A-Za-z0-9_:.\-]/g, '') || fallback;
+/** "x, y, z" coordinates: numbers only, exactly three of them. */
+const coords3 = (v: unknown, fallback: string): string => {
+  const parts = String(v ?? '').split(',').map((p) => Number(p.trim()));
+  return parts.length === 3 && parts.every((n) => Number.isFinite(n)) ? parts.join(', ') : fallback;
+};
+/** A number typed into a step, or the fallback when it is not one. */
+const num = (v: unknown, fallback: number): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+};
+/** A control hash such as 0x760A9C6F. */
+const hexHash = (v: unknown, fallback: string): string => (/^0x[0-9A-Fa-f]{1,16}$/.test(String(v ?? '').trim()) ? String(v).trim() : fallback);
 
 export type RedmFrameworkTarget = 'feather' | 'vorp' | 'bcc' | 'rsg';
 export type RedmDbDriver = 'oxmysql' | 'feathersql';
@@ -73,6 +93,8 @@ export interface NodeCatalogEntry {
   side: 'client' | 'server';
   title: string;
   subtitle: string;
+  /** Extra words the step search matches (the RedM names a scripter might type). Never shown. */
+  keywords?: string;
   defaultConfig: Record<string, string>;
 }
 
@@ -81,16 +103,18 @@ export const FLOW_NODE_CATALOG: NodeCatalogEntry[] = [
     kind: 'trigger_nui',
     category: 'trigger',
     side: 'client',
-    title: 'NUI Callback',
-    subtitle: 'When a Visual NUI button is clicked',
+    title: 'Interface Button',
+    subtitle: 'When a button in your interface is clicked',
+    keywords: 'nui callback RegisterNUICallback ui menu click',
     defaultConfig: { callbackName: 'selectItem', serverEvent: 'scout:flow:selectItem' },
   },
   {
     kind: 'trigger_prompt',
     category: 'trigger',
     side: 'client',
-    title: 'Hold Prompt [G]',
-    subtitle: 'Player holds RDR3 prompt near coords',
+    title: 'Hold Prompt',
+    subtitle: 'When a player holds a key at a place',
+    keywords: 'prompt key hold interact coords location uiprompt',
     defaultConfig: { label: 'Open Outfitter', controlHash: '0x760A9C6F', coords: '-365.4, 791.2, 116.1', distance: '2.5', serverEvent: 'scout:flow:interact' },
   },
   {
@@ -98,15 +122,17 @@ export const FLOW_NODE_CATALOG: NodeCatalogEntry[] = [
     category: 'trigger',
     side: 'client',
     title: 'Chat Command',
-    subtitle: 'When player runs /command',
+    subtitle: 'When a player types a /command',
+    keywords: 'command RegisterCommand chat slash',
     defaultConfig: { command: 'outfitter', serverEvent: 'scout:flow:command' },
   },
   {
     kind: 'trigger_netevent',
     category: 'trigger',
     side: 'server',
-    title: 'Server NetEvent',
-    subtitle: 'Receive event from client script',
+    title: 'Event from a Client Script',
+    subtitle: 'When the server receives an event you name',
+    keywords: 'netevent RegisterNetEvent TriggerServerEvent server event',
     defaultConfig: { eventName: 'scout:flow:action' },
   },
   {
@@ -114,55 +140,62 @@ export const FLOW_NODE_CATALOG: NodeCatalogEntry[] = [
     category: 'framework',
     side: 'server',
     title: 'Get Character',
-    subtitle: 'Verify player session & character ID',
+    subtitle: 'Check the player is logged in and find their character',
+    keywords: 'session character charid job player',
     defaultConfig: { requireJob: '' },
   },
   {
     kind: 'fw_money',
     category: 'framework',
     side: 'server',
-    title: 'Modify Money / Gold',
-    subtitle: 'Charge or reward currency safely',
+    title: 'Change Money or Gold',
+    subtitle: 'Charge the player or pay them',
+    keywords: 'money gold cash currency charge reward pay',
     defaultConfig: { mode: 'remove', currency: 'cash', amount: '25' },
   },
   {
     kind: 'fw_item',
     category: 'framework',
     side: 'server',
-    title: 'Give / Take Item',
-    subtitle: 'Update player satchel inventory',
+    title: 'Give or Take Item',
+    subtitle: 'Add an item to the satchel or remove one',
+    keywords: 'item inventory satchel give take add remove',
     defaultConfig: { mode: 'add', item: 'saddlebag', count: '1' },
   },
   {
     kind: 'db_select',
     category: 'database',
     side: 'server',
-    title: 'SQL Select',
-    subtitle: 'Fetch rows via oxmysql / FeatherSQL',
+    title: 'Load from Database',
+    subtitle: 'Read rows from a table',
+    keywords: 'sql select query fetch read oxmysql feathersql',
     defaultConfig: { table: 'scout_outfitter_orders', whereCol: 'char_id', limit: '20' },
   },
   {
     kind: 'db_insert',
     category: 'database',
     side: 'server',
-    title: 'SQL Insert',
-    subtitle: 'Save new record (parameterized ?)',
+    title: 'Save to Database',
+    subtitle: 'Add a new row to a table',
+    keywords: 'sql insert save record row oxmysql feathersql',
     defaultConfig: { table: 'scout_outfitter_orders', columns: 'char_id, item_name, price' },
   },
   {
     kind: 'db_update',
     category: 'database',
     side: 'server',
-    title: 'SQL Update',
-    subtitle: 'Update row safely by ID / char_id',
+    title: 'Update Database',
+    subtitle: 'Change a value in the rows that match',
+    keywords: 'sql update set where row oxmysql feathersql',
     defaultConfig: { table: 'scout_outfitter_orders', setCol: 'status', setVal: 'completed', whereCol: 'char_id' },
   },
   {
     kind: 'act_nui',
     category: 'action',
     side: 'client',
-    title: 'Update Visual NUI',
-    subtitle: 'Push SendNUIMessage to screen',
+    title: 'Update Interface',
+    subtitle: 'Send new values to your interface',
+    keywords: 'nui SendNUIMessage ui screen open show',
     defaultConfig: { action: 'open', message: 'Purchase complete!' },
   },
   {
@@ -170,15 +203,17 @@ export const FLOW_NODE_CATALOG: NodeCatalogEntry[] = [
     category: 'action',
     side: 'client',
     title: 'Notify Player',
-    subtitle: 'Show RedM frontier toast / tip',
+    subtitle: 'Show a short message on screen',
+    keywords: 'notify notification tip toast message',
     defaultConfig: { title: 'Scout Outfitter', message: 'Item added to your satchel!' },
   },
   {
     kind: 'act_blip',
     category: 'action',
     side: 'client',
-    title: 'Place RDR3 Blip',
-    subtitle: 'Create map blip + HMR cleanup',
+    title: 'Add Map Blip',
+    subtitle: 'Put a marker on the map. It is removed when the resource stops.',
+    keywords: 'blip map marker icon sprite',
     defaultConfig: { label: 'Bounty Target', sprite: 'blip_bounty_poster', coords: '-365.4, 791.2, 116.1' },
   },
 ];
@@ -201,8 +236,8 @@ export function createFlowNode(kind: FlowNodeKind, x = 80, y = 120): FlowNode {
 export const FLOW_TEMPLATES: FlowTemplate[] = [
   {
     id: 'shop-purchase',
-    label: 'Outfitter Shop (NUI → SQL → Item)',
-    desc: 'Connect Visual NUI button to server currency check, SQL receipt log & player notification',
+    label: 'Shop Purchase',
+    desc: 'A button in your interface charges the player, saves a receipt and gives the item.',
     build: () => {
       const n1 = { ...createFlowNode('trigger_nui', 36, 130), id: 'f_nui' };
       const n2 = { ...createFlowNode('fw_session', 260, 130), id: 'f_sess' };
@@ -224,8 +259,8 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
   },
   {
     id: 'saloon-stash',
-    label: 'Saloon Stash (Prompt → SQL → NUI)',
-    desc: 'Hold [G] prompt in Valentine → load stash rows from DB → open Visual NUI screen',
+    label: 'Personal Stash',
+    desc: 'Holding a key at a place loads the stash from the database and shows it in your interface.',
     build: () => {
       const n1 = { ...createFlowNode('trigger_prompt', 40, 130), id: 's_prompt' };
       const n2 = { ...createFlowNode('fw_session', 270, 130), id: 's_sess' };
@@ -251,8 +286,8 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
   },
   {
     id: 'bounty-contract',
-    label: 'Bounty Board (NUI → SQL → Blip)',
-    desc: 'Accept bounty in NUI → save active contract in DB → drop RDR3 map blip & notify',
+    label: 'Bounty Board',
+    desc: 'Accepting a bounty in your interface saves it, marks the target on the map and tells the player.',
     build: () => {
       const n1 = {
         ...createFlowNode('trigger_nui', 40, 130),
@@ -288,7 +323,7 @@ export const DEFAULT_SQL_TABLES: SqlTableDef[] = [
   {
     id: 'tbl_orders',
     name: 'scout_outfitter_orders',
-    description: 'Stores player shop purchases & receipts (oxmysql / FeatherSQL ready)',
+    description: 'Shop purchases and receipts',
     columns: [
       { id: 'c1', name: 'id', type: 'INT', primary: true, autoInc: true, notNull: true },
       { id: 'c2', name: 'char_id', type: 'VARCHAR(64)', notNull: true },
@@ -300,7 +335,7 @@ export const DEFAULT_SQL_TABLES: SqlTableDef[] = [
   {
     id: 'tbl_bounties',
     name: 'scout_bounties',
-    description: 'Tracks active & completed frontier bounty contracts',
+    description: 'Bounties that players have taken or finished',
     columns: [
       { id: 'b1', name: 'id', type: 'INT', primary: true, autoInc: true, notNull: true },
       { id: 'b2', name: 'char_id', type: 'VARCHAR(64)', notNull: true },
@@ -311,12 +346,13 @@ export const DEFAULT_SQL_TABLES: SqlTableDef[] = [
   },
 ];
 
-// ---------- SQL & Full-Stack RedM Lua Compilers ----------
+// ---------- SQL and Lua generators ----------
+// Text inside these functions ends up in the user's files. Comments are kept plain; the code itself must not change.
 
 export function compileSqlSchema(tables: SqlTableDef[]): string {
-  if (tables.length === 0) return '-- Add a table in the SQL Schema Designer to generate SQL migrations.\n';
+  if (tables.length === 0) return '-- No tables yet. Add one in the Database part and its SQL shows up here.\n';
   return (
-    `-- Auto-generated by Scout IDE Visual SQL Designer (oxmysql / FeatherSQL compatible)\n\n` +
+    `-- Created by Scout IDE from the Database part. Works with oxmysql and FeatherSQL.\n\n` +
     tables
       .map((tbl) => {
         const cols = tbl.columns.map((c) => {
@@ -337,8 +373,8 @@ export function compileSqlSchema(tables: SqlTableDef[]): string {
 export function compileServerDbLua(tables: SqlTableDef[], driver: RedmDbDriver): string {
   const header =
     driver === 'feathersql'
-      ? `-- Auto-generated by Scout IDE Visual SQL Designer (FeatherSQL Driver)\nlocal FeatherSQL = exports['feather-sql']\n\nlocal DB = {}\n`
-      : `-- Auto-generated by Scout IDE Visual SQL Designer (oxmysql Driver)\n-- Ensure '@oxmysql/lib/MySQL.lua' is listed in server_scripts in fxmanifest.lua\n\nlocal DB = {}\n`;
+      ? `-- Created by Scout IDE from the Database part (FeatherSQL)\nlocal FeatherSQL = exports['feather-sql']\n\nlocal DB = {}\n`
+      : `-- Created by Scout IDE from the Database part (oxmysql)\n-- Make sure '@oxmysql/lib/MySQL.lua' is listed in server_scripts in fxmanifest.lua\n\nlocal DB = {}\n`;
 
   const queryCall = (method: 'query' | 'insert' | 'update' | 'single', sql: string, params: string) =>
     driver === 'feathersql'
@@ -361,7 +397,7 @@ function DB.Get${pascal}(${filterCol})
     return ${queryCall('query', `SELECT * FROM \`${tbl.name}\` WHERE \`${filterCol}\` = ?`, `{ ${filterCol} }`)}
 end
 
---- Insert a new row into ${tbl.name} (100% parameterized — SQLi-safe)
+--- Insert a new row into ${tbl.name}. Values are passed as parameters, never pasted into the SQL.
 function DB.Insert${pascal}(${paramNames})
     return ${queryCall('insert', `INSERT INTO \`${tbl.name}\` (${colNames}) VALUES (${placeholders})`, `{ ${paramNames} }`)}
 end`;
@@ -378,17 +414,17 @@ export function compileFlowToLua(
 ): { clientLua: string; serverLua: string } {
   const safeRes = resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_flow';
   const trigger = nodes.find((n) => n.category === 'trigger');
-  const serverEvent = trigger?.config.serverEvent || `${safeRes}:flow:run`;
+  const serverEvent = eventName(trigger?.config.serverEvent, `${safeRes}:flow:run`);
 
   // --- Client Lua ---
   const clientLines: string[] = [
-    `-- Auto-generated Client Flow by Scout IDE Visual Flow Builder (${safeRes})`,
+    `-- Client logic for ${safeRes}. Created by Scout IDE from the Logic part.`,
     `local activeBlips = {}`,
     ``,
   ];
 
   if (trigger?.kind === 'trigger_nui') {
-    const cb = trigger.config.callbackName || 'selectItem';
+    const cb = eventName(trigger.config.callbackName, 'selectItem');
     clientLines.push(
       `RegisterNUICallback('${cb}', function(data, cb)`,
       `    TriggerServerEvent('${serverEvent}', data)`,
@@ -397,10 +433,10 @@ export function compileFlowToLua(
       ``
     );
   } else if (trigger?.kind === 'trigger_prompt') {
-    const hash = trigger.config.controlHash || '0x760A9C6F';
-    const coords = trigger.config.coords || '-365.4, 791.2, 116.1';
-    const dist = trigger.config.distance || '2.5';
-    const lbl = trigger.config.label || 'Interact';
+    const hash = hexHash(trigger.config.controlHash, '0x760A9C6F');
+    const coords = coords3(trigger.config.coords, '-365.4, 791.2, 116.1');
+    const dist = num(trigger.config.distance, 2.5);
+    const lbl = lstr(trigger.config.label, 'Interact');
     clientLines.push(
       `local PROMPT_COORDS = vector3(${coords})`,
       `local BccUtils = exports['bcc-utils'].initiate()`,
@@ -425,7 +461,7 @@ export function compileFlowToLua(
       ``
     );
   } else if (trigger?.kind === 'trigger_command') {
-    const cmd = trigger.config.command || 'outfitter';
+    const cmd = ident(trigger.config.command, 'outfitter');
     clientLines.push(
       `RegisterCommand('${cmd}', function()`,
       `    TriggerServerEvent('${serverEvent}', {})`,
@@ -434,7 +470,7 @@ export function compileFlowToLua(
     );
   }
 
-  // Client response listener for output actions (NUI, Notify, Blip)
+  // Client listener for the result steps (interface, notify, blip)
   const clientActions = nodes.filter((n) => n.category === 'action');
   clientLines.push(`RegisterNetEvent('${serverEvent}:response', function(payload)`);
   clientLines.push(`    payload = payload or {}`);
@@ -442,21 +478,24 @@ export function compileFlowToLua(
     if (act.kind === 'act_nui') {
       clientLines.push(
         `    SetNuiFocus(true, true)`,
-        `    SendNUIMessage({ action = '${act.config.action || 'open'}', message = payload.message or '${act.config.message || 'Done!'}', rows = payload.rows })`
+        `    SendNUIMessage({ action = '${lstr(act.config.action, 'open')}', message = payload.message or '${lstr(act.config.message, 'Done')}', rows = payload.rows })`
       );
     } else if (act.kind === 'act_notify') {
-      const msg = act.config.message || 'Action completed!';
+      const msg = lstr(act.config.message, 'Done');
       if (framework === 'vorp') {
         clientLines.push(`    TriggerEvent('vorp:TipRight', payload.message or '${msg}', 4000)`);
       } else {
-        clientLines.push(`    print('[${act.config.title || safeRes}] ' .. (payload.message or '${msg}'))`);
+        clientLines.push(`    print('[${lstr(act.config.title, safeRes)}] ' .. (payload.message or '${msg}'))`);
       }
     } else if (act.kind === 'act_blip') {
-      const sprite = act.config.sprite || 'blip_bounty_poster';
-      const coords = act.config.coords || '-365.4, 791.2, 116.1';
+      const sprite = ident(act.config.sprite, 'blip_bounty_poster');
+      const coords = coords3(act.config.coords, '-365.4, 791.2, 116.1');
+      const label = lstr(act.config.label);
       clientLines.push(
         `    local blip = BlipAddForCoords(1664425300, ${coords})`,
         `    SetBlipSprite(blip, \`${sprite}\`, true)`,
+        // _SET_BLIP_NAME: the text shown beside the blip on the map
+        ...(label ? [`    Citizen.InvokeNative(0x9CB1A1623062F402, blip, '${label}')`] : []),
         `    activeBlips[#activeBlips + 1] = blip`
       );
     }
@@ -473,8 +512,8 @@ export function compileFlowToLua(
 
   // --- Server Lua ---
   const serverLines: string[] = [
-    `-- Auto-generated Server Flow by Scout IDE Visual Flow Builder (${safeRes})`,
-    `-- Framework: ${framework.toUpperCase()} | Database Driver: ${driver === 'feathersql' ? 'FeatherSQL' : 'oxmysql'}`,
+    `-- Server logic for ${safeRes}. Created by Scout IDE from the Logic part.`,
+    `-- Framework: ${framework.toUpperCase()} | Database library: ${driver === 'feathersql' ? 'FeatherSQL' : 'oxmysql'}`,
   ];
 
   if (driver === 'feathersql') {
@@ -514,6 +553,21 @@ export function compileFlowToLua(
     serverLines.push(`    local charId = GetPlayerIdentifierByType(src, 'license') or tostring(src)`);
   }
 
+  // "Get Character" can also require a job.
+  const requiredJob = lstr(nodes.find((n) => n.kind === 'fw_session')?.config.requireJob);
+  if (requiredJob) {
+    if (framework === 'vorp') {
+      serverLines.push(`    if character.job ~= '${requiredJob}' then return end`);
+    } else if (framework === 'rsg') {
+      serverLines.push(`    if player.PlayerData.job.name ~= '${requiredJob}' then return end`);
+    } else {
+      serverLines.push(
+        `    -- TODO: only let players with the job '${requiredJob}' continue.`,
+        `    -- Scout does not write the job check for this framework yet. Add your framework's call here.`
+      );
+    }
+  }
+
   serverLines.push(`    local response = { ok = true }`);
 
   const sqlFn = (method: 'query' | 'insert' | 'update', sql: string, params: string) =>
@@ -523,7 +577,7 @@ export function compileFlowToLua(
 
   for (const n of nodes) {
     if (n.kind === 'fw_money') {
-      const amt = Number(n.config.amount) || 25;
+      const amt = Math.abs(num(n.config.amount, 25)) || 25;
       const mode = n.config.mode || 'remove';
       const curIdx = n.config.currency === 'gold' ? 1 : 0;
       if (framework === 'vorp') {
@@ -536,31 +590,37 @@ export function compileFlowToLua(
           serverLines.push(`    character.addCurrency(${curIdx}, ${amt})`);
         }
       } else {
-        serverLines.push(`    -- ${mode === 'remove' ? 'Deduct' : 'Add'} ${amt} ${n.config.currency || 'cash'} for charId`);
+        serverLines.push(
+          `    -- TODO: ${mode === 'remove' ? 'take' : 'give'} ${amt} ${n.config.currency === 'gold' ? 'gold' : 'cash'} ${mode === 'remove' ? 'from' : 'to'} the character (charId).`,
+          `    -- Scout does not write money changes for this framework yet. Add your framework's call here.`
+        );
       }
     } else if (n.kind === 'fw_item') {
-      const item = n.config.item || 'saddlebag';
-      const count = Number(n.config.count) || 1;
+      const item = lstr(n.config.item, 'saddlebag');
+      const count = Math.max(1, Math.floor(num(n.config.count, 1)));
       const mode = n.config.mode || 'add';
       if (framework === 'vorp') {
         serverLines.push(
           `    exports.vorp_inventory:${mode === 'remove' ? 'subItem' : 'addItem'}(src, '${item}', ${count})`
         );
       } else {
-        serverLines.push(`    -- Inventory ${mode}: ${item} x${count}`);
+        serverLines.push(
+          `    -- TODO: ${mode === 'remove' ? 'take' : 'give'} ${count} x '${item}' ${mode === 'remove' ? 'from' : 'to'} the player.`,
+          `    -- Scout does not write inventory changes for this framework yet. Add your inventory's call here.`
+        );
       }
     } else if (n.kind === 'db_select') {
-      const tbl = n.config.table || 'scout_outfitter_orders';
-      const whereCol = n.config.whereCol || 'char_id';
-      const lim = Number(n.config.limit) || 20;
+      const tbl = ident(n.config.table, 'scout_outfitter_orders');
+      const whereCol = ident(n.config.whereCol, 'char_id');
+      const lim = Math.max(1, Math.floor(num(n.config.limit, 20)));
       serverLines.push(
         `    response.rows = ${sqlFn('query', `SELECT * FROM \`${tbl}\` WHERE \`${whereCol}\` = ? LIMIT ${lim}`, '{ charId }')}`
       );
     } else if (n.kind === 'db_insert') {
-      const tbl = n.config.table || 'scout_outfitter_orders';
+      const tbl = ident(n.config.table, 'scout_outfitter_orders');
       const cols = (n.config.columns || 'char_id, item_name, price')
         .split(',')
-        .map((c) => c.trim())
+        .map((c) => ident(c, ''))
         .filter(Boolean);
       const qMarks = cols.map(() => '?').join(', ');
       const vals = cols.map((c) => (c.includes('char') ? 'charId' : `data.${c} or '${c}'`)).join(', ');
@@ -568,10 +628,10 @@ export function compileFlowToLua(
         `    response.insertId = ${sqlFn('insert', `INSERT INTO \`${tbl}\` (${cols.map((c) => `\`${c}\``).join(', ')}) VALUES (${qMarks})`, `{ ${vals} }`)}`
       );
     } else if (n.kind === 'db_update') {
-      const tbl = n.config.table || 'scout_outfitter_orders';
-      const setCol = n.config.setCol || 'status';
-      const setVal = n.config.setVal || 'completed';
-      const whereCol = n.config.whereCol || 'char_id';
+      const tbl = ident(n.config.table, 'scout_outfitter_orders');
+      const setCol = ident(n.config.setCol, 'status');
+      const setVal = lstr(n.config.setVal, 'completed');
+      const whereCol = ident(n.config.whereCol, 'char_id');
       serverLines.push(
         `    ${sqlFn('update', `UPDATE \`${tbl}\` SET \`${setCol}\` = ? WHERE \`${whereCol}\` = ?`, `{ '${setVal}', charId }`)}`
       );
@@ -587,7 +647,7 @@ export function compileFlowToLua(
   };
 }
 
-// Persistent reactive Flow & SQL Studio state across tab switches
+// Logic and Database state, kept while the user switches tabs
 const initialTpl = FLOW_TEMPLATES[0].build();
 
 export const flowStudioState = reactive({

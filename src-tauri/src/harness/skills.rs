@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoutSkill {
@@ -116,7 +116,7 @@ pub fn create_workspace_skill(
     Ok(path.to_string_lossy().to_string())
 }
 
-fn parse_skill_md(fallback_name: &str, path: &PathBuf, raw: &str) -> ScoutSkill {
+fn parse_skill_md(fallback_name: &str, path: &std::path::Path, raw: &str) -> ScoutSkill {
     let mut name = fallback_name.to_string();
     let mut description = String::from("Workspace custom skill.");
     let mut triggers = Vec::new();

@@ -34,7 +34,7 @@ export interface NuiWidget {
   radius: number;
   opacity: number;
   shadow: 'none' | 'soft' | 'frontier';
-  // RedM NUI Data & Callback Wiring
+  // How the element talks to Lua: the action it sends when clicked, and the value it shows
   callbackName?: string;
   callbackPayload?: string;
   dataBindKey?: string;
@@ -90,7 +90,7 @@ export function createDefaultWidget(type: NuiWidgetType, x = 80, y = 80, z = 10)
     case 'panel':
       return {
         ...base,
-        name: 'Frontier Panel',
+        name: 'Panel',
         w: 340,
         h: 300,
         z: 1,
@@ -103,7 +103,7 @@ export function createDefaultWidget(type: NuiWidgetType, x = 80, y = 80, z = 10)
     case 'heading':
       return {
         ...base,
-        name: 'Title Heading',
+        name: 'Heading',
         w: 240,
         h: 34,
         text: 'Valentine Outfitter',
@@ -118,7 +118,7 @@ export function createDefaultWidget(type: NuiWidgetType, x = 80, y = 80, z = 10)
     case 'text':
       return {
         ...base,
-        name: 'Body Text',
+        name: 'Text',
         w: 260,
         h: 28,
         text: 'Select supplies for your frontier journey.',
@@ -132,7 +132,7 @@ export function createDefaultWidget(type: NuiWidgetType, x = 80, y = 80, z = 10)
     case 'button':
       return {
         ...base,
-        name: 'Action Button',
+        name: 'Button',
         w: 296,
         h: 42,
         text: 'Purchase Item · $25',
@@ -167,7 +167,7 @@ export function createDefaultWidget(type: NuiWidgetType, x = 80, y = 80, z = 10)
     case 'input':
       return {
         ...base,
-        name: 'Quantity Input',
+        name: 'Text Box',
         w: 220,
         h: 38,
         text: '',
@@ -184,7 +184,7 @@ export function createDefaultWidget(type: NuiWidgetType, x = 80, y = 80, z = 10)
     case 'badge':
       return {
         ...base,
-        name: 'Wallet Badge',
+        name: 'Badge',
         w: 96,
         h: 28,
         text: '$250.50',
@@ -201,7 +201,7 @@ export function createDefaultWidget(type: NuiWidgetType, x = 80, y = 80, z = 10)
     case 'divider':
       return {
         ...base,
-        name: 'Divider Line',
+        name: 'Divider',
         w: 300,
         h: 2,
         text: '',
@@ -215,8 +215,8 @@ export function createDefaultWidget(type: NuiWidgetType, x = 80, y = 80, z = 10)
 export const NUI_TEMPLATES: NuiTemplate[] = [
   {
     id: 'saloon-shop',
-    label: 'Saloon & Outfitter',
-    desc: 'Classic RedM shop menu with wallet badge & item buttons',
+    label: 'Shop Menu',
+    desc: 'A shop window with a cash badge and a button for each item',
     build: () => [
       {
         ...createDefaultWidget('panel', 40, 44, 1),
@@ -295,8 +295,8 @@ export const NUI_TEMPLATES: NuiTemplate[] = [
   },
   {
     id: 'frontier-hud',
-    label: 'Frontier Player HUD',
-    desc: 'Clean corner vitals, stamina, cash & gold overlay',
+    label: 'Player HUD',
+    desc: 'Health, stamina, cash and gold in a corner of the screen',
     build: () => [
       {
         ...createDefaultWidget('panel', 32, 310, 1),
@@ -349,8 +349,8 @@ export const NUI_TEMPLATES: NuiTemplate[] = [
   },
   {
     id: 'bounty-modal',
-    label: 'Bounty Board Modal',
-    desc: 'Centered Western confirmation card with input & accept',
+    label: 'Bounty Poster',
+    desc: 'A card in the middle of the screen with a text box and two buttons',
     build: () => [
       {
         ...createDefaultWidget('panel', 210, 80, 1),
@@ -420,8 +420,8 @@ export const NUI_TEMPLATES: NuiTemplate[] = [
   },
   {
     id: 'blank',
-    label: 'Blank Canvas',
-    desc: 'Start from scratch with an empty RedM stage',
+    label: 'Blank',
+    desc: 'Start with nothing on the screen',
     build: () => [],
   },
 ];
@@ -454,8 +454,9 @@ function escHtml(str: string): string {
 }
 
 /**
- * Compiles the Visual Designer canvas into standalone, zero-dependency RedM NUI HTML/CSS/JS
- * with automatic `SendNUIMessage` data binding, `RegisterNUICallback` fetch wiring, and ESC close.
+ * Turns the design into one self-contained HTML page for RedM. The page shows values sent with
+ * `SendNUIMessage`, calls `RegisterNUICallback` actions when buttons are clicked, and closes on Esc.
+ * Text inside the returned string ends up in the user's file: do not change what the code does.
  */
 export function compileVisualNuiHtml(widgets: NuiWidget[], resourceName: string): string {
   const safeRes = resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_nui';
@@ -685,8 +686,9 @@ ${elementsHtml}
 }
 
 /**
- * Generates a clean, HMR-safe RedM Lua 5.4 client bridge matching every callback & data binding
- * configured on the Visual NUI Designer canvas.
+ * Writes the client Lua that drives the design: one callback per button action, a sample open message
+ * with every named value, and cleanup when the resource stops.
+ * Text inside the returned string ends up in the user's file: do not change what the code does.
  */
 export function compileVisualNuiLuaBridge(widgets: NuiWidget[], resourceName: string): string {
   const safeRes = resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_nui';
@@ -737,14 +739,14 @@ export function compileVisualNuiLuaBridge(widgets: NuiWidget[], resourceName: st
 end)`;
       }
       return `RegisterNUICallback('${cb}', function(data, cb)
-    -- Triggered from Visual NUI Designer button (${cb})
+    -- Runs when a button with the action "${cb}" is clicked in the interface
     TriggerServerEvent('${safeRes}:${cb}', data)
     cb({ ok = true, message = 'Action ${cb} received!' })
 end)`;
     })
     .join('\n\n');
 
-  return `-- Auto-generated by Scout IDE Visual NUI Designer (${safeRes})
+  return `-- Lua that drives the interface of ${safeRes}. Created by Scout IDE from the Interface part.
 local isUiOpen = false
 
 function OpenScoutNui(payload)
@@ -782,7 +784,7 @@ end)
 `;
 }
 
-// Persistent reactive NUI Studio state across tab switches & split views
+// Interface designer and preview state, kept while the user switches tabs
 export interface NuiNetworkEntry {
   id: string;
   dir: 'lua-to-nui' | 'nui-to-lua';
@@ -843,13 +845,13 @@ export const nuiMockRules = ref<MockRule[]>([
   {
     id: 'm1',
     endpoint: 'selectItem',
-    responseJson: JSON.stringify({ ok: true, message: 'Item added to satchel!', cash: 205.5 }, null, 2),
+    responseJson: JSON.stringify({ ok: true, message: 'Item added to your satchel.', cash: 205.5 }, null, 2),
     delayMs: 80,
   },
   {
     id: 'm2',
     endpoint: 'acceptBounty',
-    responseJson: JSON.stringify({ ok: true, message: 'Bounty contract accepted!' }, null, 2),
+    responseJson: JSON.stringify({ ok: true, message: 'Bounty accepted.' }, null, 2),
     delayMs: 60,
   },
   {

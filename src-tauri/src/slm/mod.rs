@@ -38,6 +38,12 @@ pub struct SlmManager {
     install_cancel: AtomicBool,
 }
 
+impl Default for SlmManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SlmManager {
     pub fn new() -> Self {
         Self {
@@ -263,14 +269,25 @@ impl SlmManager {
         if let Some(mm) = mmproj {
             cmd.args(["--mmproj", &mm.to_string_lossy()]);
         }
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        // Keep what the runtime says about itself, so a failed start can be explained.
+        let log_path = Self::log_path();
+        let log_file = log_path.parent().and_then(|dir| {
+            let _ = std::fs::create_dir_all(dir);
+            std::fs::File::create(&log_path).ok()
+        });
+        cmd.stdout(Stdio::null());
+        match log_file {
+            Some(file) => cmd.stderr(Stdio::from(file)),
+            None => cmd.stderr(Stdio::null()),
+        };
         #[cfg(target_os = "windows")]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let child = cmd
             .spawn()
-            .with_context(|| format!("Failed launching llama-server at {:?}", bin))?;
+            .with_context(|| format!("Could not start the built-in model's runtime at {}", bin.display()))?;
+        crate::procguard::tie_to_app_lifetime(&child);
 
         *self.proc.lock().unwrap() = Some(child);
         *self.mode.lock().unwrap() = if rdr2 {
@@ -278,7 +295,84 @@ impl SlmManager {
         } else {
             "gpu".into()
         };
+        self.wait_until_ready()?;
         Ok(self.status())
+    }
+
+    fn log_path() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("scout-ide")
+            .join("llama-server.log")
+    }
+
+    /// Wait for the model to finish loading, so "running" means it can answer. Returns an
+    /// error that says why when the runtime exits instead (not enough memory, port taken).
+    /// Loading a large model on a slow disk can outlast the wait; that is not an error.
+    fn wait_until_ready(&self) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let health = format!("http://127.0.0.1:{}/health", SLM_PORT);
+        loop {
+            {
+                let mut guard = self.proc.lock().unwrap();
+                match guard.as_mut() {
+                    // Stopped by the user while it was loading.
+                    None => return Ok(()),
+                    Some(child) => {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            *guard = None;
+                            drop(guard);
+                            *self.mode.lock().unwrap() = "standby".into();
+                            bail!("{}", Self::explain_failed_start());
+                        }
+                    }
+                }
+            }
+            let ready = ureq::get(&health)
+                .timeout(Duration::from_millis(900))
+                .call()
+                .map(|r| r.status() == 200)
+                .unwrap_or(false);
+            if ready || std::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(350));
+        }
+    }
+
+    /// Turn the runtime's last words into something a person can act on.
+    fn explain_failed_start() -> String {
+        let log_path = Self::log_path();
+        let log = std::fs::read(&log_path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+            .unwrap_or_default();
+        format!(
+            "The built-in model could not start. {} The full details are in {}.",
+            Self::reason_from_log(&log),
+            log_path.display()
+        )
+    }
+
+    fn reason_from_log(log: &str) -> String {
+        let lower = log.to_ascii_lowercase();
+        let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+        if has(&["out of memory", "outofdevicememory", "failed to allocate", "unable to allocate", "bad_alloc"]) {
+            "There was not enough free memory to load it. Close the game or other heavy programs, or use the smaller model, then try again.".into()
+        } else if has(&["couldn't bind", "could not bind", "address already in use", "bind failed", "failed to bind"]) {
+            format!(
+                "Port {} is already in use, usually by a copy of the model that is still running. Restart Scout IDE, or end llama-server in Task Manager, then try again.",
+                SLM_PORT
+            )
+        } else if has(&["unknown argument", "invalid argument", "unrecognized option", "error: unknown"]) {
+            "The installed runtime does not accept one of the settings Scout IDE uses. Open Settings, then Models, and install it again.".into()
+        } else if has(&["failed to load model", "error loading model", "invalid magic", "failed to read"]) {
+            "The model file could not be read. It may be incomplete. Open Settings, then Models, and install it again.".into()
+        } else {
+            match log.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+                Some(last) => format!("It stopped with: {}", last.chars().take(240).collect::<String>()),
+                None => "It stopped right away without saying why.".into(),
+            }
+        }
     }
 
     pub fn stop_local_slm(&self) -> SlmStatus {

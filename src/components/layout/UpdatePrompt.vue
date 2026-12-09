@@ -22,11 +22,13 @@ watch(
   () => (notesOpen.value = false)
 );
 
+// Every state between "found" and "restarting" is listed, so the popup never drops out of
+// sight halfway through. "Up to date" and "idle" have nothing to say and close it.
 const visible = computed(
   () =>
     appUpdate.promptOpen &&
     !appUpdate.pageOpen &&
-    ['available', 'downloading', 'ready', 'installing', 'error'].includes(appUpdate.status)
+    ['checking', 'available', 'downloading', 'ready', 'installing', 'error'].includes(appUpdate.status)
 );
 
 const percent = computed(() =>
@@ -39,6 +41,8 @@ function mb(n: number) {
 
 const title = computed(() => {
   switch (appUpdate.status) {
+    case 'checking':
+      return 'Checking for updates…';
     case 'downloading':
       return `Downloading Scout IDE ${appUpdate.version}`;
     case 'ready':
@@ -51,79 +55,120 @@ const title = computed(() => {
       return `Scout IDE ${appUpdate.version} is available`;
   }
 });
+
+/** What a screen reader hears when the popup appears or moves to its next step. */
+const announcement = computed(() => {
+  if (!visible.value) return '';
+  if (appUpdate.status === 'error') return `${title.value}. ${appUpdate.error}`;
+  if (appUpdate.status === 'ready') return `${title.value}. Restart Scout IDE to finish.`;
+  return title.value;
+});
+
+/** Esc closes the popup when the keyboard is inside it. It never takes focus by itself: the user may be typing code. */
+function onEscape() {
+  if (appUpdate.status !== 'installing') dismissAppUpdate();
+}
 </script>
 
 <template>
+  <!-- Always in the page, so a change is announced even though the popup itself comes and goes. -->
+  <div class="sr-only" role="status" aria-live="polite">{{ announcement }}</div>
+
   <Transition name="update-pop">
-    <aside v-if="visible" class="update-prompt" role="dialog" aria-live="polite" :aria-label="title">
+    <aside
+      v-if="visible"
+      class="update-prompt"
+      role="dialog"
+      aria-labelledby="update-prompt-title"
+      @keydown.esc.stop="onEscape"
+    >
       <header>
-        <TriangleAlert v-if="appUpdate.status === 'error'" :size="18" class="icon warn" />
-        <ArrowUpCircle v-else :size="18" class="icon" />
-        <strong>{{ title }}</strong>
+        <TriangleAlert v-if="appUpdate.status === 'error'" :size="18" class="icon warn" aria-hidden="true" />
+        <ArrowUpCircle v-else :size="18" class="icon" aria-hidden="true" />
+        <strong id="update-prompt-title">{{ title }}</strong>
         <button
           v-if="appUpdate.status !== 'installing'"
+          type="button"
           class="close"
           aria-label="Close"
           title="Close"
           @click="dismissAppUpdate"
         >
-          <X :size="14" />
+          <X :size="14" aria-hidden="true" />
         </button>
       </header>
 
-      <template v-if="appUpdate.status === 'available'">
+      <template v-if="appUpdate.status === 'checking'">
+        <div class="bar unknown" role="progressbar" aria-label="Checking for updates"><span style="width: 100%"></span></div>
+      </template>
+
+      <template v-else-if="appUpdate.status === 'available'">
         <p>
           You have {{ appUpdate.currentVersion || 'an older version' }}. It downloads while you keep working.
         </p>
         <template v-if="appUpdate.notes">
-          <button class="notes-toggle" :aria-expanded="notesOpen" @click="notesOpen = !notesOpen">
-            <ChevronDown :size="13" :class="{ flipped: notesOpen }" /> What's new
+          <button
+            type="button"
+            class="notes-toggle"
+            :aria-expanded="notesOpen"
+            aria-controls="update-prompt-notes"
+            @click="notesOpen = !notesOpen"
+          >
+            <ChevronDown :size="13" :class="{ flipped: notesOpen }" aria-hidden="true" /> What's New
           </button>
-          <div v-if="notesOpen" class="notes">{{ appUpdate.notes }}</div>
+          <div v-if="notesOpen" id="update-prompt-notes" class="notes" tabindex="0">{{ appUpdate.notes }}</div>
         </template>
         <footer>
-          <button class="ghost" @click="dismissAppUpdate">Later</button>
-          <button class="primary" @click="downloadAppUpdate">Update</button>
+          <button type="button" class="ghost" @click="dismissAppUpdate">Later</button>
+          <button type="button" class="primary" @click="downloadAppUpdate">Update</button>
         </footer>
       </template>
 
       <template v-else-if="appUpdate.status === 'downloading'">
-        <div class="bar" :class="{ unknown: !appUpdate.total }">
+        <div
+          class="bar"
+          :class="{ unknown: !appUpdate.total }"
+          role="progressbar"
+          aria-label="Download progress"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuenow="appUpdate.total ? percent : undefined"
+        >
           <span :style="{ width: appUpdate.total ? `${percent}%` : '100%' }"></span>
         </div>
         <p class="small">
-          <template v-if="appUpdate.total">{{ mb(appUpdate.received) }} of {{ mb(appUpdate.total) }}</template>
-          <template v-else>{{ mb(appUpdate.received) }} so far</template>
-          · you can keep working
+          <template v-if="appUpdate.total">{{ mb(appUpdate.received) }} of {{ mb(appUpdate.total) }}.</template>
+          <template v-else>{{ mb(appUpdate.received) }} so far.</template>
+          You can keep working.
         </p>
       </template>
 
       <template v-else-if="appUpdate.status === 'ready'">
-        <p>Restart Scout to finish. It takes a few seconds and reopens by itself.</p>
+        <p>Restart Scout IDE to finish. It takes a few seconds and reopens by itself.</p>
         <p v-if="props.unsavedCount > 0" class="unsaved">
-          <TriangleAlert :size="13" />
+          <TriangleAlert :size="13" aria-hidden="true" />
           {{ props.unsavedCount }} unsaved {{ props.unsavedCount === 1 ? 'file' : 'files' }}. Save before
           restarting.
-          <button class="link" @click="emit('save-all')">Save all</button>
+          <button type="button" class="link" @click="emit('save-all')">Save All</button>
         </p>
         <footer>
-          <button class="ghost" @click="dismissAppUpdate">Later</button>
-          <button class="primary" @click="installAppUpdate">
-            <RefreshCw :size="13" /> Restart now
+          <button type="button" class="ghost" @click="dismissAppUpdate">Later</button>
+          <button type="button" class="primary" @click="installAppUpdate">
+            <RefreshCw :size="13" aria-hidden="true" /> Restart Now
           </button>
         </footer>
       </template>
 
       <template v-else-if="appUpdate.status === 'installing'">
-        <div class="bar unknown"><span style="width: 100%"></span></div>
-        <p class="small">Scout will close and reopen.</p>
+        <div class="bar unknown" role="progressbar" aria-label="Installing the update"><span style="width: 100%"></span></div>
+        <p class="small">Scout IDE will close and reopen.</p>
       </template>
 
       <template v-else>
         <p>{{ appUpdate.error }}</p>
         <footer>
-          <button class="ghost" @click="dismissAppUpdate">Close</button>
-          <button class="primary" @click="retryAppUpdate">Try again</button>
+          <button type="button" class="ghost" @click="dismissAppUpdate">Close</button>
+          <button type="button" class="primary" @click="retryAppUpdate">Try Again</button>
         </footer>
       </template>
     </aside>
@@ -131,6 +176,17 @@ const title = computed(() => {
 </template>
 
 <style scoped>
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
 .update-prompt {
   position: fixed;
   top: 52px;

@@ -4,6 +4,7 @@ import { Copy, Check, CornerDownLeft } from 'lucide-vue-next';
 import Scout from '@/components/scout/Scout.vue';
 import { formatSnippet, type RedLookupEntry } from '@/composables/useBackend';
 import { prefs, type SnippetLang } from '@/composables/usePreferences';
+import { getShortcutKeys } from '@/composables/useKeybindings';
 
 const props = defineProps<{
   entry: RedLookupEntry | null;
@@ -14,7 +15,15 @@ const emit = defineEmits<{
 }>();
 
 const copiedKey = ref<string | null>(null);
+const copyFailed = ref(false);
 const localLang = ref<SnippetLang>(prefs.snippetLang);
+
+const LANGS: Array<{ id: SnippetLang; label: string }> = [
+  { id: 'lua', label: 'Lua' },
+  { id: 'invoke', label: 'InvokeNative' },
+  { id: 'js', label: 'JS' },
+  { id: 'cs', label: 'C#' },
+];
 
 const parsedParams = computed<Array<{ name: string; type: string; description?: string }>>(() => {
   if (!props.entry?.params_json) return [];
@@ -30,11 +39,18 @@ const snippet = computed(() =>
 );
 
 async function copyText(key: string, val: string) {
-  await navigator.clipboard.writeText(val);
-  copiedKey.value = key;
+  try {
+    await navigator.clipboard.writeText(val);
+    copyFailed.value = false;
+    copiedKey.value = key;
+  } catch {
+    copiedKey.value = null;
+    copyFailed.value = true;
+  }
   window.setTimeout(() => {
     if (copiedKey.value === key) copiedKey.value = null;
-  }, 1200);
+    copyFailed.value = false;
+  }, 1600);
 }
 </script>
 
@@ -42,10 +58,11 @@ async function copyText(key: string, val: string) {
   <div class="inspector">
     <div v-if="!entry" class="inspector-empty">
       <Scout :size="44" mood="idle" />
-      <p class="fell">Click any inline hash pill or press <span class="kbd">Ctrl+K</span></p>
-      <span class="muted">
-        Scout resolves RDR3 natives, controls, blips, peds, objects &amp; vehicles straight from your local RedLookup SQLite FTS5 engine.
-      </span>
+      <p class="fell">
+        Click a highlighted native or hash in your code, or press
+        <span class="kbd">{{ getShortcutKeys('redlookup') }}</span> to search.
+      </p>
+      <span class="muted">Details and ready-to-paste code show up here.</span>
     </div>
 
     <template v-else>
@@ -53,7 +70,7 @@ async function copyText(key: string, val: string) {
         <span class="kind-chip">{{ entry.kind }}</span>
         <span v-if="entry.namespace" class="mono muted">{{ entry.namespace }}</span>
         <span v-if="entry.apiset" class="ctx-badge" :class="`ctx-${entry.apiset}`">{{ entry.apiset }}</span>
-        <span v-if="entry.build" class="kbd">b{{ entry.build }}</span>
+        <span v-if="entry.build" class="build-chip">Since game build {{ entry.build }}</span>
       </div>
 
       <h3 class="inspector-title">
@@ -61,28 +78,50 @@ async function copyText(key: string, val: string) {
       </h3>
 
       <div class="copy-rows">
-        <button class="copy-row" @click="copyText('name', entry.name)">
+        <button
+          type="button"
+          class="copy-row"
+          title="Copy the name"
+          :aria-label="`Copy the name ${entry.name}`"
+          @click="copyText('name', entry.name)"
+        >
           <span class="muted">Name</span>
           <code class="mono">{{ entry.name }}</code>
-          <Check v-if="copiedKey === 'name'" :size="13" class="ok" />
-          <Copy v-else :size="13" class="muted" />
+          <Check v-if="copiedKey === 'name'" :size="13" class="ok" aria-hidden="true" />
+          <Copy v-else :size="13" class="muted" aria-hidden="true" />
         </button>
-        <button class="copy-row" @click="copyText('hex', entry.hash_hex)">
-          <span class="muted">Hex</span>
+        <button
+          type="button"
+          class="copy-row"
+          title="Copy the hash"
+          :aria-label="`Copy the hash ${entry.hash_hex}`"
+          @click="copyText('hex', entry.hash_hex)"
+        >
+          <span class="muted">Hash</span>
           <code class="mono">{{ entry.hash_hex }}</code>
-          <Check v-if="copiedKey === 'hex'" :size="13" class="ok" />
-          <Copy v-else :size="13" class="muted" />
+          <Check v-if="copiedKey === 'hex'" :size="13" class="ok" aria-hidden="true" />
+          <Copy v-else :size="13" class="muted" aria-hidden="true" />
         </button>
-        <button v-if="entry.hash_signed != null" class="copy-row" @click="copyText('signed', String(entry.hash_signed))">
-          <span class="muted">Signed</span>
+        <button
+          v-if="entry.hash_signed != null"
+          type="button"
+          class="copy-row"
+          title="Copy the signed hash"
+          :aria-label="`Copy the signed hash ${entry.hash_signed}`"
+          @click="copyText('signed', String(entry.hash_signed))"
+        >
+          <span class="muted">Signed hash</span>
           <code class="mono">{{ entry.hash_signed }}</code>
-          <Check v-if="copiedKey === 'signed'" :size="13" class="ok" />
-          <Copy v-else :size="13" class="muted" />
+          <Check v-if="copiedKey === 'signed'" :size="13" class="ok" aria-hidden="true" />
+          <Copy v-else :size="13" class="muted" aria-hidden="true" />
         </button>
         <div v-if="entry.key_hint" class="copy-row static">
-          <span class="muted">Default Key</span>
+          <span class="muted">Default key</span>
           <span class="kbd">{{ entry.key_hint }}</span>
         </div>
+        <span class="copy-note" role="status">
+          {{ copiedKey ? 'Copied.' : copyFailed ? 'Could not copy. Select the text and press Ctrl+C.' : '' }}
+        </span>
       </div>
 
       <div v-if="parsedParams.length > 0" class="params-block">
@@ -92,37 +131,39 @@ async function copyText(key: string, val: string) {
           <code class="mono param-name">{{ p.name }}</code>
         </div>
         <div v-if="entry.return_type" class="param-row ret">
-          <span class="muted">returns</span>
+          <span class="muted">Returns</span>
           <code class="mono param-type">{{ entry.return_type }}</code>
         </div>
       </div>
 
       <div v-if="entry.description" class="desc-block">
-        <div class="section-label">Notes</div>
+        <div class="section-label">About</div>
         <p class="desc-text">{{ entry.description }}</p>
       </div>
 
       <div class="snippet-block">
-        <div class="lang-tabs">
+        <div class="lang-tabs" role="group" aria-label="Code style">
           <button
-            v-for="l in (['lua', 'invoke', 'js', 'cs'] as SnippetLang[])"
-            :key="l"
+            v-for="l in LANGS"
+            :key="l.id"
+            type="button"
             class="lang-tab"
-            :class="{ active: localLang === l }"
-            @click="localLang = l"
+            :class="{ active: localLang === l.id }"
+            :aria-pressed="localLang === l.id"
+            @click="localLang = l.id"
           >
-            {{ l === 'invoke' ? 'InvokeNative' : l.toUpperCase() }}
+            {{ l.label }}
           </button>
         </div>
         <pre class="snippet-pre">{{ snippet }}</pre>
         <div class="snippet-actions">
-          <button class="btn-primary" @click="emit('insert', snippet)">
-            <CornerDownLeft :size="13" /> Insert
+          <button type="button" class="btn-primary" title="Insert this code at the cursor" @click="emit('insert', snippet)">
+            <CornerDownLeft :size="13" aria-hidden="true" /> Insert
           </button>
-          <button class="btn-ghost" @click="copyText('snip', snippet)">
-            <Check v-if="copiedKey === 'snip'" :size="13" class="ok" />
-            <Copy v-else :size="13" />
-            Copy
+          <button type="button" class="btn-ghost" @click="copyText('snip', snippet)">
+            <Check v-if="copiedKey === 'snip'" :size="13" class="ok" aria-hidden="true" />
+            <Copy v-else :size="13" aria-hidden="true" />
+            {{ copiedKey === 'snip' ? 'Copied' : 'Copy' }}
           </button>
         </div>
       </div>
@@ -203,6 +244,25 @@ async function copyText(key: string, val: string) {
 .copy-row:not(.static):hover {
   border-color: var(--acc-border);
 }
+.copy-row:focus-visible,
+.lang-tab:focus-visible,
+.btn-primary:focus-visible,
+.btn-ghost:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+.copy-note {
+  font-size: 11px;
+  color: var(--muted);
+}
+.build-chip {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--chip);
+  border: 1px solid var(--line2);
+  color: var(--muted);
+}
 .copy-row code {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -267,6 +327,8 @@ async function copyText(key: string, val: string) {
 .lang-tab.active {
   background: var(--acc-soft);
   color: var(--acc);
+  font-weight: 700;
+  box-shadow: inset 0 -2px 0 var(--acc);
 }
 .snippet-pre {
   margin: 0;

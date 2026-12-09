@@ -52,8 +52,10 @@ import {
   refreshMemoryAndSkills,
   slmStatus,
 } from '@/composables/useAgentConfig';
+import { askUser } from '@/composables/useConfirm';
 import {
   backend,
+  friendlyError,
   isTauriRuntime,
   type AgentMessage,
   type AgentStreamEvent,
@@ -79,7 +81,7 @@ const emit = defineEmits<{
   (e: 'insert-code', code: string): void;
   (e: 'open-file', path: string): void;
   (e: 'inspect-checkpoint-diff', cp: CheckpointSummary): void;
-  (e: 'files-edited', paths: string[]): void;
+  (e: 'files-edited', paths: string[], quiet?: boolean): void;
   (e: 'open-settings', section?: SettingsSection): void;
   (e: 'consume-pending'): void;
   (e: 'toast', msg: string): void;
@@ -114,6 +116,8 @@ const budget = ref<ContextBudgetInfo>({
 
 const promptText = ref('');
 const sending = ref(false);
+const stopping = ref(false);
+const revertedIds = ref<Set<string>>(new Set());
 const liveStatus = ref('');
 const liveSteps = ref<AgentStreamEvent[]>([]);
 const chat = ref<ChatItem[]>([]);
@@ -201,7 +205,7 @@ async function attachWorkspaceFile(f: QuickFileEntry) {
       content: `File: ${f.path}\n\`\`\`\n${content.slice(0, 4200)}\n\`\`\``,
     });
   } catch (err) {
-    emit('toast', `Could not read ${f.name}: ${String(err)}`);
+    emit('toast', `Could not read ${f.name}. ${friendlyError(err)}`);
   }
 }
 
@@ -228,7 +232,7 @@ function attachDiagnosticsContext() {
   const list = props.activeDiagnostics ?? [];
   const text =
     list.length === 0
-      ? 'No active diagnostics in the current file.'
+      ? 'No problems found in the current file.'
       : list
           .map(
             (d) =>
@@ -237,7 +241,7 @@ function attachDiagnosticsContext() {
           .join('\n');
   addAttachment({
     kind: 'diagnostics',
-    label: `${list.length} diagnostics`,
+    label: `${list.length} ${list.length === 1 ? 'problem' : 'problems'}`,
     content: text,
   });
 }
@@ -261,7 +265,7 @@ function attachWorldMapContext() {
     .join('\n');
   addAttachment({
     kind: 'map',
-    label: `${feats.length} map zones/blips`,
+    label: `${feats.length} zones and blips`,
     content: summary || 'No map features placed yet.',
   });
 }
@@ -269,8 +273,55 @@ function attachWorldMapContext() {
 function executePlanFromReply() {
   agentConfig.executionMode = 'build';
   sendPrompt(
-    'Execute the plan above step-by-step now. Apply surgical edits with checkpoints, verify every Lua file with the simulator and RedLookup hash check, and fix any issues automatically.'
+    'Go ahead with the plan above, one step at a time. Check every Lua file you change in the simulator, verify native hashes with RedLookup, and fix any problems you find.'
   );
+}
+
+/** What each of Scout's tools does, in words (the raw ids mean nothing to most people). */
+const TOOL_LABELS: Record<string, string> = {
+  read_file: 'Read a file',
+  list_directory: 'Looked in a folder',
+  glob_files: 'Looked for files',
+  search_workspace: 'Searched your folder',
+  edit_file: 'Edited a file',
+  write_file: 'Wrote a file',
+  lint_lua_file: 'Checked for problems',
+  simulate_lua: 'Ran it in the simulator',
+  trigger_hmr_reload: 'Reloaded it in game',
+  spawn_subagent: 'Explored your folder',
+  redlookup_search: 'Searched RedLookup',
+  redlookup_verify_hash: 'Checked a hash',
+  redlookup_mcp_call: 'Asked RedLookup',
+  load_skill: 'Opened a skill',
+  memory_save: 'Saved a note',
+  memory_search: 'Looked through notes',
+  memory_forget: 'Removed a note',
+};
+const TOOL_DOING: Record<string, string> = {
+  read_file: 'Reading a file',
+  list_directory: 'Looking in a folder',
+  glob_files: 'Looking for files',
+  search_workspace: 'Searching your folder',
+  edit_file: 'Editing a file',
+  write_file: 'Writing a file',
+  lint_lua_file: 'Checking for problems',
+  simulate_lua: 'Running it in the simulator',
+  trigger_hmr_reload: 'Reloading it in game',
+  spawn_subagent: 'Exploring your folder',
+  redlookup_search: 'Searching RedLookup',
+  redlookup_verify_hash: 'Checking a hash',
+  redlookup_mcp_call: 'Asking RedLookup',
+  load_skill: 'Opening a skill',
+  memory_save: 'Saving a note',
+  memory_search: 'Looking through notes',
+  memory_forget: 'Removing a note',
+};
+function toolLabel(tool: string): string {
+  return TOOL_LABELS[tool] ?? tool.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
+}
+const ATTACH_KIND_LABELS: Record<string, string> = { file: 'File', native: 'RedLookup', diagnostics: 'Problems', map: 'Map' };
+function attachLabel(a: { kind: string; label: string }): string {
+  return `${ATTACH_KIND_LABELS[a.kind] ?? a.kind}: ${a.label}`;
 }
 
 const installProgressLine = computed(() => {
@@ -403,10 +454,9 @@ function formatInlineHtml(text: string): string {
 }
 
 function summarizeTraces(traces: AgentToolTrace[]): string {
-  if (traces.length === 1) return traces[0].summary || traces[0].tool;
-  const okCount = traces.filter((t) => t.ok).length;
-  const first = traces[0]?.tool;
-  return `Ran ${traces.length} steps (${okCount} ok) · ${first}…`;
+  if (traces.length === 1) return traces[0].summary || toolLabel(traces[0].tool);
+  const failed = traces.filter((t) => !t.ok).length;
+  return `${traces.length} steps${failed ? ` · ${failed} did not work` : ''}`;
 }
 
 async function copySnippet(code: string, key: string) {
@@ -417,7 +467,7 @@ async function copySnippet(code: string, key: string) {
       if (copiedKey.value === key) copiedKey.value = null;
     }, 1500);
   } catch {
-    emit('toast', 'Could not copy to clipboard');
+    emit('toast', 'Could not copy that to the clipboard.');
   }
 }
 
@@ -425,13 +475,14 @@ async function toggleLocalScout() {
   try {
     if (slmStatus.value?.running) {
       slmStatus.value = await backend.stopSlm();
-      emit('toast', 'Stopped Scout 1.0');
+      emit('toast', 'Built-in model stopped.');
     } else {
+      emit('toast', 'Starting the built-in model. This can take a minute.');
       slmStatus.value = await backend.startSlm();
-      emit('toast', `Started ${slmStatus.value.model_tier}`);
+      emit('toast', 'Built-in model started.');
     }
   } catch (err) {
-    emit('toast', String(err));
+    emit('toast', `Could not ${slmStatus.value?.running ? 'stop' : 'start'} the built-in model. ${friendlyError(err)}`);
   }
 }
 
@@ -455,27 +506,60 @@ function openModelSetup() {
 async function revertCheckpoint(cp: CheckpointSummary) {
   try {
     const restoredPath = await backend.revertCheckpoint(cp.id);
-    emit('files-edited', [restoredPath]);
-    emit('toast', `Reverted ${restoredPath.split(/[\\/]/).pop()}`);
+    revertedIds.value = new Set([...revertedIds.value, cp.id]);
+    emit('files-edited', [restoredPath], true);
+    emit('toast', `Put ${restoredPath.split(/[\\/]/).pop()} back the way it was.`);
   } catch (err) {
-    emit('toast', `Revert failed: ${String(err)}`);
+    emit('toast', `Could not undo this edit. ${friendlyError(err)}`);
   }
 }
 
 async function compactNow() {
-  if (chat.value.length < 2) return;
+  if (chat.value.length < 2 || sending.value) return;
+  const session = sessionId.value;
   const history: AgentMessage[] = chat.value.map((c) => ({ role: c.role, content: c.content }));
-  const res = await backend.compactAgentHistory(history, activeProviderId.value, true);
-  budget.value = res.budget;
-  chat.value = res.history.map((m, idx) => ({
-    id: `cmp-${Date.now()}-${idx}`,
-    role: m.role === 'assistant' ? 'assistant' : 'user',
-    content: m.content,
-  }));
-  emit('toast', `Compacted context to ${res.budget.usage_pct}%`);
+  try {
+    const res = await backend.compactAgentHistory(history, activeProviderId.value, true);
+    if (session !== sessionId.value || sending.value) return;
+    budget.value = res.budget;
+    chat.value = res.history.map((m, idx) => ({
+      id: `cmp-${Date.now()}-${idx}`,
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: m.content,
+    }));
+    emit('toast', 'Chat summarized.');
+  } catch (err) {
+    emit('toast', `Could not summarize this chat. ${friendlyError(err)}`);
+  }
 }
 
-function startNewSession() {
+/** Ask Scout to stop. The run ends at its next safe point and reports what it had done. */
+async function stopRun() {
+  if (!sending.value || stopping.value) return;
+  stopping.value = true;
+  liveStatus.value = 'Stopping…';
+  try {
+    await backend.stopScoutAgent();
+  } catch {
+    // Nothing to stop, or the run is already ending on its own.
+  }
+}
+
+async function startNewSession() {
+  if (chat.value.length || sending.value) {
+    const answer = await askUser({
+      title: 'Start a new chat?',
+      message: sending.value
+        ? 'Scout will stop what it is doing and this chat will be cleared. Files it has already changed stay changed.'
+        : 'This chat will be cleared. Files Scout changed stay changed.',
+      buttons: [
+        { id: 'cancel', label: 'Cancel' },
+        { id: 'new', label: 'New Chat', kind: 'primary' },
+      ],
+    });
+    if (answer !== 'new') return;
+  }
+  if (sending.value) void stopRun();
   chat.value = [];
   liveSteps.value = [];
   sessionId.value = `session-${Date.now()}`;
@@ -485,8 +569,14 @@ function startNewSession() {
 async function sendPrompt(overrideText?: string) {
   const text = (overrideText ?? promptText.value).trim();
   if (!text || sending.value) return;
+  if (!activeModelConfigured.value) {
+    emit('toast', anyModelConfigured.value ? 'Choose a model first, from the menu under the message box.' : 'Set up a model first, then Scout can answer.');
+    if (overrideText) promptText.value = text;
+    return;
+  }
   promptText.value = '';
   modelMenuOpen.value = false;
+  const session = sessionId.value;
 
   const ctxTag = props.selectedText
     ? `${activeFileName.value || 'selection'} · ${props.selectedText.split('\n').length} lines`
@@ -501,11 +591,12 @@ async function sendPrompt(overrideText?: string) {
     role: 'user',
     content: text,
     contextLabel: ctxTag,
-    attachedLabels: sentAttachments.map((a) => `@${a.kind}: ${a.label}`),
+    attachedLabels: sentAttachments.map(attachLabel),
   });
   scrollToBottom();
 
   sending.value = true;
+  stopping.value = false;
   liveStatus.value = 'Thinking…';
   liveSteps.value = [];
 
@@ -515,6 +606,22 @@ async function sendPrompt(overrideText?: string) {
   }));
 
   try {
+    // The built-in model starts itself the first time it is needed.
+    if (agentConfig.mode === 'slm' && isTauriRuntime() && !slmStatus.value?.running) {
+      liveStatus.value = 'Starting the built-in model. This can take a minute…';
+      try {
+        slmStatus.value = await backend.startSlm();
+      } catch (err) {
+        throw new Error(`Could not start the built-in model. ${friendlyError(err)}`);
+      }
+      if (!stopping.value) liveStatus.value = 'Thinking…';
+    }
+    if (stopping.value || session !== sessionId.value) {
+      if (session === sessionId.value) {
+        chat.value.push({ id: `a-${Date.now()}`, role: 'assistant', content: 'Stopped.' });
+      }
+      return;
+    }
     const res = await backend.runScoutAgent({
       provider: activeProviderId.value,
       base_url:
@@ -539,6 +646,13 @@ async function sendPrompt(overrideText?: string) {
       prompt: text,
     });
 
+    // Files changed on disk whatever happened to the chat in the meantime.
+    if (res.edited_files.length > 0) {
+      emit('files-edited', res.edited_files);
+    }
+    refreshMemoryAndSkills(props.workspaceRoot);
+    // "New chat" was pressed while Scout worked: this answer belongs to a chat that is gone.
+    if (session !== sessionId.value) return;
     budget.value = res.budget;
     chat.value.push({
       id: `a-${Date.now()}`,
@@ -548,22 +662,20 @@ async function sendPrompt(overrideText?: string) {
       checkpoints: res.checkpoints,
       provider: res.provider_used,
       tracesExpanded: false,
-      wasPlanMode: sentMode === 'plan',
+      wasPlanMode: sentMode === 'plan' && !stopping.value,
     });
-    if (res.edited_files.length > 0) {
-      emit('files-edited', res.edited_files);
-    }
-    refreshMemoryAndSkills(props.workspaceRoot);
     scrollToBottom();
   } catch (err) {
+    if (session !== sessionId.value) return;
     chat.value.push({
       id: `e-${Date.now()}`,
       role: 'assistant',
-      content: `**Could not reach ${activeModelDisplayName.value}**\n\n${String(err)}\n\nOpen **Settings → Scout AI & Models** to start **Scout 1.0** locally or add a BYOK API key.`,
+      content: `**Scout could not answer.**\n\n${friendlyError(err)}\n\nYou can start the built-in model or add an API key in Settings, under Models.`,
     });
     scrollToBottom();
   } finally {
     sending.value = false;
+    stopping.value = false;
     liveStatus.value = '';
   }
 }
@@ -573,55 +685,81 @@ function handleOutsideClick() {
   if (modelMenuOpen.value) modelMenuOpen.value = false;
   if (mentionMenuOpen.value) mentionMenuOpen.value = false;
 }
+/** Escape closes an open menu first; with none open, it stops Scout. */
+function onPanelEscape(e: KeyboardEvent) {
+  if (modelMenuOpen.value || mentionMenuOpen.value) {
+    modelMenuOpen.value = false;
+    mentionMenuOpen.value = false;
+    e.stopPropagation();
+  } else if (sending.value) {
+    void stopRun();
+  }
+}
 
 onMounted(async () => {
   window.addEventListener('click', handleOutsideClick);
-  await Promise.all([refreshAgentHealth(), refreshMemoryAndSkills(props.workspaceRoot)]);
+  // Listen before anything slow, so the first progress lines of a run are never missed.
   if (isTauriRuntime()) {
-    unlistenStream = await listen<AgentStreamEvent>('scout-agent-event', (ev) => {
-      liveStatus.value = ev.payload.message;
-      if (
-        ev.payload.kind === 'tool_done' ||
-        ev.payload.kind === 'verify' ||
-        ev.payload.kind === 'checkpoint' ||
-        ev.payload.kind === 'compacted'
-      ) {
-        liveSteps.value = [...liveSteps.value.slice(-10), ev.payload];
-        scrollToBottom();
-      }
-    });
+    try {
+      unlistenStream = await listen<AgentStreamEvent>('scout-agent-event', (ev) => {
+        if (!sending.value || stopping.value) return;
+        const p = ev.payload;
+        liveStatus.value = p.kind === 'tool_start' && p.tool ? `${TOOL_DOING[p.tool] ?? toolLabel(p.tool)}…` : p.message;
+        if (p.kind === 'tool_done' || p.kind === 'verify' || p.kind === 'checkpoint' || p.kind === 'compacted') {
+          liveSteps.value = [...liveSteps.value.slice(-10), p];
+          scrollToBottom();
+        }
+      });
+    } catch {
+      // Without live progress the answer still arrives when Scout finishes.
+    }
+  }
+  try {
+    await Promise.all([refreshAgentHealth(), refreshMemoryAndSkills(props.workspaceRoot)]);
+  } catch {
+    // The setup card explains what is missing.
   }
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('click', handleOutsideClick);
   unlistenStream?.();
+  if (sending.value) void backend.stopScoutAgent().catch(() => {});
 });
 </script>
 
 <template>
-  <div class="agent-shell">
+  <div class="agent-shell" @keydown.escape="onPanelEscape">
     <!-- Minimal Modern Single-Row Header (Cursor / Claude Code / Zed style) -->
     <header class="agent-header">
       <div class="header-left">
-        <span class="status-dot" :class="{ ready: isReady }" :title="isReady ? 'Ready to answer' : 'Not ready yet'"></span>
+        <span
+          class="status-dot"
+          :class="{ ready: isReady }"
+          role="img"
+          :aria-label="isReady ? 'Ready to answer' : 'Not ready yet'"
+          :title="isReady ? 'Ready to answer' : 'Not ready yet'"
+        ></span>
         <span class="header-title">{{ modelStateLabel }}</span>
       </div>
       <div class="header-actions">
         <button
           v-if="chat.length >= 2"
           class="hdr-btn"
-          :title="`Compact context (${budget.usage_pct}% used)`"
+          :disabled="sending"
+          :title="`Summarize This Chat to Free Up Room (${budget.usage_pct}% full)`"
+          aria-label="Summarize this chat to free up room"
           @click="compactNow"
         >
           <Minimize2 :size="13" />
         </button>
-        <button class="hdr-btn" title="New chat" @click="startNewSession">
+        <button class="hdr-btn" title="New Chat" aria-label="New chat" @click="startNewSession">
           <Plus :size="14" />
         </button>
         <button
           class="hdr-btn"
-          title="Models, memory & skills"
+          title="Scout Settings"
+          aria-label="Scout settings"
           @click="emit('open-settings', 'ai')"
         >
           <Settings :size="13" />
@@ -636,7 +774,7 @@ onBeforeUnmount(() => {
         <Scout :size="44" :mood="sending ? 'fetching' : 'idle'" />
         <h3 class="empty-title">What are we building, partner?</h3>
         <p v-if="activeModelConfigured" class="empty-sub">
-          <strong>{{ activeModelDisplayName }}</strong> · {{ enabledSkillNames.length }} RedM skills &amp; {{ memories.length }} memories
+          <strong>{{ activeModelDisplayName }}</strong> · {{ enabledSkillNames.length }} {{ enabledSkillNames.length === 1 ? 'skill' : 'skills' }} · {{ memories.length }} {{ memories.length === 1 ? 'note' : 'notes' }}
         </p>
         <div v-else class="setup-card">
           <KeyRound :size="15" class="setup-ico" />
@@ -651,44 +789,49 @@ onBeforeUnmount(() => {
             </template>
           </div>
           <button v-if="slmInstall.running" class="setup-btn" @click="openModelSetup">View</button>
-          <button v-else-if="!anyModelConfigured" class="setup-btn" @click="openModelSetup">Set up</button>
+          <button v-else-if="!anyModelConfigured" class="setup-btn" @click="openModelSetup">Set Up</button>
         </div>
 
         <div class="starter-list">
           <button
             class="starter-card"
-            @click="sendPrompt('Audit my active Lua file for resmon, SQLi, native hashes, and onResourceStop HMR cleanup.')"
+            :disabled="!activeModelConfigured || !activeFilePath"
+            :title="!activeFilePath ? 'Open a file first' : undefined"
+            @click="sendPrompt('Check this file for bugs, slow loops, wrong native hashes and anything that is not cleaned up when the resource stops.')"
           >
             <ShieldCheck :size="14" class="starter-icon" />
             <div>
-              <strong>Audit active file</strong>
-              <span>Verify 0x hashes, 0.00ms resmon &amp; HMR teardown</span>
+              <strong>Check This File</strong>
+              <span>{{ activeFilePath ? 'Find bugs, slow loops and missing cleanup' : 'Open a file to use this' }}</span>
             </div>
           </button>
           <button
             class="starter-card"
-            @click="sendPrompt('Add a bcc-utils hold prompt with clean onResourceStop cleanup and simulate it.')"
+            :disabled="!activeModelConfigured"
+            @click="sendPrompt('Add a hold prompt using bcc-utils, clean it up when the resource stops, and test it in the simulator.')"
           >
             <Sparkles :size="14" class="starter-icon" />
             <div>
-              <strong>Add RedM hold prompt</strong>
-              <span>Verified control hash + Lua 5.4 simulation</span>
+              <strong>Add a Hold Prompt</strong>
+              <span>Scout writes it and tests it in the simulator</span>
             </div>
           </button>
           <button
             class="starter-card"
-            @click="sendPrompt('Spawn a read-only subagent to map my workspace resources and save key framework conventions to memory.')"
+            :disabled="!activeModelConfigured || !workspaceRoot"
+            :title="!workspaceRoot ? 'Open a folder first' : undefined"
+            @click="sendPrompt('Look through the resources in my folder and save notes about the frameworks and conventions they use. Do not change any files.')"
           >
             <Compass :size="14" class="starter-icon" />
             <div>
-              <strong>Map workspace → Memory</strong>
-              <span>Read-only subagent scan into persistent memory</span>
+              <strong>Learn My Server</strong>
+              <span>{{ workspaceRoot ? 'Scout reads your resources and saves notes about them' : 'Open a folder to use this' }}</span>
             </div>
           </button>
         </div>
 
         <div class="empty-links">
-          <button @click="emit('open-settings', 'memory')">Memory</button>
+          <button @click="emit('open-settings', 'memory')">Notes</button>
           <span>·</span>
           <button @click="emit('open-settings', 'skills')">Skills ({{ enabledSkillNames.length }})</button>
           <span>·</span>
@@ -714,17 +857,18 @@ onBeforeUnmount(() => {
         <div v-else class="turn-assistant">
           <!-- Collapsible Tool-Call Activity Bar (Claude Code / Cursor style) -->
           <div v-if="item.traces?.length" class="tool-accordion">
-            <button class="tool-summary" @click="item.tracesExpanded = !item.tracesExpanded">
+            <button class="tool-summary" :aria-expanded="Boolean(item.tracesExpanded)" @click="item.tracesExpanded = !item.tracesExpanded">
               <ChevronDown v-if="item.tracesExpanded" :size="13" />
               <ChevronRight v-else :size="13" />
-              <CheckCircle2 :size="12" class="ok" />
+              <AlertCircle v-if="item.traces.some((t) => !t.ok)" :size="12" class="err" />
+              <CheckCircle2 v-else :size="12" class="ok" />
               <span>{{ summarizeTraces(item.traces) }}</span>
             </button>
             <div v-if="item.tracesExpanded" class="tool-timeline">
               <div v-for="(tr, ti) in item.traces" :key="ti" class="tl-step">
                 <CheckCircle2 v-if="tr.ok" :size="11" class="ok" />
                 <AlertCircle v-else :size="11" class="err" />
-                <span class="tl-name">{{ tr.tool }}</span>
+                <span class="tl-name">{{ toolLabel(tr.tool) }}</span>
                 <span class="tl-msg">{{ tr.summary }}</span>
               </div>
             </div>
@@ -764,16 +908,21 @@ onBeforeUnmount(() => {
               <button class="edit-name" @click="emit('open-file', cp.path)">
                 {{ cp.path.split(/[\\/]/).pop() }}
               </button>
-              <span class="edit-tag">Edited</span>
+              <span class="edit-tag">{{ revertedIds.has(cp.id) ? 'Undone' : 'Edited' }}</span>
               <button
                 class="diff-cp-btn"
-                title="Inspect visual before/after diff of Scout's edit"
+                title="See what Scout changed in this file"
                 @click="emit('inspect-checkpoint-diff', cp)"
               >
-                <Diff :size="11" /> Diff
+                <Diff :size="11" /> See Changes
               </button>
-              <button class="revert-btn" title="Revert file to pre-edit checkpoint" @click="revertCheckpoint(cp)">
-                <Undo2 :size="11" /> Revert
+              <button
+                v-if="!revertedIds.has(cp.id)"
+                class="revert-btn"
+                title="Put this file back the way it was before this edit"
+                @click="revertCheckpoint(cp)"
+              >
+                <Undo2 :size="11" /> Undo
               </button>
             </div>
           </div>
@@ -781,23 +930,26 @@ onBeforeUnmount(() => {
           <!-- 1-Click Execute Plan CTA when reply came from Plan mode -->
           <div v-if="item.wasPlanMode && !sending" class="plan-exec-bar">
             <button class="plan-exec-btn" @click="executePlanFromReply">
-              <Rocket :size="12" /> Execute Plan in Build Mode (Auto-Verify)
+              <Rocket :size="12" /> Do This Plan
             </button>
           </div>
         </div>
       </template>
 
       <!-- Live Streaming Activity Card -->
-      <div v-if="sending" class="live-card">
+      <div v-if="sending" class="live-card" role="status" aria-live="polite">
         <div class="live-top">
           <Scout :size="20" mood="fetching" />
           <span class="live-label">{{ liveStatus || 'Scout is working…' }}</span>
+          <button class="live-stop" :disabled="stopping" @click="stopRun">
+            <Square :size="9" /> {{ stopping ? 'Stopping…' : 'Stop' }}
+          </button>
         </div>
         <div v-if="liveSteps.length" class="tool-timeline">
           <div v-for="(ev, idx) in liveSteps" :key="idx" class="tl-step">
             <CheckCircle2 v-if="ev.ok !== false" :size="11" class="ok" />
             <AlertCircle v-else :size="11" class="err" />
-            <span v-if="ev.tool" class="tl-name">{{ ev.tool }}</span>
+            <span v-if="ev.tool" class="tl-name">{{ toolLabel(ev.tool) }}</span>
             <span class="tl-msg">{{ ev.message }}</span>
           </div>
         </div>
@@ -816,38 +968,38 @@ onBeforeUnmount(() => {
             {{ selectedText.split('\n').length }} lines selected
           </span>
           <span v-for="(att, idx) in attachedItems" :key="`${att.kind}-${att.label}`" class="ctx-chip mention">
-            <span>@{{ att.kind }}: {{ att.label }}</span>
-            <button class="chip-x" title="Remove context" @click.stop="removeAttachment(idx)">
+            <span>{{ attachLabel(att) }}</span>
+            <button class="chip-x" title="Remove" :aria-label="`Remove ${att.label}`" @click.stop="removeAttachment(idx)">
               <X :size="10" />
             </button>
           </span>
         </div>
 
         <!-- Floating @Mention Context Popover -->
-        <div v-if="mentionMenuOpen" class="mention-popover" @click.stop>
+        <div v-if="mentionMenuOpen" class="mention-popover" role="dialog" aria-label="Attach to your message" @click.stop>
           <div class="mention-tabs">
-            <button :class="{ active: mentionTab === 'quick' }" @click="openMentionMenu('quick')">Quick</button>
-            <button :class="{ active: mentionTab === 'file' }" @click="openMentionMenu('file')">@file</button>
-            <button :class="{ active: mentionTab === 'native' }" @click="openMentionMenu('native')">@native</button>
-            <button class="mention-x" @click="mentionMenuOpen = false"><X :size="12" /></button>
+            <button :class="{ active: mentionTab === 'quick' }" :aria-pressed="mentionTab === 'quick'" @click="openMentionMenu('quick')">All</button>
+            <button :class="{ active: mentionTab === 'file' }" :aria-pressed="mentionTab === 'file'" @click="openMentionMenu('file')">Files</button>
+            <button :class="{ active: mentionTab === 'native' }" :aria-pressed="mentionTab === 'native'" @click="openMentionMenu('native')">RedLookup</button>
+            <button class="mention-x" aria-label="Close" @click="mentionMenuOpen = false"><X :size="12" /></button>
           </div>
 
           <div v-if="mentionTab === 'quick'" class="mention-list">
             <button class="mention-row" @click="openMentionMenu('file')">
               <FileCode2 :size="13" />
-              <div><strong>@file</strong><span>Attach any workspace file</span></div>
+              <div><strong>A File</strong><span>Any file in your folder</span></div>
             </button>
             <button class="mention-row" @click="openMentionMenu('native')">
               <BookOpenText :size="13" />
-              <div><strong>@native</strong><span>Attach verified RedLookup 0x hash &amp; signature</span></div>
+              <div><strong>From RedLookup</strong><span>A native, ped, object or control with its hash</span></div>
             </button>
             <button class="mention-row" @click="attachDiagnosticsContext">
               <AlertTriangle :size="13" />
-              <div><strong>@diagnostics</strong><span>Attach active RedM linter issues ({{ activeDiagnostics?.length ?? 0 }})</span></div>
+              <div><strong>This File's Problems</strong><span>{{ activeDiagnostics?.length ?? 0 }} found in the open file</span></div>
             </button>
             <button class="mention-row" @click="attachWorldMapContext">
               <MapPin :size="13" />
-              <div><strong>@map</strong><span>Attach RDR3 World Map PolyZones &amp; Blips ({{ mapFeatures.length }})</span></div>
+              <div><strong>Zones and Blips</strong><span>{{ mapFeatures.length }} placed on the map</span></div>
             </button>
           </div>
 
@@ -856,10 +1008,12 @@ onBeforeUnmount(() => {
               v-model="mentionQuery"
               type="text"
               class="mention-search"
-              placeholder="Filter workspace files…"
+              placeholder="Type a file name…"
+              aria-label="Find a file to attach"
             />
             <div class="mention-list">
-              <div v-if="!workspaceRoot" class="mention-empty">Open a workspace folder first.</div>
+              <div v-if="!workspaceRoot" class="mention-empty">Open a folder first.</div>
+              <div v-else-if="!filteredMentionFiles.length" class="mention-empty">No files match.</div>
               <button
                 v-for="f in filteredMentionFiles"
                 :key="f.path"
@@ -877,9 +1031,13 @@ onBeforeUnmount(() => {
               v-model="mentionQuery"
               type="text"
               class="mention-search"
-              placeholder="Search 29,967 RedLookup natives, peds, controls…"
+              placeholder="Search natives, peds, objects, controls…"
+              aria-label="Search RedLookup"
             />
             <div class="mention-list">
+              <div v-if="!mentionNatives.length" class="mention-empty">
+                {{ mentionQuery.trim() ? 'Nothing matches.' : 'Type to search.' }}
+              </div>
               <button
                 v-for="n in mentionNatives"
                 :key="n.id"
@@ -900,10 +1058,11 @@ onBeforeUnmount(() => {
           v-model="promptText"
           rows="2"
           class="composer-input"
+          aria-label="Message to Scout"
           :placeholder="
             agentConfig.executionMode === 'plan'
-              ? 'Plan mode (read-only) — type @ to attach @file, @native, @map…'
-              : 'Ask Scout to write, edit, or debug RedM Lua (type @ for context)…'
+              ? 'Ask Scout for a plan. Type @ to attach a file or native.'
+              : 'Ask Scout to write, change or fix something. Type @ to attach a file or native.'
           "
           @input="onComposerInput"
           @keydown.enter.exact.prevent="sendPrompt()"
@@ -915,18 +1074,20 @@ onBeforeUnmount(() => {
             <!-- @ Context Mention Button -->
             <button
               class="pill-ctl"
-              title="Attach @file, @native, @diagnostics, or @map context"
+              title="Attach a file, a native, this file's problems or your map zones"
+              :aria-expanded="mentionMenuOpen"
               @click.stop="mentionMenuOpen ? (mentionMenuOpen = false) : openMentionMenu('quick')"
             >
               <AtSign :size="11" />
-              <span>Context</span>
+              <span>Attach</span>
             </button>
 
             <!-- Build / Plan Single Toggle Pill -->
             <button
               class="pill-ctl"
               :class="{ plan: agentConfig.executionMode === 'plan' }"
-              title="Toggle Build (surgical edits + checkpoints) vs Plan (read-only)"
+              title="Build: Scout edits your files. Plan: Scout only suggests."
+              :aria-label="agentConfig.executionMode === 'build' ? 'Build mode: Scout edits your files. Switch to Plan.' : 'Plan mode: Scout only suggests. Switch to Build.'"
               @click="agentConfig.executionMode = agentConfig.executionMode === 'build' ? 'plan' : 'build'"
             >
               <Hammer v-if="agentConfig.executionMode === 'build'" :size="11" />
@@ -939,7 +1100,8 @@ onBeforeUnmount(() => {
               <button
                 class="pill-ctl model-ctl"
                 :class="{ attention: !activeModelConfigured }"
-                :title="activeModelConfigured ? 'Change model' : 'No model is set up yet'"
+                :title="activeModelConfigured ? 'Change Model' : 'No model is set up yet'"
+                :aria-expanded="modelMenuOpen"
                 @click="modelMenuOpen = !modelMenuOpen"
               >
                 <Cpu v-if="agentConfig.mode === 'slm'" :size="11" />
@@ -949,7 +1111,7 @@ onBeforeUnmount(() => {
               </button>
 
               <!-- Model picker: lists ONLY models that are actually set up on this machine / in this session -->
-              <div v-if="modelMenuOpen" class="model-popover">
+              <div v-if="modelMenuOpen" class="model-popover" role="dialog" aria-label="Choose a model">
                 <template v-if="anyModelConfigured">
                   <div class="pop-sec">Ready to use</div>
                   <div v-if="localModelInstalled" class="pop-row-split">
@@ -961,7 +1123,7 @@ onBeforeUnmount(() => {
                       <Cpu :size="13" class="pop-ico" />
                       <div class="pop-text">
                         <strong>{{ localModelName }}</strong>
-                        <span>{{ slmStatus?.running ? 'Running on this PC' : 'On this PC · not started' }}</span>
+                        <span>{{ slmStatus?.running ? 'Running on this PC' : 'On this PC · starts when you send a message' }}</span>
                       </div>
                       <Check v-if="agentConfig.mode === 'slm'" :size="13" class="pop-check" />
                     </button>
@@ -987,19 +1149,21 @@ onBeforeUnmount(() => {
 
                   <div class="pop-divider"></div>
                   <div class="pop-think-row">
-                    <span>Reasoning</span>
-                    <div class="pop-seg">
+                    <span>Thinking</span>
+                    <div class="pop-seg" role="group" aria-label="Thinking">
                       <button
                         :class="{ active: agentConfig.thinkingMode === 'fast' }"
+                        :aria-pressed="agentConfig.thinkingMode === 'fast'"
                         @click="agentConfig.thinkingMode = 'fast'"
                       >
-                        Fast
+                        Quick
                       </button>
                       <button
                         :class="{ active: agentConfig.thinkingMode === 'deep' }"
+                        :aria-pressed="agentConfig.thinkingMode === 'deep'"
                         @click="agentConfig.thinkingMode = 'deep'"
                       >
-                        Deep
+                        Thorough
                       </button>
                     </div>
                   </div>
@@ -1015,7 +1179,7 @@ onBeforeUnmount(() => {
                   :class="{ primary: !anyModelConfigured }"
                   @click="openModelSetup"
                 >
-                  <span>{{ anyModelConfigured ? 'Add or manage models' : 'Set up a model' }}</span>
+                  <span>{{ anyModelConfigured ? 'Add or Manage Models' : 'Set Up a Model' }}</span>
                   <ChevronRight :size="12" />
                 </button>
               </div>
@@ -1023,13 +1187,30 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="bar-right">
-            <span v-if="budget.usage_pct > 0" class="ctx-pct" title="Session context window usage">
+            <span
+              v-if="budget.usage_pct > 0"
+              class="ctx-pct"
+              :title="`Chat memory: ${budget.usage_pct}% full`"
+              :aria-label="`Chat memory: ${budget.usage_pct}% full`"
+            >
               {{ budget.usage_pct }}%
             </span>
             <button
+              v-if="sending"
+              class="send-circle stop"
+              :disabled="stopping"
+              :title="stopping ? 'Stopping…' : 'Stop (Esc)'"
+              aria-label="Stop Scout"
+              @click="stopRun"
+            >
+              <Square :size="11" />
+            </button>
+            <button
+              v-else
               class="send-circle"
-              :disabled="sending || !promptText.trim()"
-              title="Send (Enter)"
+              :disabled="!promptText.trim() || !activeModelConfigured"
+              :title="activeModelConfigured ? 'Send (Enter)' : 'Set up a model first'"
+              aria-label="Send"
               @click="sendPrompt()"
             >
               <ArrowUp :size="15" />
@@ -1576,6 +1757,25 @@ onBeforeUnmount(() => {
   opacity: 0.35;
   cursor: default;
 }
+.send-circle.stop {
+  background: var(--text);
+  color: var(--bg, var(--surface));
+}
+.live-stop {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line2);
+  font-size: 11.5px;
+  color: var(--text2);
+}
+.live-stop:hover:not(:disabled) { color: var(--text); border-color: var(--text2); }
+.live-stop:disabled { opacity: 0.6; }
+.starter-card:disabled { opacity: 0.5; cursor: default; }
+.hdr-btn:disabled { opacity: 0.4; cursor: default; }
 
 /* Upward Model Picker Popover — anchored cleanly to composer card width (zero viewport clipping) */
 .picker-anchor {
@@ -1862,7 +2062,6 @@ onBeforeUnmount(() => {
   background: var(--code);
   color: var(--text);
   font-size: 11.5px;
-  outline: none;
 }
 .mention-list {
   max-height: 210px;

@@ -4,6 +4,7 @@ import {
   GitBranch,
   RefreshCw,
   Check,
+  X,
   Plus,
   Minus,
   ShieldCheck,
@@ -24,6 +25,7 @@ import {
   backend,
   friendlyError,
   isTauriRuntime,
+  type GitFileChange,
   type GitSetupInfo,
   type GitStatusSummary,
   type PackageZipResult,
@@ -31,9 +33,12 @@ import {
   type ResourceInfo,
 } from '@/composables/useBackend';
 import {
+  activeModelConfigured,
   activeModelId,
   activeProviderId,
   agentConfig,
+  refreshAgentHealth,
+  slmStatus,
 } from '@/composables/useAgentConfig';
 
 const props = defineProps<{
@@ -44,6 +49,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'open-file', path: string, line?: number): void;
   (e: 'toast', msg: string): void;
+  /** A pull from GitHub finished, so files on disk may differ from what is open in tabs. */
+  (e: 'pulled'): void;
 }>();
 
 export type GitView = 'git' | 'release' | 'setup';
@@ -55,17 +62,33 @@ const gitLoading = ref(false);
 const gitStatus = ref<GitStatusSummary | null>(null);
 const selectedFile = ref<string | null>(null);
 const diffText = ref('');
+const diffError = ref<string | null>(null);
 const commitMsg = ref('');
 const committing = ref(false);
 const draftingMsg = ref(false);
+// Why "Draft with Scout" did not write a message. Shown under the box until the next try.
+const draftNote = ref<string | null>(null);
 
 // ---------- Git & GitHub setup ----------
+type SetupStep = 'init' | 'identity' | 'remote' | 'push' | 'pull';
 const desktop = isTauriRuntime();
 const setup = ref<GitSetupInfo | null>(null);
-const setupBusy = ref<'init' | 'identity' | 'remote' | 'push' | 'pull' | null>(null);
+const setupBusy = ref<SetupStep | null>(null);
 const idName = ref('');
 const idEmail = ref('');
 const remoteInput = ref('');
+
+const SETUP_FAILED: Record<SetupStep, string> = {
+  init: 'Could not start tracking this folder.',
+  identity: 'Could not save your name and email.',
+  remote: 'Could not connect to that repository.',
+  push: 'Could not push to GitHub.',
+  pull: 'Could not pull from GitHub.',
+};
+
+function baseName(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
+}
 
 async function loadSetup() {
   if (!props.workspaceRoot || !desktop) {
@@ -79,7 +102,7 @@ async function loadSetup() {
     if (!idEmail.value) idEmail.value = info.user_email;
     if (!remoteInput.value) remoteInput.value = info.remote_url;
   } catch (err) {
-    emit('toast', friendlyError(err));
+    emit('toast', `Could not check how Git is set up for this folder. ${friendlyError(err)}`);
   }
 }
 
@@ -105,13 +128,13 @@ const repoWebUrl = computed(() => {
   return m ? `https://${m[1]}/${m[2]}` : '';
 });
 
-async function runSetupStep(step: NonNullable<typeof setupBusy.value>, work: (root: string) => Promise<string>) {
+async function runSetupStep(step: SetupStep, work: (root: string) => Promise<string>) {
   if (!props.workspaceRoot || setupBusy.value) return;
   setupBusy.value = step;
   try {
     emit('toast', await work(props.workspaceRoot));
   } catch (err) {
-    emit('toast', friendlyError(err));
+    emit('toast', `${SETUP_FAILED[step]} ${friendlyError(err)}`);
   } finally {
     setupBusy.value = null;
     await loadGit();
@@ -121,20 +144,26 @@ async function runSetupStep(step: NonNullable<typeof setupBusy.value>, work: (ro
 const startTracking = () =>
   runSetupStep('init', async (root) => {
     await backend.gitInit(root);
-    return 'This folder is now a Git repository';
+    return 'Git is now tracking this folder.';
   });
 const saveIdentity = () =>
   runSetupStep('identity', async (root) => {
     await backend.gitSetIdentity(root, idName.value, idEmail.value);
-    return 'Saved your commit name and email for this project';
+    return 'Saved your name and email for commits in this folder.';
   });
 const connectRemote = () =>
   runSetupStep('remote', async (root) => {
     remoteInput.value = await backend.gitSetRemote(root, remoteInput.value);
-    return 'Connected to your GitHub repository';
+    return 'Connected to your GitHub repository.';
   });
 const pushToGithub = () => runSetupStep('push', (root) => backend.gitPush(root));
-const pullFromGithub = () => runSetupStep('pull', (root) => backend.gitPull(root));
+const pullFromGithub = () =>
+  runSetupStep('pull', async (root) => {
+    const msg = await backend.gitPull(root);
+    // Files on disk may have changed. The parent re-reads what it has open.
+    emit('pulled');
+    return msg;
+  });
 
 async function loadGit() {
   if (!props.workspaceRoot) {
@@ -146,15 +175,19 @@ async function loadGit() {
   void loadSetup();
   try {
     gitStatus.value = await backend.gitStatus(props.workspaceRoot);
-    if (gitStatus.value.files.length > 0 && !selectedFile.value) {
-      await selectDiffFile(gitStatus.value.files[0].path);
-    } else if (selectedFile.value) {
-      await selectDiffFile(selectedFile.value);
+    const files = gitStatus.value.files;
+    const current = selectedFile.value;
+    if (current && files.some((f) => f.path === current)) {
+      await selectDiffFile(current);
+    } else if (files.length > 0) {
+      await selectDiffFile(files[0].path);
     } else {
+      selectedFile.value = null;
       diffText.value = '';
+      diffError.value = null;
     }
   } catch (err) {
-    emit('toast', `Git error: ${String(err)}`);
+    emit('toast', `Could not read the Git status of this folder. ${friendlyError(err)}`);
   } finally {
     gitLoading.value = false;
   }
@@ -163,10 +196,15 @@ async function loadGit() {
 async function selectDiffFile(relPath: string) {
   if (!props.workspaceRoot) return;
   selectedFile.value = relPath;
+  diffError.value = null;
   try {
-    diffText.value = await backend.gitDiff(props.workspaceRoot, relPath);
+    const text = await backend.gitDiff(props.workspaceRoot, relPath);
+    if (selectedFile.value !== relPath) return; // another file was picked while this loaded
+    diffText.value = text;
   } catch (err) {
-    diffText.value = String(err);
+    if (selectedFile.value !== relPath) return;
+    diffText.value = '';
+    diffError.value = `Could not show the changes in ${baseName(relPath)}. ${friendlyError(err)}`;
   }
 }
 
@@ -176,7 +214,10 @@ async function toggleStage(relPath: string, unstage: boolean) {
     await backend.gitStage(props.workspaceRoot, relPath, unstage);
     await loadGit();
   } catch (err) {
-    emit('toast', String(err));
+    const what = unstage
+      ? `Could not take ${baseName(relPath)} out of the next commit.`
+      : `Could not add ${baseName(relPath)} to the next commit.`;
+    emit('toast', `${what} ${friendlyError(err)}`);
   }
 }
 
@@ -185,22 +226,33 @@ async function stageAll() {
   try {
     await backend.gitStage(props.workspaceRoot, '.', false);
     await loadGit();
-    emit('toast', 'Staged all changes');
+    emit('toast', 'Every change will be in the next commit.');
   } catch (err) {
-    emit('toast', String(err));
+    emit('toast', `Could not add every change to the next commit. ${friendlyError(err)}`);
   }
 }
 
+const commitHint = computed(() => {
+  if (!gitStatus.value?.is_git_repo) return 'Set up Git for this folder first';
+  if (!commitMsg.value.trim()) return 'Describe what you changed first';
+  return 'Save the staged changes as a commit';
+});
+
 async function commitStaged() {
   if (!props.workspaceRoot || !commitMsg.value.trim()) return;
+  if (gitStatus.value && !gitStatus.value.files.some((f) => f.staged)) {
+    emit('toast', 'Nothing is staged yet. Press Stage All, or the plus next to a file.');
+    return;
+  }
   committing.value = true;
   try {
     await backend.gitCommit(props.workspaceRoot, commitMsg.value.trim());
     commitMsg.value = '';
+    draftNote.value = null;
     await loadGit();
-    emit('toast', remoteDone.value ? 'Committed. Push to send it to GitHub.' : 'Committed');
+    emit('toast', remoteDone.value ? 'Committed. Push to send it to GitHub.' : 'Committed.');
   } catch (err) {
-    emit('toast', String(err));
+    emit('toast', `Could not commit. ${friendlyError(err)}`);
   } finally {
     committing.value = false;
   }
@@ -208,8 +260,21 @@ async function commitStaged() {
 
 async function draftAiCommitMessage() {
   if (!props.workspaceRoot || draftingMsg.value) return;
+  draftNote.value = null;
+  if (!gitStatus.value?.files.length) {
+    draftNote.value = 'There are no changes to describe yet.';
+    return;
+  }
   draftingMsg.value = true;
   try {
+    // Nothing else may have asked yet whether the built-in model is installed.
+    if (agentConfig.mode === 'slm' && slmStatus.value === null) {
+      await refreshAgentHealth().catch(() => {});
+    }
+    if (!activeModelConfigured.value) {
+      draftNote.value = 'Scout needs a model to draft this. Set one up in Settings, then Models.';
+      return;
+    }
     const fullDiff = await backend.gitDiff(props.workspaceRoot, null);
     const res = await backend.runScoutAgent({
       provider: activeProviderId.value,
@@ -227,14 +292,56 @@ async function draftAiCommitMessage() {
       history: [],
       prompt: `Write ONE concise Conventional Commit message (max 72 chars, no markdown quotes or explanation) for this RedM git diff:\n\n${fullDiff.slice(0, 3500)}`,
     });
-    commitMsg.value = res.reply.trim().split('\n')[0].replace(/^[`"'*]+|[`"'*]+$/g, '');
-  } catch {
-    const changed = gitStatus.value?.files.map((f) => f.path.split('/').pop()).slice(0, 3).join(', ');
-    commitMsg.value = changed ? `feat(redm): update ${changed}` : 'chore(redm): update resource files';
+    const drafted = res.reply.trim().split('\n')[0].replace(/^[`"'*]+|[`"'*]+$/g, '').trim();
+    if (drafted) commitMsg.value = drafted;
+    else draftNote.value = 'Scout did not suggest a message this time. Try again, or write your own.';
+  } catch (err) {
+    // No made-up message: the box stays as the user left it.
+    draftNote.value =
+      agentConfig.mode === 'slm'
+        ? `Scout could not draft a message. Check that the built-in model is started in Settings, then Models. ${friendlyError(err)}`
+        : `Scout could not draft a message. ${friendlyError(err)}`;
   } finally {
     draftingMsg.value = false;
   }
 }
+
+// ---------- What the status letters mean ----------
+const STATUS_WORDS: Record<string, string> = {
+  D: 'Deleted',
+  R: 'Renamed',
+  A: 'Added',
+  C: 'Copied',
+  M: 'Modified',
+  T: 'File type changed',
+};
+
+function statusWord(f: GitFileChange): string {
+  if (f.untracked) return 'Untracked (a new file)';
+  const code = f.code.toUpperCase();
+  if (code.includes('U') || code === 'AA' || code === 'DD') return 'Merge conflict';
+  for (const letter of ['D', 'R', 'A', 'C', 'M', 'T']) {
+    if (code.includes(letter)) return STATUS_WORDS[letter];
+  }
+  return 'Changed';
+}
+
+function statusLabel(f: GitFileChange): string {
+  const staging =
+    f.staged && f.unstaged
+      ? 'Partly staged for the next commit'
+      : f.staged
+        ? 'Staged for the next commit'
+        : 'Not staged yet';
+  return `${statusWord(f)}. ${staging}.`;
+}
+
+// The backend sends this sentence when there is nothing to compare.
+const NO_DIFF_TEXT = 'No diff changes for selection.';
+const hasDiff = computed(() => {
+  const text = diffText.value.trim();
+  return text !== '' && text !== NO_DIFF_TEXT;
+});
 
 const diffLines = computed(() =>
   diffText.value.split('\n').map((line) => ({
@@ -260,7 +367,7 @@ const targetOptions = computed(() => {
   const opts: Array<{ label: string; path: string }> = [];
   if (props.workspaceRoot) {
     opts.push({
-      label: `Workspace Root (${props.workspaceRoot.split(/[\\/]/).pop()})`,
+      label: `Whole folder (${baseName(props.workspaceRoot)})`,
       path: props.workspaceRoot,
     });
   }
@@ -283,14 +390,14 @@ watch(
 async function runAudit() {
   const target = selectedTargetDir.value || props.workspaceRoot;
   if (!target) {
-    emit('toast', 'Open a workspace folder first to run Escrow & Release Audit');
+    emit('toast', 'Open your server folder first.');
     return;
   }
   auditing.value = true;
   try {
     auditReport.value = await backend.auditRelease(target);
   } catch (err) {
-    emit('toast', `Audit failed: ${String(err)}`);
+    emit('toast', `Could not check ${baseName(target)} for problems. ${friendlyError(err)}`);
   } finally {
     auditing.value = false;
   }
@@ -302,12 +409,9 @@ async function buildReleaseZip() {
   packaging.value = true;
   try {
     lastZip.value = await backend.packageResourceZip(target);
-    emit(
-      'toast',
-      `Packaged ${lastZip.value.files_included} clean files -> ${lastZip.value.zip_path.split(/[\\/]/).pop()}`
-    );
+    emit('toast', `Created ${baseName(lastZip.value.zip_path)} with ${fileCount(lastZip.value.files_included)}.`);
   } catch (err) {
-    emit('toast', `Package failed: ${String(err)}`);
+    emit('toast', `Could not create the zip. ${friendlyError(err)}`);
   } finally {
     packaging.value = false;
   }
@@ -318,9 +422,76 @@ async function revealZip() {
   try {
     await backend.revealInExplorer(lastZip.value.zip_path);
   } catch (err) {
-    emit('toast', String(err));
+    emit('toast', `Could not show the zip in File Explorer. ${friendlyError(err)}`);
   }
 }
+
+function fileCount(n: number): string {
+  return `${n} ${n === 1 ? 'file' : 'files'}`;
+}
+
+/** A size in the unit that reads best: bytes, KB or MB. */
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} bytes`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(kb < 10 ? 1 : 0)} KB`;
+  return `${(kb / 1024).toFixed(1)} MB`;
+}
+
+/** Words for the score ring, so its meaning does not rest on colour. The colour steps are 85 and 60. */
+const scoreVerdict = computed(() => {
+  const report = auditReport.value;
+  if (!report) return { tone: 'bad', label: '' };
+  const tone = report.score >= 85 ? 'good' : report.score >= 60 ? 'warn' : 'bad';
+  const label =
+    report.issues.length === 0
+      ? 'Ready to release'
+      : tone === 'good'
+        ? 'Nearly ready'
+        : tone === 'warn'
+          ? 'Needs attention'
+          : 'Not ready yet';
+  return { tone, label };
+});
+
+const auditChecks = computed(() => {
+  const r = auditReport.value;
+  if (!r) return [];
+  return [
+    {
+      ok: r.has_fxmanifest,
+      missTone: 'bad',
+      label: 'fxmanifest.lua',
+      help: 'Every resource needs an fxmanifest.lua file.',
+    },
+    {
+      ok: r.has_rdr3_warning,
+      missTone: 'bad',
+      label: 'RedM warning line',
+      help: 'RedM will not load a resource without the rdr3_warning line in fxmanifest.lua.',
+    },
+    {
+      ok: r.has_lua54,
+      missTone: 'warn',
+      label: 'Lua 5.4',
+      help: "The line lua54 'yes' in fxmanifest.lua. Cfx escrow needs it.",
+    },
+    {
+      ok: r.has_escrow_ignore,
+      missTone: 'warn',
+      label: 'escrow_ignore',
+      help: 'The escrow_ignore list in fxmanifest.lua names the files buyers can still edit, such as config.lua.',
+    },
+  ];
+});
+
+const SEVERITY_WORDS: Record<string, string> = { error: 'Error', warning: 'Warning', info: 'Tip' };
+const CATEGORY_WORDS: Record<string, string> = {
+  escrow: 'Escrow',
+  secret: 'Secret',
+  manifest: 'Manifest',
+  hygiene: 'Cleanup',
+};
 
 watch(() => props.workspaceRoot, loadGit);
 onMounted(() => {
@@ -333,43 +504,63 @@ onMounted(() => {
   <div class="gr-shell">
     <header class="gr-header">
       <div class="gr-brand">
-        <GitBranch :size="15" class="gr-ico" />
+        <GitBranch :size="15" class="gr-ico" aria-hidden="true" />
         <span class="gr-title">Git &amp; Release</span>
         <span v-if="gitStatus?.is_git_repo" class="gr-branch" title="Current branch">
-          <GitBranch :size="11" /> {{ gitStatus.branch }}
+          <GitBranch :size="11" aria-hidden="true" /> {{ gitStatus.branch }}
         </span>
         <!-- Sync lives next to the branch once a GitHub repository is connected -->
         <template v-if="remoteDone">
-          <button class="sm-btn" :disabled="setupBusy !== null" title="Get the latest commits from GitHub" @click="pullFromGithub">
-            <ArrowDown :size="11" /> {{ setupBusy === 'pull' ? 'Pulling…' : 'Pull' }}
-            <span v-if="setup?.behind" class="sync-count">{{ setup.behind }}</span>
+          <button
+            type="button"
+            class="sm-btn"
+            :disabled="setupBusy !== null"
+            title="Get the latest commits from GitHub"
+            @click="pullFromGithub"
+          >
+            <ArrowDown :size="11" aria-hidden="true" /> {{ setupBusy === 'pull' ? 'Pulling…' : 'Pull' }}
+            <span v-if="setup?.behind" class="sync-count" :title="`${setup.behind} to pull`">{{ setup.behind }}</span>
           </button>
           <button
+            type="button"
             class="sm-btn"
             :class="{ primary: (setup?.ahead ?? 0) > 0 || (setup?.has_commits && !setup?.has_upstream) }"
             :disabled="setupBusy !== null"
             title="Send your commits to GitHub"
             @click="pushToGithub"
           >
-            <ArrowUp :size="11" /> {{ setupBusy === 'push' ? 'Pushing…' : 'Push' }}
-            <span v-if="setup?.ahead" class="sync-count">{{ setup.ahead }}</span>
+            <ArrowUp :size="11" aria-hidden="true" /> {{ setupBusy === 'push' ? 'Pushing…' : 'Push' }}
+            <span v-if="setup?.ahead" class="sync-count" :title="`${setup.ahead} to push`">{{ setup.ahead }}</span>
           </button>
         </template>
       </div>
-      <div class="gr-tabs">
-        <button :class="{ active: activeSubTab === 'git' }" @click="activeSubTab = 'git'">
-          <GitBranch :size="12" /> Changes ({{ gitStatus?.files.length ?? 0 }})
-        </button>
-        <button :class="{ active: activeSubTab === 'release' }" @click="activeSubTab = 'release'; if (!auditReport) runAudit()">
-          <Package :size="12" /> Package a Release
+      <div class="gr-tabs" role="group" aria-label="Git and release pages">
+        <button
+          type="button"
+          :class="{ active: activeSubTab === 'git' }"
+          :aria-pressed="activeSubTab === 'git'"
+          @click="activeSubTab = 'git'"
+        >
+          <GitBranch :size="12" aria-hidden="true" /> Changes ({{ gitStatus?.files.length ?? 0 }})
         </button>
         <button
+          type="button"
+          :class="{ active: activeSubTab === 'release' }"
+          :aria-pressed="activeSubTab === 'release'"
+          @click="activeSubTab = 'release'; if (!auditReport) runAudit()"
+        >
+          <Package :size="12" aria-hidden="true" /> Package a Release
+        </button>
+        <button
+          type="button"
           :class="{ active: activeSubTab === 'setup' }"
-          :title="setupComplete ? `Connected to ${repoShortName}` : 'Set up Git and connect this project to GitHub'"
+          :aria-pressed="activeSubTab === 'setup'"
+          :title="setupComplete ? `Connected to ${repoShortName}` : 'Set up Git and connect this folder to GitHub'"
           @click="activeSubTab = 'setup'"
         >
-          <Github :size="12" /> {{ setupComplete ? repoShortName : 'Connect GitHub' }}
-          <span class="setup-dot" :class="{ ok: setupComplete }"></span>
+          <Github :size="12" aria-hidden="true" /> {{ setupComplete ? repoShortName : 'Connect GitHub' }}
+          <span class="setup-dot" :class="{ ok: setupComplete }" aria-hidden="true"></span>
+          <span class="sr-only">{{ setupComplete ? 'Connected' : 'Not connected yet' }}</span>
         </button>
       </div>
     </header>
@@ -380,9 +571,18 @@ onMounted(() => {
         <div class="git-bar">
           <strong>Changes</strong>
           <div class="git-bar-actions">
-            <button class="sm-btn" title="Stage all" @click="stageAll"><Plus :size="11" /> Stage All</button>
-            <button class="sm-btn" title="Refresh Git status" @click="loadGit">
-              <RefreshCw :size="11" :class="{ spin: gitLoading }" />
+            <button type="button" class="sm-btn" title="Include every change in the next commit" @click="stageAll">
+              <Plus :size="11" aria-hidden="true" /> Stage All
+            </button>
+            <button
+              type="button"
+              class="sm-btn"
+              title="Refresh the list of changes"
+              aria-label="Refresh the list of changes"
+              :aria-busy="gitLoading"
+              @click="loadGit"
+            >
+              <RefreshCw :size="11" :class="{ spin: gitLoading }" aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -391,64 +591,96 @@ onMounted(() => {
           <textarea
             v-model="commitMsg"
             rows="2"
-            placeholder="Commit message (e.g. feat(bounty): add Valentine polyzone)…"
+            aria-label="Commit message"
+            placeholder="Describe what you changed"
           ></textarea>
           <div class="git-commit-actions">
-            <button class="sm-btn" :disabled="draftingMsg || !gitStatus?.is_git_repo" @click="draftAiCommitMessage">
-              <Sparkles :size="11" /> {{ draftingMsg ? 'Drafting…' : 'Draft with Scout' }}
+            <button
+              type="button"
+              class="sm-btn"
+              :disabled="draftingMsg || !gitStatus?.is_git_repo"
+              :aria-busy="draftingMsg"
+              title="Scout reads your changes and writes a commit message for you to check"
+              @click="draftAiCommitMessage"
+            >
+              <Sparkles :size="11" aria-hidden="true" /> {{ draftingMsg ? 'Drafting…' : 'Draft with Scout' }}
             </button>
             <button
+              type="button"
               class="sm-btn primary"
               :disabled="committing || !commitMsg.trim() || !gitStatus?.is_git_repo"
+              :title="commitHint"
               @click="commitStaged"
             >
-              <Check :size="11" /> Commit
+              <Check :size="11" aria-hidden="true" /> {{ committing ? 'Committing…' : 'Commit' }}
             </button>
           </div>
+          <p v-if="draftNote" class="draft-note" role="status">{{ draftNote }}</p>
         </div>
 
         <div v-if="!workspaceRoot" class="git-empty">Open a folder to see what you've changed.</div>
         <div v-else-if="gitStatus && !gitStatus.is_git_repo" class="git-empty">
           <p>Git isn't tracking this folder yet, so there's no history to show.</p>
-          <button class="sm-btn primary" @click="activeSubTab = 'setup'"><Github :size="11" /> Set up Git &amp; GitHub</button>
+          <button type="button" class="sm-btn primary" @click="activeSubTab = 'setup'">
+            <Github :size="11" aria-hidden="true" /> Set Up Git &amp; GitHub
+          </button>
         </div>
         <div v-else class="git-files">
-          <button v-if="setup && !remoteDone" class="git-hint" @click="activeSubTab = 'setup'">
-            <Github :size="12" />
-            <span>Not on GitHub yet — your commits only live on this PC.</span>
+          <button v-if="setup && !remoteDone" type="button" class="git-hint" @click="activeSubTab = 'setup'">
+            <Github :size="12" aria-hidden="true" />
+            <span>Not on GitHub yet. Your commits only live on this PC.</span>
             <strong>Connect</strong>
           </button>
-          <div v-if="gitStatus?.files.length === 0" class="git-empty">Nothing to commit — everything is saved in Git.</div>
+          <div v-if="gitStatus?.files.length === 0" class="git-empty">Nothing to commit. Everything is saved in Git.</div>
           <div
             v-for="f in gitStatus?.files ?? []"
             :key="f.path"
             class="git-file"
             :class="{ active: selectedFile === f.path }"
-            @click="selectDiffFile(f.path)"
           >
-            <span class="gf-code" :class="{ staged: f.staged, untracked: f.untracked }">{{ f.code || '?' }}</span>
-            <span class="gf-path" :title="f.path">{{ f.path }}</span>
+            <button
+              type="button"
+              class="gf-main"
+              :aria-current="selectedFile === f.path ? 'true' : undefined"
+              @click="selectDiffFile(f.path)"
+            >
+              <span
+                class="gf-code"
+                :class="{ staged: f.staged, untracked: f.untracked }"
+                :title="statusLabel(f)"
+                aria-hidden="true"
+              >
+                {{ f.code || '?' }}
+              </span>
+              <span class="sr-only">{{ statusLabel(f) }}</span>
+              <span class="gf-path" :title="f.path">{{ f.path }}</span>
+              <Check v-if="f.staged" :size="11" class="gf-staged" aria-hidden="true" />
+            </button>
             <button
               v-if="f.staged"
+              type="button"
               class="gf-act"
-              title="Unstage"
-              @click.stop="toggleStage(f.path, true)"
+              title="Unstage: leave this file out of the next commit"
+              :aria-label="`Unstage ${f.path}`"
+              @click="toggleStage(f.path, true)"
             >
-              <Minus :size="11" />
+              <Minus :size="11" aria-hidden="true" />
             </button>
             <button
               v-else
+              type="button"
               class="gf-act"
-              title="Stage"
-              @click.stop="toggleStage(f.path, false)"
+              title="Stage: include this file in the next commit"
+              :aria-label="`Stage ${f.path}`"
+              @click="toggleStage(f.path, false)"
             >
-              <Plus :size="11" />
+              <Plus :size="11" aria-hidden="true" />
             </button>
           </div>
         </div>
 
         <div v-if="gitStatus?.commits.length" class="git-history">
-          <div class="gh-head"><History :size="11" /> Recent Commits</div>
+          <div class="gh-head"><History :size="11" aria-hidden="true" /> Recent commits</div>
           <div v-for="c in gitStatus.commits" :key="c.hash" class="gh-row">
             <span class="gh-hash">{{ c.hash }}</span>
             <span class="gh-sub" :title="c.subject">{{ c.subject }}</span>
@@ -457,11 +689,15 @@ onMounted(() => {
         </div>
       </aside>
 
-      <section class="git-diff-pane">
+      <section class="git-diff-pane" aria-label="Changes in the selected file">
         <div class="gd-head">
           <span>{{ selectedFile || 'Pick a changed file to see what changed' }}</span>
         </div>
-        <div class="gd-lines">
+        <div v-if="diffError" class="gd-empty" role="alert">{{ diffError }}</div>
+        <div v-else-if="selectedFile && !hasDiff" class="gd-empty">
+          There are no line-by-line changes to show for this file.
+        </div>
+        <div v-else class="gd-lines">
           <div v-for="(ln, idx) in diffLines" :key="idx" class="gd-line" :class="ln.kind">
             {{ ln.text }}
           </div>
@@ -473,53 +709,83 @@ onMounted(() => {
     <div v-else-if="activeSubTab === 'setup'" class="gr-setup">
       <div class="su-col">
         <header class="su-head">
-          <h2>Connect this project to GitHub</h2>
+          <h2>Connect this folder to GitHub</h2>
           <p>
-            Back up your work and share it with your team. Scout uses the Git that's already on your PC —
-            it never sees or stores your GitHub password or token.
+            Back up your work and share it with your team. Scout uses the Git that's already on your PC.
+            It never sees or stores your GitHub password or token.
           </p>
         </header>
 
-        <div v-if="!desktop" class="su-note">Git runs inside the Scout IDE desktop app — open this page there to finish setup.</div>
+        <div v-if="!desktop" class="su-note">Git runs inside the Scout IDE desktop app. Open this page there to finish setup.</div>
         <div v-else-if="!workspaceRoot" class="su-note">Open a folder first. Git works on the folder you have open.</div>
 
         <ol class="su-steps" :class="{ locked: !setup }">
           <li class="su-step" :class="{ done: setup?.git_installed }">
-            <span class="su-mark"><Check v-if="setup?.git_installed" :size="12" /><template v-else>1</template></span>
+            <span class="su-mark">
+              <Check v-if="setup?.git_installed" :size="12" aria-label="Done" /><template v-else>1</template>
+            </span>
             <div class="su-body">
               <strong>Git on this PC</strong>
               <span v-if="setup?.git_installed">Found Git {{ setup.git_version }}.</span>
-              <span v-else>Scout needs Git installed. Install it, then come back and press Check again.</span>
+              <span v-else>Scout needs Git installed. Install it, then come back and press Check Again.</span>
             </div>
             <div v-if="setup && !setup.git_installed" class="su-actions">
-              <button class="sm-btn" @click="backend.openExternal('https://git-scm.com/downloads')"><ExternalLink :size="11" /> Get Git</button>
-              <button class="sm-btn" @click="loadGit"><RefreshCw :size="11" /> Check again</button>
+              <button type="button" class="sm-btn" @click="backend.openExternal('https://git-scm.com/downloads')">
+                <ExternalLink :size="11" aria-hidden="true" /> Get Git
+              </button>
+              <button type="button" class="sm-btn" @click="loadGit">
+                <RefreshCw :size="11" aria-hidden="true" /> Check Again
+              </button>
             </div>
           </li>
 
           <li class="su-step" :class="{ done: setup?.is_git_repo }">
-            <span class="su-mark"><Check v-if="setup?.is_git_repo" :size="12" /><template v-else>2</template></span>
+            <span class="su-mark">
+              <Check v-if="setup?.is_git_repo" :size="12" aria-label="Done" /><template v-else>2</template>
+            </span>
             <div class="su-body">
               <strong>Track changes in this folder</strong>
               <span v-if="setup?.is_git_repo">Git is tracking this folder on branch <code>{{ setup.branch || 'main' }}</code>.</span>
-              <span v-else>Lets you save checkpoints (commits) and undo mistakes.</span>
+              <span v-else>Lets you save snapshots of your work, called commits, and undo mistakes.</span>
             </div>
             <div v-if="!setup?.is_git_repo" class="su-actions">
-              <button class="sm-btn primary" :disabled="!setup?.git_installed || setupBusy !== null" @click="startTracking">
-                {{ setupBusy === 'init' ? 'Starting…' : 'Start tracking' }}
+              <button
+                type="button"
+                class="sm-btn primary"
+                :disabled="!setup?.git_installed || setupBusy !== null"
+                @click="startTracking"
+              >
+                {{ setupBusy === 'init' ? 'Starting…' : 'Start Tracking' }}
               </button>
             </div>
           </li>
 
           <li class="su-step stacked" :class="{ done: identityDone }">
-            <span class="su-mark"><Check v-if="identityDone" :size="12" /><template v-else>3</template></span>
+            <span class="su-mark">
+              <Check v-if="identityDone" :size="12" aria-label="Done" /><template v-else>3</template>
+            </span>
             <div class="su-body">
               <strong>Your name on commits</strong>
               <span>Shown next to every change you save. Use the email on your GitHub account so commits link to you.</span>
               <div class="su-form">
-                <input v-model="idName" placeholder="Your name" :disabled="!setup?.is_git_repo" autocomplete="off" />
-                <input v-model="idEmail" placeholder="you@example.com" :disabled="!setup?.is_git_repo" autocomplete="off" />
+                <input
+                  v-model="idName"
+                  type="text"
+                  aria-label="Your name"
+                  placeholder="Your name"
+                  :disabled="!setup?.is_git_repo"
+                  autocomplete="off"
+                />
+                <input
+                  v-model="idEmail"
+                  type="email"
+                  aria-label="Your email"
+                  placeholder="you@example.com"
+                  :disabled="!setup?.is_git_repo"
+                  autocomplete="off"
+                />
                 <button
+                  type="button"
                   class="sm-btn"
                   :class="{ primary: !identityDone }"
                   :disabled="!setup?.is_git_repo || !identityChanged || !idName.trim() || !idEmail.trim() || setupBusy !== null"
@@ -532,7 +798,9 @@ onMounted(() => {
           </li>
 
           <li class="su-step stacked" :class="{ done: remoteDone }">
-            <span class="su-mark"><Check v-if="remoteDone" :size="12" /><template v-else>4</template></span>
+            <span class="su-mark">
+              <Check v-if="remoteDone" :size="12" aria-label="Done" /><template v-else>4</template>
+            </span>
             <div class="su-body">
               <strong>Your GitHub repository</strong>
               <span v-if="remoteDone">Connected to <code>{{ repoShortName }}</code>.</span>
@@ -540,7 +808,9 @@ onMounted(() => {
               <div class="su-form">
                 <input
                   v-model="remoteInput"
+                  type="text"
                   class="wide"
+                  aria-label="Repository address"
                   placeholder="you/your-repo  or  https://github.com/you/your-repo.git"
                   :disabled="!setup?.is_git_repo"
                   autocomplete="off"
@@ -548,6 +818,7 @@ onMounted(() => {
                   @keydown.enter="connectRemote"
                 />
                 <button
+                  type="button"
                   class="sm-btn"
                   :class="{ primary: !remoteDone }"
                   :disabled="!setup?.is_git_repo || !remoteChanged || !remoteInput.trim() || setupBusy !== null"
@@ -557,14 +828,20 @@ onMounted(() => {
                 </button>
               </div>
               <div class="su-links">
-                <button @click="backend.openExternal('https://github.com/new')"><ExternalLink :size="11" /> Create a new repository on GitHub</button>
-                <button v-if="repoWebUrl" @click="backend.openExternal(repoWebUrl)"><ExternalLink :size="11" /> Open {{ repoShortName }}</button>
+                <button type="button" @click="backend.openExternal('https://github.com/new')">
+                  <ExternalLink :size="11" aria-hidden="true" /> Create a new repository on GitHub
+                </button>
+                <button v-if="repoWebUrl" type="button" @click="backend.openExternal(repoWebUrl)">
+                  <ExternalLink :size="11" aria-hidden="true" /> Open {{ repoShortName }}
+                </button>
               </div>
             </div>
           </li>
 
           <li class="su-step" :class="{ done: setup?.has_upstream }">
-            <span class="su-mark"><Check v-if="setup?.has_upstream" :size="12" /><template v-else>5</template></span>
+            <span class="su-mark">
+              <Check v-if="setup?.has_upstream" :size="12" aria-label="Done" /><template v-else>5</template>
+            </span>
             <div class="su-body">
               <strong>Send your work to GitHub</strong>
               <span v-if="setup?.has_upstream">
@@ -574,11 +851,16 @@ onMounted(() => {
               <span v-else>The first push opens a GitHub sign-in window from Git itself. After that it's one click.</span>
             </div>
             <div class="su-actions">
-              <button class="sm-btn" :disabled="!remoteDone || setupBusy !== null" @click="pullFromGithub">
-                <ArrowDown :size="11" /> {{ setupBusy === 'pull' ? 'Pulling…' : 'Pull' }}
+              <button type="button" class="sm-btn" :disabled="!remoteDone || setupBusy !== null" @click="pullFromGithub">
+                <ArrowDown :size="11" aria-hidden="true" /> {{ setupBusy === 'pull' ? 'Pulling…' : 'Pull' }}
               </button>
-              <button class="sm-btn primary" :disabled="!remoteDone || !setup?.has_commits || setupBusy !== null" @click="pushToGithub">
-                <ArrowUp :size="11" /> {{ setupBusy === 'push' ? 'Pushing…' : 'Push' }}
+              <button
+                type="button"
+                class="sm-btn primary"
+                :disabled="!remoteDone || !setup?.has_commits || setupBusy !== null"
+                @click="pushToGithub"
+              >
+                <ArrowUp :size="11" aria-hidden="true" /> {{ setupBusy === 'push' ? 'Pushing…' : 'Push' }}
               </button>
             </div>
           </li>
@@ -590,66 +872,111 @@ onMounted(() => {
     <div v-else class="gr-release">
       <div class="rel-top">
         <label class="rel-pick">
-          <span>Target Resource / Folder</span>
+          <span>What to package</span>
           <select v-model="selectedTargetDir">
             <option v-for="opt in targetOptions" :key="opt.path" :value="opt.path">{{ opt.label }}</option>
           </select>
         </label>
-        <button class="rel-btn" :disabled="auditing" @click="runAudit">
-          <ShieldCheck :size="13" /> {{ auditing ? 'Checking…' : 'Check Escrow & Secrets' }}
+        <button
+          type="button"
+          class="rel-btn"
+          :disabled="auditing"
+          :aria-busy="auditing"
+          title="Look for missing manifest lines, escrow settings and leaked passwords or keys"
+          @click="runAudit"
+        >
+          <ShieldCheck :size="13" aria-hidden="true" /> {{ auditing ? 'Checking…' : 'Check for Problems' }}
         </button>
-        <button class="rel-btn primary" :disabled="packaging || !selectedTargetDir" @click="buildReleaseZip">
-          <Package :size="13" /> {{ packaging ? 'Packaging…' : 'Build Release .zip' }}
+        <button
+          type="button"
+          class="rel-btn primary"
+          :disabled="packaging || !selectedTargetDir"
+          :aria-busy="packaging"
+          title="Pack this into a zip file you can upload or share"
+          @click="buildReleaseZip"
+        >
+          <Package :size="13" aria-hidden="true" /> {{ packaging ? 'Creating…' : 'Create Zip' }}
         </button>
       </div>
 
-      <div v-if="lastZip" class="zip-banner">
-        <CheckCircle2 :size="15" class="ok" />
+      <div v-if="lastZip" class="zip-banner" role="status">
+        <CheckCircle2 :size="15" class="ok" aria-hidden="true" />
         <div>
-          <strong>Release Zip Ready!</strong>
-          <span>{{ lastZip.zip_path }} ({{ lastZip.files_included }} clean files · {{ (lastZip.size_bytes / 1024).toFixed(1) }} KB)</span>
+          <strong>Zip created</strong>
+          <span>{{ lastZip.zip_path }} · {{ fileCount(lastZip.files_included) }} · {{ formatSize(lastZip.size_bytes) }}</span>
         </div>
-        <button class="sm-btn" @click="revealZip"><FolderOpen :size="12" /> Show in Explorer</button>
+        <button type="button" class="sm-btn" @click="revealZip">
+          <FolderOpen :size="12" aria-hidden="true" /> Reveal in File Explorer
+        </button>
       </div>
 
       <div v-if="auditReport" class="rel-grid">
         <div class="score-card">
-          <div class="score-ring" :class="auditReport.score >= 85 ? 'good' : auditReport.score >= 60 ? 'warn' : 'bad'">
-            {{ auditReport.score }}
+          <div class="score-box">
+            <div
+              class="score-ring"
+              :class="scoreVerdict.tone"
+              role="img"
+              :aria-label="`Score ${auditReport.score} out of 100. ${scoreVerdict.label}.`"
+            >
+              {{ auditReport.score }}
+            </div>
+            <span class="score-verdict" :class="scoreVerdict.tone" aria-hidden="true">{{ scoreVerdict.label }}</span>
           </div>
           <div class="score-meta">
             <h3>{{ auditReport.resource_name }}</h3>
-            <p>{{ auditReport.file_count }} scanned files · Tebex / Cfx Keymaster Readiness</p>
+            <p>
+              {{ fileCount(auditReport.file_count) }} checked. This shows how ready it is to sell on Tebex or
+              upload to Cfx escrow.
+            </p>
+            <p class="score-help">The score is out of 100. It starts at 100 and drops for each problem found below.</p>
             <div class="score-pills">
-              <span class="sp" :class="auditReport.has_fxmanifest ? 'ok' : 'bad'">fxmanifest.lua</span>
-              <span class="sp" :class="auditReport.has_rdr3_warning ? 'ok' : 'bad'">rdr3_warning</span>
-              <span class="sp" :class="auditReport.has_lua54 ? 'ok' : 'warn'">lua54 'yes'</span>
-              <span class="sp" :class="auditReport.has_escrow_ignore ? 'ok' : 'warn'">escrow_ignore</span>
+              <span
+                v-for="c in auditChecks"
+                :key="c.label"
+                class="sp"
+                :class="c.ok ? 'ok' : c.missTone"
+                :title="c.help"
+              >
+                <Check v-if="c.ok" :size="11" aria-hidden="true" />
+                <X v-else :size="11" aria-hidden="true" />
+                {{ c.ok ? c.label : `Missing: ${c.label}` }}
+              </span>
             </div>
           </div>
         </div>
 
         <div class="issues-card">
-          <h4>Audit Findings ({{ auditReport.issues.length }})</h4>
+          <h4>Problems found ({{ auditReport.issues.length }})</h4>
           <div v-if="auditReport.issues.length === 0" class="ok-banner">
-            <CheckCircle2 :size="15" /> Zero Escrow, Manifest, or Secret Leak issues! Ready to ship.
+            <CheckCircle2 :size="15" aria-hidden="true" /> No problems found. Ready to release.
           </div>
           <button
             v-for="(iss, idx) in auditReport.issues"
             :key="idx"
+            type="button"
             class="iss-row"
             :class="`sev-${iss.severity}`"
+            title="Open this file at the problem"
             @click="emit('open-file', iss.file_path, iss.line)"
           >
-            <AlertCircle v-if="iss.severity === 'error'" :size="13" />
-            <AlertTriangle v-else-if="iss.severity === 'warning'" :size="13" />
-            <Info v-else :size="13" />
-            <span class="iss-cat">{{ iss.category }}</span>
+            <AlertCircle v-if="iss.severity === 'error'" :size="13" aria-hidden="true" />
+            <AlertTriangle v-else-if="iss.severity === 'warning'" :size="13" aria-hidden="true" />
+            <Info v-else :size="13" aria-hidden="true" />
+            <span class="sr-only">{{ SEVERITY_WORDS[iss.severity] ?? iss.severity }}:</span>
+            <span class="iss-cat">{{ CATEGORY_WORDS[iss.category] ?? iss.category }}</span>
             <span class="iss-msg">{{ iss.message }}</span>
-            <span class="iss-loc">{{ iss.file_path.split(/[\\/]/).pop() }}:{{ iss.line }}</span>
+            <span class="iss-loc">{{ baseName(iss.file_path) }}:{{ iss.line }}</span>
           </button>
         </div>
       </div>
+      <p v-else-if="!auditing" class="rel-empty">
+        {{
+          workspaceRoot
+            ? 'Press Check for Problems to see whether this is ready to release.'
+            : 'Open your server folder first. Then you can check a resource and pack it into a zip.'
+        }}
+      </p>
     </div>
   </div>
 </template>
@@ -692,8 +1019,8 @@ onMounted(() => {
   border-radius: 999px;
   background: rgba(0, 0, 0, 0.22);
 }
-.setup-dot { width: 6px; height: 6px; border-radius: 50%; background: #e0a44a; }
-.setup-dot.ok { background: #34d399; }
+.setup-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
+.setup-dot.ok { background: var(--ok); }
 .git-empty p { margin: 0 0 10px; line-height: 1.5; }
 .git-hint {
   width: 100%;
@@ -769,7 +1096,6 @@ onMounted(() => {
   background: var(--bg-0);
   color: var(--text-1);
   font-size: 12px;
-  outline: none;
 }
 .su-form input.wide { font-family: var(--font-mono); font-size: 11.5px; }
 .su-form input:focus { border-color: var(--accent); }
@@ -801,9 +1127,10 @@ onMounted(() => {
   cursor: pointer;
 }
 .gr-tabs button.active {
-  background: rgba(235, 111, 108, 0.16);
-  border-color: rgba(235, 111, 108, 0.45);
+  background: var(--acc-soft);
+  border-color: var(--acc-border);
   color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--acc);
 }
 
 .gr-git {
@@ -844,7 +1171,14 @@ onMounted(() => {
   padding: 6px 8px;
   font-size: 11.5px;
   resize: none;
-  outline: none;
+}
+.git-commit-box textarea:focus { border-color: var(--accent); }
+.draft-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
 }
 .git-commit-actions { display: flex; justify-content: space-between; gap: 6px; }
 .sm-btn {
@@ -868,13 +1202,28 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 7px;
+  padding: 0 7px 0 0;
   border-radius: 6px;
-  cursor: pointer;
   font-size: 11.5px;
 }
 .git-file:hover { background: var(--bg-2); }
-.git-file.active { background: rgba(235, 111, 108, 0.14); }
+.git-file.active { background: var(--acc-soft); box-shadow: inset 2px 0 0 var(--acc); }
+.gf-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 0 5px 7px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.gf-staged { flex-shrink: 0; color: var(--ok); }
 .gf-code {
   width: 22px;
   text-align: center;
@@ -882,9 +1231,10 @@ onMounted(() => {
   font-size: 10px;
   font-weight: 700;
   color: var(--gold);
+  flex-shrink: 0;
 }
-.gf-code.staged { color: #34d399; }
-.gf-code.untracked { color: #60a5fa; }
+.gf-code.staged { color: var(--ok); }
+.gf-code.untracked { color: var(--info); }
 .gf-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; }
 .gf-act {
   background: var(--bg-2);
@@ -893,6 +1243,7 @@ onMounted(() => {
   color: var(--text-2);
   padding: 2px 4px;
   cursor: pointer;
+  flex-shrink: 0;
 }
 .git-history {
   border-top: 1px solid var(--border);
@@ -933,6 +1284,13 @@ onMounted(() => {
   background: #100d0d;
 }
 .gd-line { padding: 0 14px; white-space: pre; }
+.gd-empty {
+  padding: 28px 20px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
 .gd-line.add { background: rgba(52, 211, 153, 0.13); color: #86efac; }
 .gd-line.del { background: rgba(239, 68, 68, 0.14); color: #fca5a5; }
 .gd-line.hunk { background: rgba(96, 165, 250, 0.12); color: #93c5fd; }
@@ -1004,24 +1362,33 @@ onMounted(() => {
   justify-content: center;
   font-size: 22px;
   font-weight: 800;
-  border: 4px solid #34d399;
-  color: #34d399;
+  border: 4px solid var(--ok);
+  color: var(--ok);
   flex-shrink: 0;
 }
-.score-ring.warn { border-color: #f59e0b; color: #f59e0b; }
-.score-ring.bad { border-color: #ef4444; color: #ef4444; }
+.score-ring.warn { border-color: var(--warn); color: var(--warn); }
+.score-ring.bad { border-color: var(--err); color: var(--err); }
 .score-meta h3 { margin: 0; font-size: 16px; font-family: var(--font-mono); }
-.score-meta p { margin: 3px 0 8px; font-size: 11.5px; color: var(--text-3); }
+.score-meta p { margin: 3px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--text-3); }
+.score-meta .score-help { margin-bottom: 8px; }
+.score-box { display: flex; flex-direction: column; align-items: center; gap: 6px; flex-shrink: 0; }
+.score-verdict { font-size: 11px; font-weight: 700; color: var(--ok); white-space: nowrap; }
+.score-verdict.warn { color: var(--warn); }
+.score-verdict.bad { color: var(--err); }
 .score-pills { display: flex; gap: 6px; flex-wrap: wrap; }
 .sp {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 10.5px;
-  font-family: var(--font-mono);
   padding: 2px 8px;
   border-radius: 5px;
+  border: 1px solid transparent;
 }
-.sp.ok { background: rgba(52, 211, 153, 0.14); color: #34d399; }
-.sp.warn { background: rgba(245, 158, 11, 0.15); color: #f59e0b; }
-.sp.bad { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+.sp.ok { background: var(--ok-bg); border-color: var(--ok-line); color: var(--ok); }
+.sp.warn { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn); }
+.sp.bad { background: var(--err-bg); border-color: var(--err-line); color: var(--err); }
+.rel-empty { margin: 0; padding: 18px 4px; font-size: 12px; color: var(--text-3); }
 
 .issues-card {
   padding: 14px;
@@ -1057,9 +1424,9 @@ onMounted(() => {
   cursor: pointer;
 }
 .iss-row:hover { border-color: var(--accent); }
-.iss-row.sev-error { border-left: 3px solid #ef4444; }
-.iss-row.sev-warning { border-left: 3px solid #f59e0b; }
-.iss-row.sev-info { border-left: 3px solid #60a5fa; }
+.iss-row.sev-error { border-left: 3px solid var(--err); }
+.iss-row.sev-warning { border-left: 3px solid var(--warn); }
+.iss-row.sev-info { border-left: 3px solid var(--info); }
 .iss-cat {
   font-size: 10px;
   text-transform: uppercase;
@@ -1072,5 +1439,33 @@ onMounted(() => {
 .iss-msg { flex: 1; }
 .iss-loc { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-3); }
 .spin { animation: spin 1s linear infinite; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.sm-btn:focus-visible,
+.rel-btn:focus-visible,
+.gr-tabs button:focus-visible,
+.git-hint:focus-visible,
+.gf-act:focus-visible,
+.iss-row:focus-visible,
+.su-links button:focus-visible,
+.su-form input:focus-visible,
+.git-commit-box textarea:focus-visible,
+.rel-pick select:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+.gf-main:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: -2px;
+}
 @keyframes spin { to { transform: rotate(360deg); } }
 </style>

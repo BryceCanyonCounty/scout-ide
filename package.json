@@ -17,7 +17,9 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "db:build": "node scripts/build-redlookup-db.mjs"
+    "db:build": "node scripts/build-redlookup-db.mjs",
+    "version:set": "node scripts/set-version.mjs",
+    "version:check": "node scripts/set-version.mjs --check"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.6",

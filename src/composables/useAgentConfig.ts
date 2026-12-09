@@ -62,7 +62,7 @@ export const BYOK_PRESETS: Record<
     models: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite'],
   },
   custom: {
-    label: 'Custom OpenAI-Compatible',
+    label: 'Other (OpenAI-compatible)',
     shortLabel: 'Custom',
     defaultModel: '',
     placeholderKey: 'Optional API key',
@@ -243,8 +243,13 @@ export const canListCloudModels = computed(() => {
 });
 
 let cloudModelsRequest = 0;
+/** Set while the debounced reload below is waiting to fire. */
+let cloudModelsTimer: ReturnType<typeof setTimeout> | undefined;
+
 export async function refreshCloudModels() {
   const provider = agentConfig.byokProvider;
+  const key = agentConfig.apiKey.trim();
+  const baseUrl = provider === 'custom' ? agentConfig.customBaseUrl.trim() : '';
   const request = ++cloudModelsRequest;
   if (cloudModels.provider !== provider) cloudModels.items = [];
   cloudModels.provider = provider;
@@ -255,13 +260,31 @@ export async function refreshCloudModels() {
     return;
   }
   cloudModels.status = 'loading';
+
+  /**
+   * The answer is only wanted if it is the newest request AND the user is still on the same
+   * provider, key and endpoint. Switching provider waits 700 ms before it asks again, so
+   * without the second check a slow answer for the old provider would land on the new one
+   * (and could set the old provider's model on it).
+   */
+  const stillWanted = () => {
+    if (request !== cloudModelsRequest) return false; // a newer request owns the state now
+    const same =
+      agentConfig.byokProvider === provider &&
+      agentConfig.apiKey.trim() === key &&
+      (provider !== 'custom' || agentConfig.customBaseUrl.trim() === baseUrl);
+    if (!same) {
+      // Nobody is waiting for this answer. If a reload is already queued, leave "loading" for
+      // it to finish; otherwise go back to idle so the next look at the list asks afresh.
+      cloudModels.items = [];
+      if (cloudModelsTimer === undefined) cloudModels.status = 'idle';
+    }
+    return same;
+  };
+
   try {
-    const items = await backend.listCloudModels(
-      provider,
-      agentConfig.apiKey.trim() || null,
-      provider === 'custom' ? agentConfig.customBaseUrl.trim() : null
-    );
-    if (request !== cloudModelsRequest) return; // a newer request superseded this one
+    const items = await backend.listCloudModels(provider, key || null, provider === 'custom' ? baseUrl : null);
+    if (!stillWanted()) return;
     cloudModels.items = items;
     cloudModels.status = 'ready';
     // Nothing chosen yet: start on the suggested model if this key has it.
@@ -270,7 +293,7 @@ export async function refreshCloudModels() {
       if (suggested && provider !== 'custom') agentConfig.byokModel = suggested.id;
     }
   } catch (err) {
-    if (request !== cloudModelsRequest) return;
+    if (!stillWanted()) return;
     cloudModels.items = [];
     cloudModels.status = 'error';
     cloudModels.error = friendlyError(err);
@@ -298,13 +321,21 @@ export const cloudModelMissing = computed(() => {
 
 // Reload when the provider, key or endpoint changes. Debounced so typing a key
 // does not fire a request per keystroke; skipped while the built-in model is in use.
-let cloudModelsTimer: ReturnType<typeof setTimeout> | undefined;
 watch(
   () => [agentConfig.mode, agentConfig.byokProvider, agentConfig.apiKey, agentConfig.customBaseUrl],
   () => {
+    const wasQueued = cloudModelsTimer !== undefined;
     clearTimeout(cloudModelsTimer);
-    if (agentConfig.mode !== 'byok') return;
-    cloudModelsTimer = setTimeout(refreshCloudModels, 700);
+    cloudModelsTimer = undefined;
+    if (agentConfig.mode !== 'byok') {
+      // The queued reload will not happen now, so nothing may be left waiting on it.
+      if (wasQueued && cloudModels.status === 'loading') cloudModels.status = 'idle';
+      return;
+    }
+    cloudModelsTimer = setTimeout(() => {
+      cloudModelsTimer = undefined;
+      refreshCloudModels();
+    }, 700);
   },
   { immediate: true }
 );

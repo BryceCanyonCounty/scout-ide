@@ -1,4 +1,5 @@
 use crate::analyzer::classify_file_context;
+use crate::harness::checkpoints::CheckpointStore;
 use anyhow::{bail, Context, Result};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,16 @@ pub struct ReplaceResult {
     pub files_changed: usize,
     pub replacements: usize,
     pub changed_paths: Vec<String>,
+    /// Files that matched but could not be changed (locked, read-only), with the reason.
+    pub failed: Vec<ReplaceFailure>,
+    /// One undo copy per changed file, so the whole replace can be undone.
+    pub checkpoint_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaceFailure {
+    pub path: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,8 +105,8 @@ pub fn read_dir_tree(root: &Path, depth: usize) -> Result<Vec<FileNode>> {
         }
     }
 
-    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    dirs.sort_by_key(|a| a.name.to_lowercase());
+    files.sort_by_key(|a| a.name.to_lowercase());
     dirs.extend(files);
     Ok(dirs)
 }
@@ -148,14 +159,35 @@ pub fn list_all_workspace_files(root: &Path, limit: usize) -> Vec<QuickFileEntry
 }
 
 pub fn read_text_file(path: &Path) -> Result<String> {
-    fs::read_to_string(path).with_context(|| format!("Failed to read {:?}", path))
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => bail!(
+            "{} is not saved as UTF-8 text, so Scout IDE cannot open it without damaging it.              Save it again as UTF-8 in another editor first.",
+            display_name(path)
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("{} was not found. It may have been moved or deleted.", path.display())
+        }
+        Err(e) => Err(e).with_context(|| format!("Could not read {}", path.display())),
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// True when the file exists and holds bytes that are not UTF-8 text.
+pub fn is_non_utf8_file(path: &Path) -> bool {
+    path.is_file() && fs::read(path).map(|b| std::str::from_utf8(&b).is_err()).unwrap_or(false)
 }
 
 pub fn write_text_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, content).with_context(|| format!("Failed to write {:?}", path))
+    fs::write(path, content).with_context(|| format!("Could not write {}", path.display()))
 }
 
 pub fn read_file_data_url(path: &Path) -> Result<String> {
@@ -209,12 +241,22 @@ pub fn rename_entry(from: &Path, to: &Path) -> Result<()> {
     fs::rename(from, to).with_context(|| format!("Failed to rename {:?} -> {:?}", from, to))
 }
 
+/// Delete for good. Only used when the user has been told there is no way back.
 pub fn delete_entry(path: &Path) -> Result<()> {
     if path.is_dir() {
-        fs::remove_dir_all(path).with_context(|| format!("Failed to delete folder {:?}", path))
+        fs::remove_dir_all(path).with_context(|| format!("Could not delete the folder {}", path.display()))
     } else {
-        fs::remove_file(path).with_context(|| format!("Failed to delete file {:?}", path))
+        fs::remove_file(path).with_context(|| format!("Could not delete {}", path.display()))
     }
+}
+
+/// Move a file or folder to the Recycle Bin (Trash on macOS and Linux), so a mistaken
+/// delete can be put back.
+pub fn move_to_trash(path: &Path) -> Result<()> {
+    if path.symlink_metadata().is_err() {
+        bail!("{} was not found. It may already have been moved or deleted.", path.display());
+    }
+    trash::delete(path).map_err(|e| anyhow::anyhow!("Could not move {} to the Recycle Bin ({})", display_name(path), e))
 }
 
 pub fn reveal_in_os_explorer(path: &Path) -> Result<()> {
@@ -327,6 +369,8 @@ pub fn search_in_workspace(
     hits
 }
 
+// One argument per search option the Search panel offers; a struct would only move the list.
+#[allow(clippy::too_many_arguments)]
 pub fn replace_in_workspace(
     root: &Path,
     query: &str,
@@ -335,6 +379,7 @@ pub fn replace_in_workspace(
     use_regex: bool,
     file_filter: Option<&str>,
     target_file: Option<&str>,
+    undo_copies: Option<&CheckpointStore>,
 ) -> Result<ReplaceResult> {
     let raw_query = query.trim();
     if raw_query.is_empty() {
@@ -398,21 +443,43 @@ pub fn replace_in_workspace(
     let mut files_changed = 0usize;
     let mut replacements = 0usize;
     let mut changed_paths = Vec::new();
+    let mut failed = Vec::new();
+    let mut checkpoint_ids = Vec::new();
 
+    // One file failing (locked by the server, read-only) must not hide what happened to the
+    // others: every file is tried, and the result says which changed and which did not.
     for p in candidate_paths {
-        if let Ok(content) = fs::read_to_string(&p) {
-            let count = re.find_iter(&content).count();
-            if count > 0 {
-                let updated = if use_regex {
-                    re.replace_all(&content, replacement).to_string()
-                } else {
-                    re.replace_all(&content, regex::NoExpand(replacement)).to_string()
-                };
-                fs::write(&p, updated)?;
+        // Files that are not UTF-8 text are left alone: rewriting them would damage them.
+        let Ok(content) = fs::read_to_string(&p) else { continue };
+        let count = re.find_iter(&content).count();
+        if count == 0 {
+            continue;
+        }
+        let updated = if use_regex {
+            re.replace_all(&content, replacement).to_string()
+        } else {
+            re.replace_all(&content, regex::NoExpand(replacement)).to_string()
+        };
+        if updated == content {
+            continue;
+        }
+        let path_text = p.to_string_lossy().to_string();
+        let undo_id = match undo_copies.map(|store| store.capture(&p, "replace_in_files")) {
+            Some(Ok(cp)) => Some(cp.id),
+            Some(Err(e)) => {
+                failed.push(ReplaceFailure { path: path_text, reason: format!("{:#}", e) });
+                continue;
+            }
+            None => None,
+        };
+        match fs::write(&p, updated) {
+            Ok(()) => {
                 files_changed += 1;
                 replacements += count;
-                changed_paths.push(p.to_string_lossy().to_string());
+                changed_paths.push(path_text);
+                checkpoint_ids.extend(undo_id);
             }
+            Err(e) => failed.push(ReplaceFailure { path: path_text, reason: e.to_string() }),
         }
     }
 
@@ -420,6 +487,8 @@ pub fn replace_in_workspace(
         files_changed,
         replacements,
         changed_paths,
+        failed,
+        checkpoint_ids,
     })
 }
 
@@ -573,4 +642,75 @@ pub fn scaffold_redm_resource(
         entry_file,
         created_files: created,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("scout_ws_{}_{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn replace_all_can_be_undone_in_full() {
+        let dir = temp_dir("replace");
+        fs::write(dir.join("a.lua"), "local Foo = 1\nprint(Foo)\n").unwrap();
+        fs::write(dir.join("b.lua"), "print(Foo)\n").unwrap();
+        fs::write(dir.join("c.lua"), "print('untouched')\n").unwrap();
+
+        let store = CheckpointStore::new();
+        let result = replace_in_workspace(&dir, "Foo", "Bar", true, false, None, None, Some(&store)).unwrap();
+        assert_eq!(result.files_changed, 2);
+        assert_eq!(result.replacements, 3);
+        assert_eq!(result.checkpoint_ids.len(), 2);
+        assert!(result.failed.is_empty());
+        assert_eq!(fs::read_to_string(dir.join("a.lua")).unwrap(), "local Bar = 1\nprint(Bar)\n");
+
+        for id in result.checkpoint_ids.iter().rev() {
+            store.revert(id).unwrap();
+        }
+        assert_eq!(fs::read_to_string(dir.join("a.lua")).unwrap(), "local Foo = 1\nprint(Foo)\n");
+        assert_eq!(fs::read_to_string(dir.join("b.lua")).unwrap(), "print(Foo)\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_all_reports_a_file_it_could_not_change_and_still_does_the_rest() {
+        let dir = temp_dir("replace_locked");
+        fs::write(dir.join("a.lua"), "print(Foo)\n").unwrap();
+        fs::write(dir.join("locked.lua"), "print(Foo)\n").unwrap();
+        let mut perms = fs::metadata(dir.join("locked.lua")).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(dir.join("locked.lua"), perms).unwrap();
+
+        let result = replace_in_workspace(&dir, "Foo", "Bar", true, false, None, None, None).unwrap();
+        assert_eq!(result.files_changed, 1);
+        assert_eq!(result.failed.len(), 1);
+        assert!(result.failed[0].path.ends_with("locked.lua"));
+        assert_eq!(fs::read_to_string(dir.join("a.lua")).unwrap(), "print(Bar)\n");
+        assert_eq!(fs::read_to_string(dir.join("locked.lua")).unwrap(), "print(Foo)\n");
+
+        let mut perms = fs::metadata(dir.join("locked.lua")).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(dir.join("locked.lua"), perms).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_refused_with_a_clear_reason() {
+        let dir = temp_dir("latin1");
+        let path = dir.join("old.lua");
+        fs::write(&path, b"-- caf\xE9\n").unwrap();
+        assert!(is_non_utf8_file(&path));
+        let err = format!("{:#}", read_text_file(&path).unwrap_err());
+        assert!(err.contains("UTF-8"), "{err}");
+        let missing = format!("{:#}", read_text_file(&dir.join("nope.lua")).unwrap_err());
+        assert!(missing.contains("not found"), "{missing}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

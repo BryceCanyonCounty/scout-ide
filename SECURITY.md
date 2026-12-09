@@ -5,9 +5,18 @@
 Security fixes are applied to the latest release on the `main` branch of `BryceCanyonCounty/scout-ide`.
 
 ## Security Design Principles
-- **BYOK API Keys Stay in RAM Only:** Cloud provider API keys (Anthropic, OpenAI, OpenRouter, Gemini, Custom) are never written to disk, logs, or `localStorage`.
-- **Local-First Execution:** The RedLookup 29,967-entry database, Lua 5.4 Simulator, RedM Linter, and optional local `Scout 1.0` model run 100% locally on your machine.
-- **Safe Agent Checkpoints:** Scout Agent automatically snapshots every file before editing so any modification can be visually diffed and reverted in 1 click.
+- **API keys stay in memory only.** Cloud provider keys (Anthropic, OpenAI, OpenRouter, Gemini, custom endpoints) are never written to disk, logs or `localStorage`.
+- **Local first.** The RedLookup database, the Lua simulator, the RedM checker and the optional built-in model all run on your machine. The app goes online only to fetch updates, the built-in model, newer RedLookup data, map tiles, and a cloud model you chose to set up.
+- **Scout stays inside your folder.** Every path the model asks to read or write is resolved against the folder you opened. Paths that leave it (including through `..`, absolute paths, links and junctions) are refused, and so are writes into `.git`.
+- **Every edit can be undone.** Before Scout or Replace in Files changes a file, an exact copy of the original bytes is kept, so the change can be reviewed and put back in one click.
+- **The simulator is a sandbox.** Scripts run in a Lua VM without `io`, `package` or `debug`, with a cut-down `os`, and with limits on time, memory and output. A script that will not stop is cut off.
+- **The Interface preview is isolated.** It runs in an iframe with `sandbox="allow-scripts"` only, so the previewed page cannot reach the app or your files.
+- **Releases never ship secrets.** Packaging leaves out `.env` files, `.git`, `.scout` and other private folders, and the audit lists what was left out.
+- **Updates are signed.** Installed copies only accept updates signed with the project's key.
+
+## Known Limitations
+- The main window does not yet set a Content Security Policy. Text from your files is always inserted as text, never as markup, but a policy would add a second line of defence. It needs the Interface preview moved to its own origin first.
+- A script stuck inside a single built-in Lua call (for example a text pattern that backtracks for minutes) cannot be interrupted. The simulator stops waiting and reports it; the stuck work ends when the app closes.
 
 ## Reporting a Vulnerability
 Please **do not** open a public GitHub issue for security vulnerabilities.

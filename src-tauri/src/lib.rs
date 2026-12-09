@@ -1,5 +1,6 @@
 pub mod analyzer;
 pub mod harness;
+pub mod procguard;
 pub mod hmr;
 pub mod redlookup;
 pub mod release;
@@ -34,10 +35,11 @@ use release::{
 use serde::{Deserialize, Serialize};
 use slm::{SlmManager, SlmStatus};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use workspace::{
-    create_new_file, create_new_folder, delete_entry, list_all_workspace_files, read_dir_tree,
+    create_new_file, create_new_folder, delete_entry, list_all_workspace_files, move_to_trash, read_dir_tree,
     read_file_data_url, read_text_file, rename_entry, replace_in_workspace, reveal_in_os_explorer,
     scaffold_redm_resource, search_in_workspace, write_text_file, FileNode, QuickFileEntry,
     ReplaceResult, ScaffoldResult, SearchHit,
@@ -49,6 +51,8 @@ pub struct AppState {
     pub slm: Arc<SlmManager>,
     pub memory: Arc<MemoryEngine>,
     pub checkpoints: Arc<CheckpointStore>,
+    /// Set by the Stop button; the running Scout turn checks it between steps.
+    pub agent_cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +66,7 @@ pub struct FileInspection {
 pub struct DetectedServerPath {
     pub label: String,
     pub path: String,
+    pub kind: String, // "server" | "resource"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,23 +77,48 @@ pub struct CompactionResult {
 
 // ---------- RedLookup Commands ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_redlookup_stats(state: State<'_, AppState>) -> Result<RedLookupStats, String> {
-    state.redlookup.stats().map_err(|e| e.to_string())
+    state.redlookup.stats().map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sync_redlookup_data(
     state: State<'_, AppState>,
-    data_dir: String,
+    data_dir: Option<String>,
 ) -> Result<RedLookupStats, String> {
-    state
+    let custom = data_dir.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let (dir, origin) = match custom {
+        // A folder the user pointed at (people who build the data themselves).
+        Some(dir) => (PathBuf::from(dir), "folder"),
+        // Otherwise fetch the newest published copy.
+        None => {
+            let dir = app_data_root().join("redlookup-data");
+            redlookup::data::download_latest(&dir).map_err(|e| {
+                format!("Could not download the newest RedLookup data, so the current data was kept. {e:#}")
+            })?;
+            (dir, "download")
+        }
+    };
+    let stats = state
         .redlookup
-        .ingest_from_data_dir(&PathBuf::from(data_dir))
-        .map_err(|e| e.to_string())
+        .ingest_from_data_dir(&dir)
+        .map_err(|e| format!("{e:#}"))?;
+    remember_data_origin(&state.redlookup, &dir, origin);
+    Ok(stats)
 }
 
-#[tauri::command]
+/// Record which copy of the data is loaded, so a newer copy shipped with an app update is
+/// picked up, and a copy the user downloaded or chose is not replaced by an older one.
+fn remember_data_origin(engine: &RedLookupEngine, dir: &Path, origin: &str) {
+    let _ = engine.set_meta("data_origin", origin);
+    let _ = engine.set_meta(
+        "data_version",
+        &redlookup::data::version_of(dir).unwrap_or_default(),
+    );
+}
+
+#[tauri::command(async)]
 fn search_redlookup(
     state: State<'_, AppState>,
     query: String,
@@ -104,15 +134,15 @@ fn search_redlookup(
             namespace.as_deref(),
             limit.unwrap_or(50),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_redlookup_namespaces(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    state.redlookup.list_namespaces().map_err(|e| e.to_string())
+    state.redlookup.list_namespaces().map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn generate_luals_definitions(
     state: State<'_, AppState>,
     workspace_root: String,
@@ -123,7 +153,7 @@ fn generate_luals_definitions(
     let count = state
         .redlookup
         .generate_luals_stubs(&out)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{e:#}"))?;
     Ok(format!(
         "Generated {} RDR3/CFX LuaLS native definitions at {}",
         count,
@@ -133,58 +163,63 @@ fn generate_luals_definitions(
 
 // ---------- Workspace & File CRUD Commands ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_directory(path: String, depth: Option<usize>) -> Result<Vec<FileNode>, String> {
-    read_dir_tree(&PathBuf::from(path), depth.unwrap_or(2)).map_err(|e| e.to_string())
+    read_dir_tree(&PathBuf::from(path), depth.unwrap_or(2)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_workspace_files_cmd(root_path: String, limit: Option<usize>) -> Vec<QuickFileEntry> {
     list_all_workspace_files(&PathBuf::from(root_path), limit.unwrap_or(2500))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_file(path: String) -> Result<String, String> {
-    read_text_file(&PathBuf::from(path)).map_err(|e| e.to_string())
+    read_text_file(&PathBuf::from(path)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_file_as_data_url(path: String) -> Result<String, String> {
-    read_file_data_url(&PathBuf::from(path)).map_err(|e| e.to_string())
+    read_file_data_url(&PathBuf::from(path)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_file(path: String, content: String) -> Result<(), String> {
-    write_text_file(&PathBuf::from(path), &content).map_err(|e| e.to_string())
+    write_text_file(&PathBuf::from(path), &content).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_file_cmd(path: String, content: Option<String>) -> Result<(), String> {
     create_new_file(&PathBuf::from(path), content.as_deref().unwrap_or(""))
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_folder_cmd(path: String) -> Result<(), String> {
-    create_new_folder(&PathBuf::from(path)).map_err(|e| e.to_string())
+    create_new_folder(&PathBuf::from(path)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_path_cmd(from: String, to: String) -> Result<(), String> {
-    rename_entry(&PathBuf::from(from), &PathBuf::from(to)).map_err(|e| e.to_string())
+    rename_entry(&PathBuf::from(from), &PathBuf::from(to)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
-fn delete_path_cmd(path: String) -> Result<(), String> {
-    delete_entry(&PathBuf::from(path)).map_err(|e| e.to_string())
+#[tauri::command(async)]
+fn delete_path_cmd(path: String, permanent: Option<bool>) -> Result<(), String> {
+    let target = PathBuf::from(path);
+    if permanent.unwrap_or(false) {
+        delete_entry(&target).map_err(|e| format!("{e:#}"))
+    } else {
+        move_to_trash(&target).map_err(|e| format!("{e:#}"))
+    }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
-    reveal_in_os_explorer(&PathBuf::from(path)).map_err(|e| e.to_string())
+    reveal_in_os_explorer(&PathBuf::from(path)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn search_workspace_text(
     root_path: String,
     query: String,
@@ -203,8 +238,11 @@ fn search_workspace_text(
     )
 }
 
-#[tauri::command]
+// Mirrors the arguments the Search panel sends.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
 fn replace_workspace_text_cmd(
+    state: State<'_, AppState>,
     root_path: String,
     query: String,
     replacement: String,
@@ -221,11 +259,12 @@ fn replace_workspace_text_cmd(
         use_regex.unwrap_or(false),
         file_filter.as_deref(),
         target_file.as_deref(),
+        Some(&state.checkpoints),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn scaffold_resource_cmd(
     workspace_root: String,
     name: String,
@@ -233,12 +272,12 @@ fn scaffold_resource_cmd(
     template: String,
 ) -> Result<ScaffoldResult, String> {
     scaffold_redm_resource(&PathBuf::from(workspace_root), &name, &framework, &template)
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
 // ---------- Analyzer Commands ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn inspect_lua_file(
     state: State<'_, AppState>,
     file_path: String,
@@ -250,7 +289,7 @@ fn inspect_lua_file(
     let symbols = state
         .redlookup
         .resolve_batch(&tokens)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{e:#}"))?;
     Ok(FileInspection {
         diagnostics,
         symbols,
@@ -258,7 +297,7 @@ fn inspect_lua_file(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn format_document_cmd(
     file_path: String,
     content: String,
@@ -267,7 +306,7 @@ fn format_document_cmd(
     format_document(&file_path, &content, indent_size.unwrap_or(4))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn scan_workspace(
     state: State<'_, AppState>,
     root_path: String,
@@ -278,48 +317,115 @@ fn scan_workspace(
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn discover_local_redm_workspaces() -> Vec<DetectedServerPath> {
-    let mut found = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        let candidates = [
-            ("FeatherServer", home.join("RedM").join("FeatherServer")),
-            ("VorpServer", home.join("RedM").join("VorpServer")),
-            ("feather-menu", home.join("Development").join("feather-menu")),
-            ("bcc-craft", home.join("RedM").join("bcc-craft")),
-            ("bcc-camp", home.join("Development").join("bcc-camp")),
-            ("bcc-law", home.join("Development").join("bcc-law")),
-        ];
-        for (label, path) in candidates {
-            if path.is_dir() {
-                found.push(DetectedServerPath {
-                    label: label.to_string(),
-                    path: path.to_string_lossy().to_string(),
-                });
+        roots.push(home.join("RedM"));
+        roots.push(home.join("Development"));
+        roots.push(home.join("Documents").join("RedM"));
+    }
+    roots.push(PathBuf::from(r"C:\RedM"));
+    roots.push(PathBuf::from(r"C:\FXServer"));
+    roots.push(PathBuf::from(r"D:\RedM"));
+    roots.push(PathBuf::from(r"D:\FXServer"));
+
+    let mut seen_roots = std::collections::HashSet::new();
+    let mut seen_targets = std::collections::HashSet::new();
+    let mut found: Vec<DetectedServerPath> = Vec::new();
+
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let canon_root = std::fs::canonicalize(&root).unwrap_or(root.clone());
+        let root_key = canon_root.to_string_lossy().to_ascii_lowercase();
+        if !seen_roots.insert(root_key) {
+            continue;
+        }
+
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if !child.is_dir() {
+                continue;
+            }
+            let Some(label) = child.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+                continue;
+            };
+            let lower_name = label.to_ascii_lowercase();
+            if matches!(
+                lower_name.as_str(),
+                "resources" | ".git" | "node_modules" | "target" | "cfx" | "cache"
+            ) {
+                continue;
+            }
+
+            let mut detected: Option<(String, PathBuf, &str)> = None;
+            if child.join("server.cfg").is_file() {
+                detected = Some((label.clone(), child.clone(), "server"));
+            } else if child.join("server-data").join("server.cfg").is_file() {
+                detected = Some((label.clone(), child.join("server-data"), "server"));
+            } else if child.join("txData").is_dir() {
+                if let Ok(tx_entries) = std::fs::read_dir(child.join("txData")) {
+                    for tx_entry in tx_entries.flatten() {
+                        let tx_path = tx_entry.path();
+                        if tx_path.is_dir() && tx_path.join("server.cfg").is_file() {
+                            detected = Some((label.clone(), tx_path, "server"));
+                            break;
+                        }
+                    }
+                }
+            } else if child.join("fxmanifest.lua").is_file() || child.join("__resource.lua").is_file() {
+                detected = Some((label.clone(), child.clone(), "resource"));
+            }
+
+            if let Some((lbl, target_path, kind)) = detected {
+                let target_str = target_path.to_string_lossy().to_string();
+                let target_key = std::fs::canonicalize(&target_path)
+                    .unwrap_or(target_path)
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if seen_targets.insert(target_key) {
+                    found.push(DetectedServerPath {
+                        label: lbl,
+                        path: target_str,
+                        kind: kind.to_string(),
+                    });
+                }
             }
         }
     }
+
+    found.sort_by(|a, b| {
+        let a_rank = if a.kind == "server" { 0 } else { 1 };
+        let b_rank = if b.kind == "server" { 0 } else { 1 };
+        a_rank
+            .cmp(&b_rank)
+            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+    });
+    found.truncate(24);
     found
 }
 
 // ---------- Phase 2: 4-Tier RedM HMR Commands ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_hmr_status(state: State<'_, AppState>) -> HmrStatus {
     state.hmr.status()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_hmr_logs(state: State<'_, AppState>) -> Vec<HmrLogLine> {
     state.hmr.recent_logs()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_hmr_logs(state: State<'_, AppState>) {
     state.hmr.clear_logs();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn install_scout_hmr_cmd(
     state: State<'_, AppState>,
     workspace_root: String,
@@ -327,10 +433,10 @@ fn install_scout_hmr_cmd(
     state
         .hmr
         .install_companion(&PathBuf::from(workspace_root))
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn start_fxserver_cmd(
     state: State<'_, AppState>,
     workspace_root: String,
@@ -339,23 +445,28 @@ fn start_fxserver_cmd(
     state
         .hmr
         .start_fxserver(&PathBuf::from(workspace_root), fxserver_bin.as_deref())
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stop_fxserver_cmd(state: State<'_, AppState>) -> Result<String, String> {
-    state.hmr.stop_fxserver().map_err(|e| e.to_string())
+    state.hmr.stop_fxserver().map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+fn launch_redm_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    state.hmr.launch_redm().map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command(async)]
 fn send_fxserver_cmd(state: State<'_, AppState>, command: String) -> Result<(), String> {
     state
         .hmr
         .send_fxserver_command(&command)
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn trigger_hmr_for_file(
     state: State<'_, AppState>,
     file_path: String,
@@ -382,7 +493,7 @@ fn trigger_hmr_for_file(
     Ok(Some(job))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn simulate_lua_cmd(
     state: State<'_, AppState>,
     file_path: String,
@@ -399,7 +510,7 @@ fn simulate_lua_cmd(
 
 // ---------- Phase 3: Bleeding-Edge Scout Agent Harness, Memory, Skills, Checkpoints & Qwen3.5 SLM ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn check_ai_providers_cmd(mcp_url: Option<String>) -> ProviderHealth {
     check_providers_health(mcp_url.as_deref())
 }
@@ -415,8 +526,8 @@ async fn list_cloud_models_cmd(
         harness::models::list_cloud_models(&provider, api_key.as_deref(), base_url.as_deref())
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| format!("{e:#}"))?
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -430,6 +541,7 @@ async fn run_scout_agent_cmd(
         hmr: state.hmr.clone(),
         memory: state.memory.clone(),
         checkpoints: state.checkpoints.clone(),
+        cancel: state.agent_cancel.clone(),
     };
     tokio::task::spawn_blocking(move || {
         run_agent_turn(request, &services, &|ev| {
@@ -437,11 +549,17 @@ async fn run_scout_agent_cmd(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| format!("{e:#}"))?
+    .map_err(|e| format!("{e:#}"))
 }
 
+/// The Stop button. The running turn ends at its next check, keeping what it already did.
 #[tauri::command]
+fn stop_scout_agent_cmd(state: State<'_, AppState>) {
+    state.agent_cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command(async)]
 fn compact_agent_history_cmd(
     history: Vec<AgentMessage>,
     provider: String,
@@ -455,7 +573,7 @@ fn compact_agent_history_cmd(
 }
 
 // Memory IPC Commands (4-Pillar CoALA Memory)
-#[tauri::command]
+#[tauri::command(async)]
 fn list_memories_cmd(
     state: State<'_, AppState>,
     workspace_root: Option<String>,
@@ -463,10 +581,10 @@ fn list_memories_cmd(
     state
         .memory
         .list_memories(workspace_root.as_deref(), 50)
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_memory_cmd(
     state: State<'_, AppState>,
     workspace_root: Option<String>,
@@ -484,10 +602,10 @@ fn save_memory_cmd(
             &content,
             tags.as_deref().unwrap_or(""),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_memory_cmd(
     state: State<'_, AppState>,
     id: i64,
@@ -496,36 +614,36 @@ fn delete_memory_cmd(
     state
         .memory
         .delete_memory(id, workspace_root.as_deref())
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_scout_md_cmd(workspace_root: String) -> Option<String> {
     MemoryEngine::read_scout_md(Path::new(&workspace_root))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_scout_md_cmd(workspace_root: String, content: String) -> Result<String, String> {
-    MemoryEngine::save_scout_md(Path::new(&workspace_root), &content).map_err(|e| e.to_string())
+    MemoryEngine::save_scout_md(Path::new(&workspace_root), &content).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_episodic_sessions_cmd(workspace_root: Option<String>) -> Vec<SessionSummary> {
     MemoryEngine::list_sessions(workspace_root.as_deref(), 20)
 }
 
 // Skills IPC Commands (Progressive-Disclosure SKILL.md)
-#[tauri::command]
+#[tauri::command(async)]
 fn list_skills_cmd(workspace_root: Option<String>) -> Vec<SkillSummary> {
     list_skill_summaries(workspace_root.as_deref())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_skill_cmd(workspace_root: Option<String>, name: String) -> Option<ScoutSkill> {
     load_skill_by_name(workspace_root.as_deref(), &name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_workspace_skill_cmd(
     workspace_root: String,
     name: String,
@@ -533,16 +651,16 @@ fn create_workspace_skill_cmd(
     body: String,
 ) -> Result<String, String> {
     create_workspace_skill(Path::new(&workspace_root), &name, &description, &body)
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
 // Checkpoint IPC Commands (1-Click Undo / Revert)
-#[tauri::command]
+#[tauri::command(async)]
 fn list_checkpoints_cmd(state: State<'_, AppState>) -> Vec<CheckpointSummary> {
     state.checkpoints.list()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_checkpoint_diff_cmd(
     state: State<'_, AppState>,
     checkpoint_id: String,
@@ -550,10 +668,10 @@ fn get_checkpoint_diff_cmd(
     state
         .checkpoints
         .diff(&checkpoint_id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn revert_checkpoint_cmd(
     state: State<'_, AppState>,
     checkpoint_id: String,
@@ -561,20 +679,42 @@ fn revert_checkpoint_cmd(
     state
         .checkpoints
         .revert(&checkpoint_id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+/// Undo several changes at once (a whole Replace All). Returns the files put back, and
+/// reports any that could not be, without stopping at the first.
+#[tauri::command(async)]
+fn revert_checkpoints_cmd(
+    state: State<'_, AppState>,
+    checkpoint_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let mut restored = Vec::new();
+    let mut problems = Vec::new();
+    // Newest first, so a file changed twice ends up as it was at the start.
+    for id in checkpoint_ids.iter().rev() {
+        match state.checkpoints.revert(id) {
+            Ok(path) => restored.push(path),
+            Err(e) => problems.push(format!("{e:#}")),
+        }
+    }
+    if restored.is_empty() && !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    Ok(restored)
+}
+
+#[tauri::command(async)]
 fn list_redlookup_mcp_tools_cmd(mcp_url: String) -> Result<serde_json::Value, String> {
-    call_redlookup_mcp(&mcp_url, "tools/list", serde_json::json!({})).map_err(|e| e.to_string())
+    call_redlookup_mcp(&mcp_url, "tools/list", serde_json::json!({})).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_slm_status_cmd(state: State<'_, AppState>) -> SlmStatus {
     state.slm.status()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn start_slm_cmd(
     state: State<'_, AppState>,
     model_path: Option<String>,
@@ -582,10 +722,10 @@ fn start_slm_cmd(
     state
         .slm
         .start_local_slm(model_path)
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stop_slm_cmd(state: State<'_, AppState>) -> SlmStatus {
     state.slm.stop_local_slm()
 }
@@ -598,8 +738,8 @@ async fn slm_install_plan_cmd(state: State<'_, AppState>) -> Result<slm::install
         slm::install::plan(slm.find_model_path().is_some(), slm.find_llama_server().is_some())
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| format!("{e:#}"))?
+    .map_err(|e| format!("{e:#}"))
 }
 
 /// Download and install the missing parts of the built-in model, reporting progress on
@@ -613,11 +753,11 @@ async fn slm_install_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<S
         })
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| format!("{e:#}"))?
+    .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn slm_install_cancel_cmd(state: State<'_, AppState>) {
     state.slm.cancel_install();
 }
@@ -644,88 +784,88 @@ async fn slm_fim_complete_cmd(
         )
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(|e| format!("{e:#}"))?
+    .map_err(|e| format!("{e:#}"))
 }
 
 // ---------- Phase 4: Visual Git, Escrow Validator & Release Zip Packager ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_status_cmd(workspace_root: String) -> Result<GitStatusSummary, String> {
-    git_status(Path::new(&workspace_root)).map_err(|e| e.to_string())
+    git_status(Path::new(&workspace_root)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_diff_cmd(workspace_root: String, rel_path: Option<String>) -> Result<String, String> {
-    git_diff(Path::new(&workspace_root), rel_path.as_deref()).map_err(|e| e.to_string())
+    git_diff(Path::new(&workspace_root), rel_path.as_deref()).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_stage_cmd(
     workspace_root: String,
     rel_path: String,
     unstage: Option<bool>,
 ) -> Result<String, String> {
     git_stage(Path::new(&workspace_root), &rel_path, unstage.unwrap_or(false))
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_commit_cmd(workspace_root: String, message: String) -> Result<String, String> {
-    git_commit(Path::new(&workspace_root), &message).map_err(|e| e.to_string())
+    git_commit(Path::new(&workspace_root), &message).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_setup_info_cmd(workspace_root: String) -> Result<GitSetupInfo, String> {
-    git_setup_info(Path::new(&workspace_root)).map_err(|e| e.to_string())
+    git_setup_info(Path::new(&workspace_root)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_init_cmd(workspace_root: String) -> Result<String, String> {
-    git_init(Path::new(&workspace_root)).map_err(|e| e.to_string())
+    git_init(Path::new(&workspace_root)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_set_identity_cmd(workspace_root: String, name: String, email: String) -> Result<(), String> {
-    git_set_identity(Path::new(&workspace_root), &name, &email).map_err(|e| e.to_string())
+    git_set_identity(Path::new(&workspace_root), &name, &email).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_set_remote_cmd(workspace_root: String, url: String) -> Result<String, String> {
-    git_set_remote(Path::new(&workspace_root), &url).map_err(|e| e.to_string())
+    git_set_remote(Path::new(&workspace_root), &url).map_err(|e| format!("{e:#}"))
 }
 
 // Push / pull talk to the network (and may wait on a sign-in window), so they run off the UI thread.
 #[tauri::command]
 async fn git_push_cmd(workspace_root: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        git_push(Path::new(&workspace_root)).map_err(|e| e.to_string())
+        git_push(Path::new(&workspace_root)).map_err(|e| format!("{e:#}"))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))?
 }
 
 #[tauri::command]
 async fn git_pull_cmd(workspace_root: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        git_pull(Path::new(&workspace_root)).map_err(|e| e.to_string())
+        git_pull(Path::new(&workspace_root)).map_err(|e| format!("{e:#}"))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn audit_release_cmd(target_dir: String) -> Result<ReleaseAuditReport, String> {
-    audit_release(Path::new(&target_dir)).map_err(|e| e.to_string())
+    audit_release(Path::new(&target_dir)).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn package_resource_zip_cmd(
     target_dir: String,
     out_zip_path: Option<String>,
 ) -> Result<PackageZipResult, String> {
     let out_p = out_zip_path.as_deref().map(Path::new);
-    package_resource_zip(Path::new(&target_dir), out_p).map_err(|e| e.to_string())
+    package_resource_zip(Path::new(&target_dir), out_p).map_err(|e| format!("{e:#}"))
 }
 
 // ---------- App Bootstrap ----------
@@ -736,31 +876,49 @@ fn app_data_root() -> PathBuf {
         .join("scout-ide")
 }
 
-fn find_local_redlookup_data_dir() -> Option<PathBuf> {
+/// The copy of the RedLookup data that ships inside the app.
+fn bundled_redlookup_data_dir(app: &AppHandle) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(res) = app.path().resource_dir() {
+        candidates.push(res.join("resources").join("redlookup-data"));
+        candidates.push(res.join("redlookup-data"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in [dir.join("data"), dir.join("redlookup-data")] {
-                if candidate.is_dir() {
-                    return Some(candidate);
-                }
-            }
+            candidates.push(dir.join("resources").join("redlookup-data"));
+            candidates.push(dir.join("redlookup-data"));
         }
     }
-    if let Some(home) = dirs::home_dir() {
-        let p = home
-            .join("Development")
-            .join("redlookup")
-            .join("public")
-            .join("data");
-        if p.is_dir() {
-            return Some(p);
+    // Running from source (`cargo run`, `tauri dev`).
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("redlookup-data"));
+    candidates.into_iter().find(|dir| redlookup::data::is_complete(dir))
+}
+
+/// Decide whether the index needs (re)building at start-up, and from where.
+///
+/// - Empty index: load the newest copy we have (one downloaded earlier, else the bundled one).
+/// - Index built from an older bundled copy than this build ships: load the bundled one.
+/// - Index built from a download or a folder the user chose: leave it alone.
+fn redlookup_data_to_load(engine: &RedLookupEngine, app: &AppHandle) -> Option<(PathBuf, &'static str)> {
+    let bundled = bundled_redlookup_data_dir(app);
+    if !engine.has_data() {
+        let downloaded = app_data_root().join("redlookup-data");
+        if redlookup::data::is_complete(&downloaded) {
+            return Some((downloaded, "download"));
         }
+        return bundled.map(|dir| (dir, "bundled"));
     }
-    let rel = PathBuf::from("..").join("redlookup").join("public").join("data");
-    if rel.is_dir() {
-        return Some(rel);
+    let origin = engine.meta("data_origin").unwrap_or_default();
+    if origin == "download" || origin == "folder" {
+        return None;
     }
-    None
+    let bundled = bundled?;
+    let shipped = redlookup::data::version_of(&bundled).unwrap_or_default();
+    if engine.meta("data_version").unwrap_or_default() == shipped {
+        None
+    } else {
+        Some((bundled, "bundled"))
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -773,13 +931,6 @@ pub fn run() {
             .expect("Failed to initialize RedLookup SQLite FTS5 engine"),
     );
 
-    let needs_initial_ingest = engine.stats().map(|s| s.total).unwrap_or(0) == 0;
-    let initial_data_dir = if needs_initial_ingest {
-        find_local_redlookup_data_dir()
-    } else {
-        None
-    };
-
     let memory = MemoryEngine::open(data_root.join("memory.db"))
         .expect("Failed to initialize Scout 4-pillar Memory SQLite FTS5 engine");
 
@@ -789,6 +940,7 @@ pub fn run() {
         slm: Arc::new(SlmManager::new()),
         memory: Arc::new(memory),
         checkpoints: Arc::new(CheckpointStore::new()),
+        agent_cancel: Arc::new(AtomicBool::new(false)),
     };
 
     tauri::Builder::default()
@@ -800,12 +952,14 @@ pub fn run() {
             // App updates: signed installers from the project's GitHub releases.
             #[cfg(desktop)]
             app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
-            // Non-blocking first-run RedLookup indexing so the native window opens in <200ms!
-            if let Some(data_dir) = initial_data_dir {
+            // Build the RedLookup index in the background so the window opens at once.
+            {
                 let eng = engine.clone();
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
+                    let Some((data_dir, origin)) = redlookup_data_to_load(&eng, &handle) else { return };
                     if let Ok(stats) = eng.ingest_from_data_dir(&data_dir) {
+                        remember_data_origin(&eng, &data_dir, origin);
                         let _ = handle.emit("scout-redlookup-ready", stats);
                     }
                 });
@@ -841,11 +995,13 @@ pub fn run() {
             install_scout_hmr_cmd,
             start_fxserver_cmd,
             stop_fxserver_cmd,
+            launch_redm_cmd,
             send_fxserver_cmd,
             trigger_hmr_for_file,
             simulate_lua_cmd,
             check_ai_providers_cmd,
             run_scout_agent_cmd,
+            stop_scout_agent_cmd,
             list_cloud_models_cmd,
             compact_agent_history_cmd,
             list_memories_cmd,
@@ -860,6 +1016,7 @@ pub fn run() {
             list_checkpoints_cmd,
             get_checkpoint_diff_cmd,
             revert_checkpoint_cmd,
+            revert_checkpoints_cmd,
             list_redlookup_mcp_tools_cmd,
             get_slm_status_cmd,
             start_slm_cmd,
@@ -881,6 +1038,17 @@ pub fn run() {
             audit_release_cmd,
             package_resource_zip_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Scout IDE");
+        .build(tauri::generate_context!())
+        .expect("error while running Scout IDE")
+        .run(|app, event| {
+            // Tauri ends the process without dropping app state, so the built-in model and a
+            // server started from the IDE have to be stopped here or they are left running.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.agent_cancel.store(true, Ordering::Relaxed);
+                    state.slm.stop_local_slm();
+                    let _ = state.hmr.stop_fxserver();
+                }
+            }
+        });
 }

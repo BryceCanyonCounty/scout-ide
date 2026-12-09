@@ -19,6 +19,7 @@ export interface ScoutPreferences {
   hashFormat: HashFormat;
   nativeCase: NativeCase;
   formatOnSave: boolean;
+  reopenLastWorkspace: boolean;
 }
 
 const STORAGE_KEY = 'scout-ide:prefs:v1';
@@ -33,6 +34,7 @@ const defaultPrefs: ScoutPreferences = {
   hashFormat: 'hex',
   nativeCase: 'pascal',
   formatOnSave: false,
+  reopenLastWorkspace: true,
 };
 
 function loadPrefs(): ScoutPreferences {

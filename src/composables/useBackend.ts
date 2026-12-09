@@ -1,5 +1,5 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
-import { open } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import { open as openInBrowser } from '@tauri-apps/plugin-shell';
 
 /** Friendly error raised whenever a desktop-only command is used outside the Scout IDE desktop app. */
@@ -111,6 +111,8 @@ export interface FrameworkBadge {
 
 export interface WorkspaceAnalysis {
   root_path: string;
+  workspace_kind?: 'server' | 'resource' | 'folder';
+  parent_server_root?: string | null;
   frameworks: FrameworkBadge[];
   resources: ResourceInfo[];
   events: EventNode[];
@@ -136,6 +138,7 @@ export interface QuickFileEntry {
 export interface DetectedServerPath {
   label: string;
   path: string;
+  kind: 'server' | 'resource';
 }
 
 export interface SearchHit {
@@ -151,6 +154,10 @@ export interface ReplaceResult {
   files_changed: number;
   replacements: number;
   changed_paths: string[];
+  /** Files that matched but could not be changed, with the reason. */
+  failed: { path: string; reason: string }[];
+  /** Pass these to `revertCheckpoints` to undo the whole replace. */
+  checkpoint_ids: string[];
 }
 
 export interface ScaffoldResult {
@@ -166,6 +173,8 @@ export interface HmrJob {
   file?: string | null;
   code?: string | null;
   dependents: string[];
+  /** Set when `kind` is "rejected": why the reload was refused. */
+  error?: string | null;
 }
 
 export interface HmrLogLine {
@@ -563,8 +572,9 @@ export const backend = {
     return invoke<RedLookupStats>('get_redlookup_stats');
   },
 
-  async syncRedLookupData(dataDir: string): Promise<RedLookupStats> {
-    return invoke<RedLookupStats>('sync_redlookup_data', { dataDir });
+  /** Reload the RedLookup data. With no folder, the newest copy is downloaded from redlookup.com. */
+  async syncRedLookupData(dataDir?: string): Promise<RedLookupStats> {
+    return invoke<RedLookupStats>('sync_redlookup_data', { dataDir: dataDir?.trim() || null });
   },
 
   async searchRedLookup(
@@ -605,6 +615,17 @@ export const backend = {
       directory: true,
       multiple: false,
       title: 'Open RedM Server or Resource Folder',
+    });
+    return typeof picked === 'string' ? picked : null;
+  },
+
+  /** Ask where to save a new file. Resolves with the chosen path, or null when cancelled. */
+  async pickSavePath(suggestedName: string, startFolder?: string | null): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    const sep = startFolder && startFolder.includes('\\') ? '\\' : '/';
+    const picked = await save({
+      title: 'Save As',
+      defaultPath: startFolder ? `${startFolder.replace(/[\\/]+$/, '')}${sep}${suggestedName}` : suggestedName,
     });
     return typeof picked === 'string' ? picked : null;
   },
@@ -654,9 +675,10 @@ export const backend = {
     return invoke<void>('rename_path_cmd', { from, to });
   },
 
-  async deletePath(path: string): Promise<void> {
+  /** Moves the file or folder to the Recycle Bin. `permanent` deletes it for good instead. */
+  async deletePath(path: string, permanent = false): Promise<void> {
     if (!isTauriRuntime()) return;
-    return invoke<void>('delete_path_cmd', { path });
+    return invoke<void>('delete_path_cmd', { path, permanent });
   },
 
   async revealInExplorer(path: string): Promise<void> {
@@ -693,7 +715,7 @@ export const backend = {
     targetFile?: string
   ): Promise<ReplaceResult> {
     if (!isTauriRuntime()) {
-      return { files_changed: 0, replacements: 0, changed_paths: [] };
+      return { files_changed: 0, replacements: 0, changed_paths: [], failed: [], checkpoint_ids: [] };
     }
     return invoke<ReplaceResult>('replace_workspace_text_cmd', {
       rootPath,
@@ -829,6 +851,8 @@ export const backend = {
     if (!isTauriRuntime()) {
       return {
         root_path: rootPath,
+        workspace_kind: 'folder',
+        parent_server_root: null,
         frameworks: [],
         resources: [],
         events: [],
@@ -863,7 +887,7 @@ export const backend = {
           timestamp: '12:00:00',
           source: 'ide',
           level: 'info',
-          message: 'Scout HMR Bridge ready on http://127.0.0.1:47321 (Launch Tauri desktop app for live FXServer runner)',
+          message: 'Live Reload needs the Scout IDE desktop app. This browser preview cannot reach your server.',
         },
       ];
     }
@@ -888,6 +912,10 @@ export const backend = {
 
   async stopFxServer(): Promise<string> {
     return invoke<string>('stop_fxserver_cmd');
+  },
+
+  async launchRedm(): Promise<string> {
+    return invoke<string>('launch_redm_cmd');
   },
 
   async sendFxServerCmd(command: string): Promise<void> {
@@ -971,7 +999,7 @@ export const backend = {
               : `InvokeNative ${n.hash} ⚠ unverified hash`,
           })),
           ...events.map((e) => ({ level: 'event', message: `TriggerServerEvent('${e.name}')` })),
-          { level: 'info', message: `Simulated ${filePath.split(/[\\/]/).pop()} cleanly (${estMs.toFixed(3)}ms est. resmon)` },
+          { level: 'info', message: `${filePath.split(/[\\/]/).pop()} ran with no errors (about ${estMs.toFixed(2)} ms per frame)` },
         ],
         events,
         natives,
@@ -989,9 +1017,11 @@ export const backend = {
           sql_calls: sqlMatches.length,
           advice: [
             waitZeros > 0
-              ? `Detected ${waitZeros} tight Wait(0) tick(s). Raise idle sleep to Wait(1000) when player is far from target.`
-              : `Clean adaptive sleep detected across ${threads} thread(s) — ideal ~0.00–0.01ms idle resmon!`,
-            `Invoked ${natives.length} RDR3 native(s) & ${events.length} event(s) in simulated tick.`,
+              ? `${waitZeros} loop ${waitZeros === 1 ? 'pass runs' : 'passes run'} every frame with Wait(0). Wait longer when the player is far away (for example Wait(1000)) and only use Wait(0) up close.`
+              : threads > 0
+                ? `Loops rest between passes across ${threads} ${threads === 1 ? 'loop' : 'loops'}, so this should cost almost nothing while idle.`
+                : 'No loops running in the background. This script only works when an event fires, which costs nothing while idle.',
+            `Called ${natives.length} game ${natives.length === 1 ? 'native' : 'natives'} and ${events.length} ${events.length === 1 ? 'event' : 'events'}.`,
           ],
         },
         error: null,
@@ -1185,6 +1215,17 @@ export const backend = {
 
   async revertCheckpoint(checkpointId: string): Promise<string> {
     return invoke<string>('revert_checkpoint_cmd', { checkpointId });
+  },
+
+  /** Undo several changes at once (a whole Replace All). Resolves with the files put back. */
+  async revertCheckpoints(checkpointIds: string[]): Promise<string[]> {
+    return invoke<string[]>('revert_checkpoints_cmd', { checkpointIds });
+  },
+
+  /** The Stop button: the running Scout turn ends at its next check and keeps what it did. */
+  async stopScoutAgent(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>('stop_scout_agent_cmd');
   },
 
   async getSlmStatus(): Promise<SlmStatus> {

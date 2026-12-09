@@ -36,9 +36,24 @@ dirs = "6"
 sha2 = "0.11.3"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 tauri-plugin-process = "2.4.0"
+trash = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
+verifier = []
+
+[[bin]]
+name = "scout-verifier"
+path = "src/bin/scout-verifier.rs"
+required-features = ["verifier"]
 
 [profile.release]
 opt-level = 3

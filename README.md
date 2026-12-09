@@ -27,7 +27,7 @@ npx tauri build --bundles nsis,msi -- --features custom-protocol
 ## Repository & Releases
 
 - **Official Repository:** [BryceCanyonCounty/scout-ide](https://github.com/BryceCanyonCounty/scout-ide)
-- **Automated Releases:** Tagging `v*` triggers `.github/workflows/release.yml` to test and build signed-ready NSIS `.exe` and `.msi` installers.
+- **Automated Releases:** Tagging `v*` triggers `.github/workflows/release.yml` to test, build and sign the NSIS `.exe` and `.msi` installers. Installed copies update themselves from published releases. See [Releasing a New Version](CONTRIBUTING.md#releasing-a-new-version).
 
 ---
 

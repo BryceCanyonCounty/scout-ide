@@ -165,6 +165,64 @@ export function computePolyMetrics(points: Array<{ x: number; y: number }>): { a
   };
 }
 
+// ---------- Text safety for names that come from Lua files or the inspector ----------
+// Zone names and blip labels are read out of third-party Lua files, so they are untrusted text.
+// They are shown on the map and written back into Lua, and must never be able to act as markup
+// or end the Lua string they are written into.
+
+/** Characters that can open markup or close a string literal, plus control characters. */
+const UNSAFE_NAME_CHARS = /[<>"'`\\]/g;
+// Control characters, plus the two Unicode line separators (code points 0x2028 and 0x2029).
+const CONTROL_CHARS = new RegExp(
+  `[\\x00-\\x1f\\x7f${String.fromCharCode(0x2028, 0x2029)}]`,
+  'g'
+);
+const MAX_NAME_LENGTH = 80;
+
+/** Clean a zone name or label read from a file: no markup characters, quotes, backslashes or line breaks. */
+export function sanitizeMapName(raw: unknown, fallback = ''): string {
+  const cleaned = String(raw ?? '')
+    .replace(CONTROL_CHARS, ' ')
+    .replace(UNSAFE_NAME_CHARS, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_NAME_LENGTH)
+    .trim();
+  return cleaned || fallback;
+}
+
+/** Escape text for use inside a quoted Lua string, so it cannot end the string early. */
+export function escapeLuaString(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/[\u0000-\u001f\u007f]/g, (ch) => `\\${String(ch.charCodeAt(0)).padStart(3, '0')}`);
+}
+
+const LUA_KEYWORDS = new Set([
+  'and', 'break', 'do', 'else', 'elseif', 'end', 'false', 'for', 'function', 'goto', 'if', 'in',
+  'local', 'nil', 'not', 'or', 'repeat', 'return', 'then', 'true', 'until', 'while',
+]);
+
+/** Turn any text into a valid Lua variable name. Names that are already valid come back unchanged. */
+export function luaIdentifier(raw: unknown, fallback = 'zone'): string {
+  let id = String(raw ?? '').trim().replace(/[^A-Za-z0-9_]/g, '_');
+  if (!id || /^_+$/.test(id)) id = fallback;
+  if (/^[0-9]/.test(id)) id = `_${id}`;
+  if (LUA_KEYWORDS.has(id)) id = `${id}_`;
+  return id;
+}
+
+/** A Lua table key: the bare name when it is a valid identifier, otherwise ['quoted']. */
+export function luaTableKey(raw: unknown): string {
+  const text = String(raw ?? '');
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(text) && !LUA_KEYWORDS.has(text)) return text;
+  return `['${escapeLuaString(text)}']`;
+}
+
 export function lineNumberAtOffset(src: string, idx: number): number {
   let ln = 1;
   for (let i = 0; i < idx && i < src.length; i++) {
@@ -181,6 +239,16 @@ export function countSpatialFeaturesInLua(src: string): number {
   const circles = (src.match(/(?:CircleZone:Create|lib\.zones\.sphere)\s*\(/g) ?? []).length;
   const v3s = (src.match(/vec(?:tor)?[34]\s*\(\s*-?\d/g) ?? []).length;
   return polys + boxes + circles + v3s;
+}
+
+/**
+ * `name = '...'` inside a zone's options table. The name may not contain a quote, a backslash,
+ * an angle bracket, a backtick or a line break, and is cleaned again by sanitizeMapName.
+ */
+const ZONE_NAME_RE = /\bname\s*=\s*(?:'([^'"<>`\\\r\n]{1,80})'|"([^'"<>`\\\r\n]{1,80})")/;
+
+function zoneNameFromMatch(m: RegExpMatchArray | null): string | undefined {
+  return m ? (m[1] ?? m[2]) : undefined;
 }
 
 /** Parse PolyZones, CircleZones, BoxZones, and vector3/vector4 literals from any Lua file with exact line numbers! */
@@ -211,7 +279,7 @@ export function parseSpatialFeaturesFromLua(
     }
     if (pts.length >= 3) {
       const opts = m[2];
-      const nameM = opts.match(/name\s*=\s*['"]([^'"]+)['"]/);
+      const nameM = opts.match(ZONE_NAME_RE);
       const minZM = opts.match(/minZ\s*=\s*(-?\d+(?:\.\d+)?)/);
       const maxZM = opts.match(/maxZ\s*=\s*(-?\d+(?:\.\d+)?)/);
       const dbgM = opts.match(/debugPoly\s*=\s*(true|false)/);
@@ -219,7 +287,7 @@ export function parseSpatialFeaturesFromLua(
       out.push({
         id: `src_poly_${Date.now()}_${idx}`,
         kind: 'polyzone',
-        name: nameM?.[1] || `zone_${idx}`,
+        name: sanitizeMapName(zoneNameFromMatch(nameM), `zone_${idx}`),
         color: '#6fb98a',
         points: pts,
         minZ: minZM ? parseFloat(minZM[1]) : 100,
@@ -242,12 +310,12 @@ export function parseSpatialFeaturesFromLua(
     const start = m.index;
     const end = start + m[0].length;
     consumedRanges.push([start, end]);
-    const nameM = m[5].match(/name\s*=\s*['"]([^'"]+)['"]/);
+    const nameM = m[5].match(ZONE_NAME_RE);
     idx++;
     out.push({
       id: `src_cir_${Date.now()}_${idx}`,
       kind: 'circle',
-      name: nameM?.[1] || `circle_${idx}`,
+      name: sanitizeMapName(zoneNameFromMatch(nameM), `circle_${idx}`),
       color: '#e0a44a',
       x: parseFloat(m[1]),
       y: parseFloat(m[2]),
@@ -271,7 +339,7 @@ export function parseSpatialFeaturesFromLua(
     const end = start + m[0].length;
     consumedRanges.push([start, end]);
     const opts = m[6];
-    const nameM = opts.match(/name\s*=\s*['"]([^'"]+)['"]/);
+    const nameM = opts.match(ZONE_NAME_RE);
     const hM = opts.match(/heading\s*=\s*(-?\d+(?:\.\d+)?)/);
     const minZM = opts.match(/minZ\s*=\s*(-?\d+(?:\.\d+)?)/);
     const maxZM = opts.match(/maxZ\s*=\s*(-?\d+(?:\.\d+)?)/);
@@ -280,7 +348,7 @@ export function parseSpatialFeaturesFromLua(
     out.push({
       id: `src_box_${Date.now()}_${idx}`,
       kind: 'box',
-      name: nameM?.[1] || `box_${idx}`,
+      name: sanitizeMapName(zoneNameFromMatch(nameM), `box_${idx}`),
       color: '#8ec1f2',
       x: parseFloat(m[1]),
       y: parseFloat(m[2]),
@@ -302,6 +370,20 @@ export function parseSpatialFeaturesFromLua(
   }
 
   // 4. Standalone vector3 / vector4 literals (not already inside a zone block)
+  // Prefer real in-game blip labels (SetBlipName / 0x9CB1A1623062F402) or Lua variable names on the same line.
+  const blipNameMatch = src.match(
+    /(?:SetBlipName|Citizen\.InvokeNative\s*\(\s*0x9CB1A1623062F402)\s*,\s*[^,\n]+,\s*['"]([^'"]{2,64})['"]/i
+  );
+  const fileBlipLabel = blipNameMatch ? sanitizeMapName(blipNameMatch[1], '') : '';
+  const detectedSprite =
+    /blip_saloon|1879260108/i.test(src)
+      ? 'blip_saloon'
+      : /blip_shop_horse|blip_stable/i.test(src)
+        ? 'blip_stable'
+        : /blip_sheriff|blip_bounty/i.test(src)
+          ? 'blip_bounty_hunter'
+          : 'blip_camp';
+
   const v3Re = /vec(?:tor)?([34])\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?\s*\)/g;
   let vIdx = 0;
   while ((m = v3Re.exec(src)) !== null) {
@@ -309,11 +391,27 @@ export function parseSpatialFeaturesFromLua(
     const end = start + m[0].length;
     if (isConsumed(start, end)) continue;
     vIdx++;
+    const lineNum = lineNumberAtOffset(src, start);
+    const lineStart = src.lastIndexOf('\n', start) + 1;
+    const lineEnd = src.indexOf('\n', end);
+    const lineText = src.slice(lineStart, lineEnd === -1 ? src.length : lineEnd);
+    const varMatch = lineText.match(/(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*vec(?:tor)?[34]/);
+    const prettyVar = varMatch
+      ? varMatch[1]
+          .replace(/_?(?:COORDS?|POS|LOC|LOCATION)$/i, '')
+          .replace(/_/g, ' ')
+          .trim()
+          .replace(/\b\w/g, (c) => c.toUpperCase())
+      : '';
+    const label =
+      (vIdx === 1 && fileBlipLabel) ||
+      prettyVar ||
+      `${sanitizeMapName(fileName, 'file')} (Ln ${lineNum})`;
     out.push({
       id: `src_v3_${Date.now()}_${vIdx}`,
       kind: 'blip',
-      label: `${fileName} (Ln ${lineNumberAtOffset(src, start)})`,
-      sprite: 'blip_camp',
+      label,
+      sprite: detectedSprite,
       color: '#9fd8ae',
       x: parseFloat(m[2]),
       y: parseFloat(m[3]),
@@ -337,35 +435,66 @@ function safeFix(val: unknown, digits = 2): string {
   return (Number.isFinite(n) ? n : 0).toFixed(digits);
 }
 
-/** Generate clean Lua snippet for a single feature (used for surgical in-place Update in Code!) */
-export function formatSingleFeatureForCode(feat: MapFeature, preferFormat: MapCodeFormat): string {
+/**
+ * The `local name = ` part in front of a zone.
+ * When the zone is being written back over the snippet it was read from, keep whatever was in front
+ * of the original call (a `local` with the user's own variable name, or nothing), so the rest of
+ * their file keeps working. Otherwise use a valid variable name made from the zone name.
+ */
+function zoneAssignPrefix(feat: MapFeature, keepSourcePrefix: boolean): string {
+  if (keepSourcePrefix && feat.source) {
+    const m = feat.source.rawSnippet.match(/^\s*(local\s+[A-Za-z_]\w*\s*=\s*)/);
+    return m ? m[1] : '';
+  }
+  return `local ${luaIdentifier(feat.kind === 'blip' ? '' : feat.name)} = `;
+}
+
+/**
+ * Generate clean Lua snippet for a single feature (used for surgical in-place Update in Code!)
+ *
+ * Names are escaped, so nothing typed in the inspector or read from a file can end the string it is
+ * written into. Pass `keepSourcePrefix` when the result replaces the feature's own source snippet.
+ */
+export function formatSingleFeatureForCode(
+  feat: MapFeature,
+  preferFormat: MapCodeFormat,
+  opts: { keepSourcePrefix?: boolean } = {}
+): string {
   if (feat.kind === 'blip') {
     if (feat.source?.rawSnippet.startsWith('vector4') || feat.source?.rawSnippet.startsWith('vec4')) {
       return `vector4(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}, ${safeFix(feat.heading, 1)})`;
     }
     return `vector3(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)})`;
   }
+
+  const keepPrefix = Boolean(opts.keepSourcePrefix && feat.source);
+  const name = escapeLuaString(feat.name);
+  const assign = zoneAssignPrefix(feat, keepPrefix);
+  // Other formats had no variable in front; keep the user's own one when replacing their snippet.
+  const oxAssign = keepPrefix ? assign : '';
+  const debug = feat.debugPoly ? 'true' : 'false';
+
   if (feat.kind === 'circle') {
     if (preferFormat === 'ox_lib') {
-      return `lib.zones.sphere({\n    name = '${feat.name}',\n    coords = vec3(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}),\n    radius = ${safeFix(feat.radius, 1)},\n    debug = ${feat.debugPoly},\n})`;
+      return `${oxAssign}lib.zones.sphere({\n    name = '${name}',\n    coords = vec3(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}),\n    radius = ${safeFix(feat.radius, 1)},\n    debug = ${debug},\n})`;
     }
-    return `local ${feat.name} = CircleZone:Create(vector3(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}), ${safeFix(feat.radius, 1)}, {\n    name = '${feat.name}',\n    useZ = true,\n    debugPoly = ${feat.debugPoly},\n})`;
+    return `${assign}CircleZone:Create(vector3(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}), ${safeFix(feat.radius, 1)}, {\n    name = '${name}',\n    useZ = true,\n    debugPoly = ${debug},\n})`;
   }
   if (feat.kind === 'box') {
     if (preferFormat === 'ox_lib') {
-      return `lib.zones.box({\n    name = '${feat.name}',\n    coords = vec3(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}),\n    size = vec3(${safeFix(feat.width, 1)}, ${safeFix(feat.length, 1)}, ${Math.max(2, (Number(feat.maxZ) || 0) - (Number(feat.minZ) || 0)).toFixed(1)}),\n    rotation = ${safeFix(feat.heading, 1)},\n    debug = ${feat.debugPoly},\n})`;
+      return `${oxAssign}lib.zones.box({\n    name = '${name}',\n    coords = vec3(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}),\n    size = vec3(${safeFix(feat.width, 1)}, ${safeFix(feat.length, 1)}, ${Math.max(2, (Number(feat.maxZ) || 0) - (Number(feat.minZ) || 0)).toFixed(1)}),\n    rotation = ${safeFix(feat.heading, 1)},\n    debug = ${debug},\n})`;
     }
-    return `local ${feat.name} = BoxZone:Create(vector3(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}), ${safeFix(feat.length, 1)}, ${safeFix(feat.width, 1)}, {\n    name = '${feat.name}',\n    heading = ${safeFix(feat.heading, 1)},\n    minZ = ${safeFix(feat.minZ, 1)},\n    maxZ = ${safeFix(feat.maxZ, 1)},\n    debugPoly = ${feat.debugPoly},\n})`;
+    return `${assign}BoxZone:Create(vector3(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}), ${safeFix(feat.length, 1)}, ${safeFix(feat.width, 1)}, {\n    name = '${name}',\n    heading = ${safeFix(feat.heading, 1)},\n    minZ = ${safeFix(feat.minZ, 1)},\n    maxZ = ${safeFix(feat.maxZ, 1)},\n    debugPoly = ${debug},\n})`;
   }
   // PolyZone
   if (preferFormat === 'ox_lib') {
     const midZ = (((Number(feat.minZ) || 0) + (Number(feat.maxZ) || 0)) / 2).toFixed(1);
     const thick = Math.max(2, (Number(feat.maxZ) || 0) - (Number(feat.minZ) || 0)).toFixed(1);
     const pts = feat.points.map((p) => `        vec3(${safeFix(p.x)}, ${safeFix(p.y)}, ${midZ}),`).join('\n');
-    return `lib.zones.poly({\n    name = '${feat.name}',\n    points = {\n${pts}\n    },\n    thickness = ${thick},\n    debug = ${feat.debugPoly},\n})`;
+    return `${oxAssign}lib.zones.poly({\n    name = '${name}',\n    points = {\n${pts}\n    },\n    thickness = ${thick},\n    debug = ${debug},\n})`;
   }
   const pts = feat.points.map((p) => `    vector2(${safeFix(p.x)}, ${safeFix(p.y)}),`).join('\n');
-  return `local ${feat.name} = PolyZone:Create({\n${pts}\n}, {\n    name = '${feat.name}',\n    minZ = ${safeFix(feat.minZ, 1)},\n    maxZ = ${safeFix(feat.maxZ, 1)},\n    debugPoly = ${feat.debugPoly},\n})`;
+  return `${assign}PolyZone:Create({\n${pts}\n}, {\n    name = '${name}',\n    minZ = ${safeFix(feat.minZ, 1)},\n    maxZ = ${safeFix(feat.maxZ, 1)},\n    debugPoly = ${debug},\n})`;
 }
 
 // Persistent reactive RDR3 Map & PolyZone Studio state across tab switches

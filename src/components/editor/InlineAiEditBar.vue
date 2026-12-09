@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   Sparkles,
   X,
@@ -10,15 +10,19 @@ import {
   Zap,
   Wrench,
   RotateCcw,
+  Info,
 } from 'lucide-vue-next';
 import {
+  activeModelConfigured,
   activeModelDisplayName,
   activeModelId,
   activeProviderId,
   agentConfig,
   enabledSkillNames,
+  refreshAgentHealth,
+  slmStatus,
 } from '@/composables/useAgentConfig';
-import { backend, type Diagnostic } from '@/composables/useBackend';
+import { backend, friendlyError, type Diagnostic } from '@/composables/useBackend';
 
 const props = defineProps<{
   filePath: string;
@@ -26,6 +30,13 @@ const props = defineProps<{
   selectedText: string;
   diagnostics: Diagnostic[];
   workspaceRoot: string | null;
+  /**
+   * Where the selection starts and ends in the file, as character offsets (the numbers the editor
+   * reports). Optional. With them, the edit goes exactly where the selection is; without them it
+   * goes to the first place the selected text appears.
+   */
+  selectionFrom?: number;
+  selectionTo?: number;
 }>();
 
 const emit = defineEmits<{
@@ -35,44 +46,67 @@ const emit = defineEmits<{
   (e: 'toast', msg: string): void;
 }>();
 
+/** A suggested edit, with the file and text it was made for. */
+interface Proposal {
+  filePath: string;
+  before: string;
+  after: string;
+}
+
+const rootEl = ref<HTMLElement | null>(null);
 const instruction = ref('');
 const inputEl = ref<HTMLInputElement | null>(null);
 const running = ref(false);
 const errorMsg = ref<string | null>(null);
-const proposedCode = ref<string | null>(null);
+const proposal = ref<Proposal | null>(null);
+/** Only the newest request may show its result; closing the bar cancels the one in flight. */
+let runToken = 0;
 
 const fileName = computed(() => props.filePath.split(/[\\/]/).pop() || 'script.lua');
 const isSelection = computed(() => props.selectedText.trim().length > 0);
-const targetPreviewLines = computed(() =>
-  isSelection.value
-    ? `${props.selectedText.split('\n').length} selected lines`
-    : `${props.fileContent.split('\n').length} lines (full file)`
+const scopeLabel = computed(() => {
+  if (isSelection.value) {
+    const n = props.selectedText.split('\n').length;
+    return n === 1 ? '1 selected line' : `${n} selected lines`;
+  }
+  const n = props.fileContent.split('\n').length;
+  return n === 1 ? 'whole file (1 line)' : `whole file (${n} lines)`;
+});
+
+/**
+ * No model can answer, and we know that for sure. For the built-in model that needs its status to
+ * have been read at least once; until then we do not claim anything.
+ */
+const noModel = computed(
+  () => !activeModelConfigured.value && (agentConfig.mode !== 'slm' || slmStatus.value !== null)
 );
 
+// `prompt` is what Scout is asked to do. It is also shown in the box and above the changes,
+// so it is written the way a person would say it.
 const QUICK_PRESETS = [
   {
     id: 'fix-diags',
-    label: 'Fix RedM Diagnostics',
+    label: 'Fix the Problems',
     icon: ShieldCheck,
-    prompt: 'Fix all RedM linter errors, warnings, unverified native hashes, and SQL/security issues.',
+    prompt: 'Fix every problem found in this code: errors, warnings, wrong native hashes, and unsafe database or event code.',
   },
   {
     id: 'resmon',
-    label: '0.00ms Resmon',
+    label: 'Make It Lighter',
     icon: Zap,
-    prompt: 'Optimize loops for 0.00ms idle resmon using adaptive Wait(sleep) distance checks.',
+    prompt: 'Make this code use less of the game and server. Loops should wait longer whenever nothing nearby needs them.',
   },
   {
     id: 'hmr-cleanup',
-    label: 'Add onResourceStop',
+    label: 'Add Cleanup',
     icon: RotateCcw,
-    prompt: 'Add complete onResourceStop HMR teardown for all spawned peds, objects, blips, prompts, and NUI focus.',
+    prompt: 'Add cleanup for when the resource stops: remove every ped, object, blip and prompt this code creates, and release interface focus.',
   },
   {
     id: 'refactor',
-    label: 'Clean & Idiomatic Lua 5.4',
+    label: 'Tidy Up',
     icon: Wrench,
-    prompt: 'Refactor cleanly into idiomatic RedM Lua 5.4 using compile-time backtick JOAAT hashes and modern exports.',
+    prompt: 'Tidy this code up without changing what it does. Use backtick names instead of GetHashKey, and the current framework exports.',
   },
 ];
 
@@ -82,14 +116,83 @@ function extractCodeFromReply(reply: string): string {
   return reply.trim();
 }
 
+const toLf = (s: string) => s.replace(/\r\n/g, '\n');
+const toCrlf = (s: string) => s.replace(/\r?\n/g, '\r\n');
+
+/** Give new text the same kind of line endings as the file it goes into. */
+function matchLineEndings(text: string, file: string): string {
+  return file.includes('\r\n') ? toCrlf(text) : text;
+}
+
+/** Turn an editor offset (every line break counts as one character) into an offset in text that uses "\r\n". */
+function offsetInCrlfText(content: string, editorOffset: number): number {
+  let i = 0;
+  let seen = 0;
+  while (seen < editorOffset && i < content.length) {
+    i += content[i] === '\r' && content[i + 1] === '\n' ? 2 : 1;
+    seen++;
+  }
+  return i;
+}
+
+/**
+ * Put `replacement` where the selection is and return the new file text, or null when the selected
+ * text cannot be found.
+ *
+ * The text is joined by hand or through a replacer function, never with a replacement string:
+ * `"…".replace(a, b)` gives `$&`, `$'`, `` $` `` and `$$` in `b` a special meaning, and generated Lua
+ * is free to contain them.
+ */
+function replaceSelection(
+  content: string,
+  selected: string,
+  replacement: string,
+  from?: number,
+  to?: number
+): string | null {
+  const usesCrlf = content.includes('\r\n');
+  const insert = matchLineEndings(replacement, content);
+
+  if (typeof from === 'number' && typeof to === 'number' && from >= 0 && to > from) {
+    // 1. The offsets point straight at the selection.
+    if (to <= content.length && content.slice(from, to) === selected) {
+      return content.slice(0, from) + insert + content.slice(to);
+    }
+    // 2. The file uses "\r\n" but the editor counted each line break as one character.
+    if (usesCrlf) {
+      const start = offsetInCrlfText(content, from);
+      const end = offsetInCrlfText(content, to);
+      if (toLf(content.slice(start, end)) === toLf(selected)) {
+        return content.slice(0, start) + insert + content.slice(end);
+      }
+    }
+  }
+
+  // 3. No usable offsets: the first place the selected text appears.
+  if (content.includes(selected)) return content.replace(selected, () => insert);
+  const selectedCrlf = toCrlf(selected);
+  if (usesCrlf && content.includes(selectedCrlf)) {
+    return content.replace(selectedCrlf, () => insert);
+  }
+  return null;
+}
+
 async function runInlineEdit(overrideInstruction?: string) {
   const ask = (overrideInstruction ?? instruction.value).trim();
-  if (!ask || running.value) return;
+  if (!ask || running.value || noModel.value) return;
   instruction.value = ask;
   running.value = true;
   errorMsg.value = null;
+  const token = ++runToken;
 
-  const targetSnippet = isSelection.value ? props.selectedText : props.fileContent;
+  // Everything the answer will be applied to is fixed now. The file, the selection or even the
+  // open tab can change while Scout is working, and the result must not land on any of those.
+  const basePath = props.filePath;
+  const baseContent = props.fileContent;
+  const selected = isSelection.value ? props.selectedText : null;
+  const selFrom = props.selectionFrom;
+  const selTo = props.selectionTo;
+
   const diagSummary =
     props.diagnostics.length > 0
       ? props.diagnostics
@@ -102,7 +205,7 @@ async function runInlineEdit(overrideInstruction?: string) {
     `Inline code edit task for ${fileName.value}.`,
     `Instruction: ${ask}`,
     `Current Diagnostics:\n${diagSummary}`,
-    isSelection.value
+    selected !== null
       ? 'Return ONLY the updated replacement code for the Selected Code inside a single ```lua``` code block. No commentary outside the block.'
       : 'Return ONLY the complete updated file content inside a single ```lua``` code block. Preserve unaffected logic and include zero commentary outside the block.',
   ].join('\n\n');
@@ -119,9 +222,9 @@ async function runInlineEdit(overrideInstruction?: string) {
       model: activeModelId.value,
       api_key: agentConfig.mode === 'byok' ? agentConfig.apiKey || null : null,
       workspace_root: props.workspaceRoot,
-      active_file_path: props.filePath,
-      active_file_content: props.fileContent,
-      selected_text: isSelection.value ? props.selectedText : null,
+      active_file_path: basePath,
+      active_file_content: baseContent,
+      selected_text: selected,
       redlookup_mcp_url: agentConfig.mcpUrl || null,
       execution_mode: 'plan', // Keep inline edit pure — user explicitly Accepts or Rejects diff!
       thinking_mode: 'fast',
@@ -129,58 +232,125 @@ async function runInlineEdit(overrideInstruction?: string) {
       history: [],
       prompt: systemAsk,
     });
+    if (token !== runToken) return;
 
     const extracted = extractCodeFromReply(res.reply);
     if (!extracted) {
-      errorMsg.value = 'Model returned an empty edit. Try a more specific instruction.';
+      errorMsg.value = 'Scout did not suggest a change. Try describing it in more detail.';
       return;
     }
 
-    const nextFullContent = isSelection.value
-      ? props.fileContent.replace(targetSnippet, extracted)
-      : extracted;
+    const nextFullContent =
+      selected !== null
+        ? replaceSelection(baseContent, selected, extracted, selFrom, selTo)
+        : matchLineEndings(
+            // The reply loses its last line break; keep the one the file ends with.
+            /\n$/.test(baseContent) && !/\n$/.test(extracted) ? `${extracted}\n` : extracted,
+            baseContent
+          );
+    if (nextFullContent === null) {
+      errorMsg.value = 'Scout could not find the selected text in the file. Select it again, then press Try Again.';
+      return;
+    }
+    if (nextFullContent === baseContent) {
+      errorMsg.value = 'Scout did not suggest a change. Try describing it in more detail.';
+      return;
+    }
 
-    proposedCode.value = nextFullContent;
+    proposal.value = { filePath: basePath, before: baseContent, after: nextFullContent };
     emit('preview-diff', {
-      before: props.fileContent,
+      before: baseContent,
       after: nextFullContent,
       instruction: ask,
     });
   } catch (err) {
-    errorMsg.value = String(err);
+    if (token !== runToken) return;
+    errorMsg.value = `Scout could not make this edit. ${friendlyError(err)}`;
   } finally {
-    running.value = false;
+    if (token === runToken) running.value = false;
   }
 }
 
 function acceptEdit() {
-  if (!proposedCode.value) return;
-  emit('apply', proposedCode.value);
+  const p = proposal.value;
+  if (!p) return;
+  // The suggestion replaces the whole file text, so it is only safe on the exact text it was made from.
+  if (p.filePath !== props.filePath) {
+    errorMsg.value = 'This suggestion was made for a different file, so it was not applied. Press Try Again to ask for this file.';
+    return;
+  }
+  if (p.before !== props.fileContent) {
+    errorMsg.value = 'The file changed after Scout made this suggestion, so it was not applied. Press Try Again for a fresh one.';
+    return;
+  }
+  emit('apply', p.after);
   emit('close');
 }
 
 function discardEdit() {
-  proposedCode.value = null;
+  runToken++;
+  proposal.value = null;
   emit('close');
 }
 
+/** What had the keyboard before the bar opened (normally the editor). */
+let opener: HTMLElement | null = null;
+
 onMounted(() => {
+  opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   nextTick(() => inputEl.value?.focus());
+  // Make sure we know whether the built-in model is there before saying it is not.
+  if (agentConfig.mode === 'slm' && slmStatus.value === null) {
+    refreshAgentHealth().catch(() => {
+      /* status stays unknown: the bar stays usable and a failed request explains itself */
+    });
+  }
+});
+
+onBeforeUnmount(() => {
+  runToken++;
+  // Hand the keyboard back, but only if it is still in the bar and the opener is still on screen.
+  const active = document.activeElement;
+  if (
+    rootEl.value &&
+    active instanceof Node &&
+    rootEl.value.contains(active) &&
+    opener &&
+    opener !== document.body &&
+    opener.isConnected
+  ) {
+    opener.focus();
+  }
 });
 </script>
 
 <template>
-  <div class="inline-edit-bar" @keydown.esc.stop.prevent="discardEdit">
+  <div
+    ref="rootEl"
+    class="inline-edit-bar"
+    role="group"
+    aria-label="Ask Scout"
+    :aria-busy="running"
+    @keydown.esc.stop.prevent="discardEdit"
+  >
     <div class="ie-top">
       <div class="ie-brand">
         <Sparkles :size="14" class="ie-spark" />
-        <span class="ie-title">Scout Inline Edit</span>
-        <span class="ie-scope">{{ fileName }} · {{ targetPreviewLines }}</span>
-        <span class="ie-model">{{ activeModelDisplayName }}</span>
+        <span class="ie-title">Ask Scout</span>
+        <span class="ie-scope">{{ fileName }} · {{ scopeLabel }}</span>
+        <span v-if="!noModel" class="ie-model" title="The model that will answer">{{ activeModelDisplayName }}</span>
       </div>
-      <button class="ie-close" title="Close (Esc)" @click="discardEdit">
+      <button type="button" class="ie-close" title="Close (Esc)" aria-label="Close" @click="discardEdit">
         <X :size="14" />
       </button>
+    </div>
+
+    <div v-if="noModel" class="ie-notice" role="status">
+      <Info :size="14" class="ie-notice-icon" />
+      <span>
+        Scout needs a model before it can edit your code. Open Settings and choose Models to
+        install the built-in model or add an API key, then come back here.
+      </span>
     </div>
 
     <div class="ie-input-row">
@@ -190,37 +360,44 @@ onMounted(() => {
         type="text"
         class="ie-input"
         :disabled="running"
-        placeholder="Describe the edit (e.g. 'add invisible ped fix + onResourceStop cleanup')…"
-        @keydown.enter.exact.prevent="proposedCode ? acceptEdit() : runInlineEdit()"
+        aria-label="What should Scout change?"
+        placeholder="What should Scout change? For example: add a cooldown to this command"
+        @keydown.enter.exact.prevent="proposal ? acceptEdit() : runInlineEdit()"
       />
       <button
-        v-if="!proposedCode"
+        v-if="!proposal"
+        type="button"
         class="ie-btn primary"
-        :disabled="running || !instruction.trim()"
+        :disabled="running || noModel || !instruction.trim()"
+        :title="noModel ? 'Set up a model in Settings first' : 'Scout shows what it would change. Nothing is changed until you press Apply.'"
         @click="runInlineEdit()"
       >
         <Loader2 v-if="running" :size="13" class="spin" />
         <Sparkles v-else :size="13" />
-        <span>{{ running ? 'Generating…' : 'Generate' }}</span>
+        <span>{{ running ? 'Working…' : 'Show Changes' }}</span>
       </button>
       <template v-else>
-        <button class="ie-btn accept" @click="acceptEdit">
-          <Check :size="13" /> Accept Diff
+        <button type="button" class="ie-btn accept" :disabled="running" title="Put these changes in the file" @click="acceptEdit">
+          <Check :size="13" /> Apply
         </button>
-        <button class="ie-btn" @click="runInlineEdit()">
-          <RotateCcw :size="12" /> Retry
+        <button type="button" class="ie-btn" :disabled="running" title="Ask again for a different suggestion" @click="runInlineEdit()">
+          <Loader2 v-if="running" :size="12" class="spin" />
+          <RotateCcw v-else :size="12" />
+          {{ running ? 'Working…' : 'Try Again' }}
         </button>
-        <button class="ie-btn danger" @click="discardEdit">
-          <Undo2 :size="12" /> Reject
+        <button type="button" class="ie-btn danger" title="Leave the file as it is" @click="discardEdit">
+          <Undo2 :size="12" /> Discard
         </button>
       </template>
     </div>
 
-    <div v-if="!proposedCode && !running" class="ie-presets">
+    <div v-if="!proposal && !running && !noModel" class="ie-presets" role="group" aria-label="Common requests">
       <button
         v-for="p in QUICK_PRESETS"
         :key="p.id"
+        type="button"
         class="ie-preset"
+        :title="p.prompt"
         @click="runInlineEdit(p.prompt)"
       >
         <component :is="p.icon" :size="11" />
@@ -228,7 +405,7 @@ onMounted(() => {
       </button>
     </div>
 
-    <div v-if="errorMsg" class="ie-error">
+    <div v-if="errorMsg" class="ie-error" role="alert">
       {{ errorMsg }}
     </div>
   </div>
@@ -322,11 +499,38 @@ onMounted(() => {
   color: var(--text-1);
   padding: 7px 10px;
   font-size: 12.5px;
-  outline: none;
 }
 
 .ie-input:focus {
   border-color: var(--accent);
+}
+
+/* Visible keyboard focus on everything in the bar */
+.ie-input:focus-visible,
+.ie-btn:focus-visible,
+.ie-preset:focus-visible,
+.ie-close:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+
+.ie-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-1);
+  background: rgba(212, 162, 76, 0.12);
+  border: 1px solid rgba(212, 162, 76, 0.3);
+  border-radius: 7px;
+  padding: 7px 9px;
+}
+
+.ie-notice-icon {
+  color: var(--gold);
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .ie-btn {

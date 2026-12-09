@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { Undo2, FileCode2, Columns2 } from 'lucide-vue-next';
+import { Undo2, FileCode2, Columns2, ArrowRight } from 'lucide-vue-next';
 
 const props = defineProps<{
   fileName: string;
@@ -87,30 +87,49 @@ const stats = computed(() => {
   }
   return { added, removed };
 });
+
+// With no labels from the parent this is the plain "saved file against what is on screen now" view.
+const comparesToSaved = computed(() => !props.originalLabel && !props.modifiedLabel);
+
+function lineCount(n: number, what: string) {
+  return `${n} ${n === 1 ? 'line' : 'lines'} ${what}`;
+}
 </script>
 
 <template>
   <div class="diff-shell">
     <header class="diff-bar">
       <div class="diff-left">
-        <Columns2 :size="14" class="diff-icon" />
+        <Columns2 :size="14" class="diff-icon" aria-hidden="true" />
         <strong class="mono">{{ fileName }}</strong>
-        <span class="diff-labels">{{ originalLabel || 'Saved' }} → {{ modifiedLabel || 'Working Buffer' }}</span>
-        <span class="stat-pill add">+{{ stats.added }}</span>
-        <span class="stat-pill del">-{{ stats.removed }}</span>
+        <span class="diff-labels">
+          <span>{{ originalLabel || 'Saved' }}</span>
+          <ArrowRight :size="12" aria-hidden="true" />
+          <span class="sr-only">compared with</span>
+          <span>{{ modifiedLabel || 'Now' }}</span>
+        </span>
+        <span class="stat-pill add" :title="lineCount(stats.added, 'added')">
+          <span aria-hidden="true">+{{ stats.added }}</span>
+          <span class="sr-only">{{ lineCount(stats.added, 'added') }}</span>
+        </span>
+        <span class="stat-pill del" :title="lineCount(stats.removed, 'removed')">
+          <span aria-hidden="true">-{{ stats.removed }}</span>
+          <span class="sr-only">{{ lineCount(stats.removed, 'removed') }}</span>
+        </span>
       </div>
       <div class="diff-actions">
-        <button v-if="stats.added > 0 || stats.removed > 0" class="btn-revert" @click="emit('revert')">
-          <Undo2 :size="12" /> Revert Changes
+        <button v-if="stats.added > 0 || stats.removed > 0" type="button" class="btn-revert" @click="emit('revert')">
+          <Undo2 :size="12" aria-hidden="true" /> Revert Changes
         </button>
-        <button class="btn-back" @click="emit('close')">
-          <FileCode2 :size="12" /> Back to Editor
+        <button type="button" class="btn-back" @click="emit('close')">
+          <FileCode2 :size="12" aria-hidden="true" /> Back to Editor
         </button>
       </div>
     </header>
 
     <div v-if="stats.added === 0 && stats.removed === 0" class="diff-clean">
-      No uncommitted differences in <code>{{ fileName }}</code>. Edit the file or let Scout Agent patch it to inspect line-by-line diffs here.
+      <template v-if="comparesToSaved">No changes since you last saved <code>{{ fileName }}</code>.</template>
+      <template v-else>These two versions of <code>{{ fileName }}</code> are the same.</template>
     </div>
 
     <div v-else class="diff-scroll">
@@ -153,7 +172,24 @@ const stats = computed(() => {
   gap: 8px;
 }
 .diff-icon { color: var(--acc); }
-.diff-labels { font-size: 11.5px; color: var(--muted); }
+.diff-labels {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 .stat-pill {
   font-family: var(--mono);
   font-size: 11px;
@@ -186,6 +222,11 @@ const stats = computed(() => {
   color: var(--text);
 }
 .btn-back:hover { border-color: var(--acc-border); }
+.btn-revert:focus-visible,
+.btn-back:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
 
 .diff-clean {
   padding: 36px 24px;

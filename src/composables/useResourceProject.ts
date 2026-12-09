@@ -1,5 +1,5 @@
 import { computed, ref, watch } from 'vue';
-import { mapFeatures, formatSingleFeatureForCode } from '@/components/map/mapStudioModel';
+import { mapFeatures, formatSingleFeatureForCode, escapeLuaString, type MapFeature } from '@/components/map/mapStudioModel';
 import {
   flowStudioState,
   flowNodes,
@@ -50,20 +50,20 @@ export interface PromptItem {
 
 export const RDR3_CONTROLS = [
   { key: 'G', name: 'INPUT_INTERACT_OPTION1', hash: '0x760A9C6F' },
-  { key: 'E', name: 'INPUT_INTERACT_ANIMAL', hash: '0xCEFD9220' },
-  { key: 'SPACE', name: 'INPUT_FRONTEND_ACCEPT', hash: '0xD9D0E1C0' },
+  { key: 'E', name: 'INPUT_ENTER', hash: '0xCEFD9220' },
+  { key: 'SPACE', name: 'INPUT_JUMP', hash: '0xD9D0E1C0' },
   { key: 'R', name: 'INPUT_RELOAD', hash: '0xE30CD707' },
   { key: 'F', name: 'INPUT_MELEE_ATTACK', hash: '0xB2F377E8' },
   { key: 'B', name: 'INPUT_OPEN_SATCHEL_MENU', hash: '0x4CC0E2FE' },
   { key: 'J', name: 'INPUT_OPEN_JOURNAL', hash: '0xF3830D8E' },
-  { key: 'X', name: 'INPUT_DUCK', hash: '0x8CC9CD42' },
+  { key: 'X', name: 'INPUT_GAME_MENU_TAB_RIGHT_SECONDARY', hash: '0x8CC9CD42' },
 ];
 
 export const promptGroupTitle = ref('Valentine Bounty Board');
 export const promptStyle = ref<'native' | 'bcc' | 'kibook'>('native');
 export const promptItems = ref<PromptItem[]>([
   { id: 'p1', label: 'Inspect Poster', keyHint: 'G', controlName: 'INPUT_INTERACT_OPTION1', controlHash: '0x760A9C6F', mode: 'hold', holdMs: 1200 },
-  { id: 'p2', label: 'Claim Contract', keyHint: 'E', controlName: 'INPUT_INTERACT_ANIMAL', controlHash: '0xCEFD9220', mode: 'tap', holdMs: 0 },
+  { id: 'p2', label: 'Claim Contract', keyHint: 'E', controlName: 'INPUT_ENTER', controlHash: '0xCEFD9220', mode: 'tap', holdMs: 0 },
 ]);
 
 export function addPromptRow() {
@@ -89,7 +89,7 @@ export function updatePromptControl(item: PromptItem, hash: string) {
 }
 
 export const generatedPromptLua = computed(() => {
-  const title = promptGroupTitle.value.replace(/'/g, "\\'");
+  const title = escapeLuaString(promptGroupTitle.value);
   if (promptStyle.value === 'bcc') {
     const lines = [
       `-- RDR2 Prompt Group: ${promptGroupTitle.value} (bcc-utils)`,
@@ -99,7 +99,7 @@ export const generatedPromptLua = computed(() => {
     ];
     promptItems.value.forEach((p, i) => {
       lines.push(
-        `local prompt_${i + 1} = PromptGroup:RegisterPrompt('${p.label.replace(/'/g, "\\'")}', ${p.controlHash}, 1, 1, true, '${p.mode === 'hold' ? 'hold' : 'click'}', { timedeventhash = 'MEDIUM_TIMED_EVENT' })`
+        `local prompt_${i + 1} = PromptGroup:RegisterPrompt('${escapeLuaString(p.label)}', ${p.controlHash}, 1, 1, true, '${p.mode === 'hold' ? 'hold' : 'click'}', { timedeventhash = 'MEDIUM_TIMED_EVENT' })`
       );
     });
     lines.push(
@@ -110,7 +110,7 @@ export const generatedPromptLua = computed(() => {
       `        PromptGroup:ShowGroup('${title}')`,
       ...promptItems.value.map(
         (p, i) =>
-          `        if prompt_${i + 1}:HasCompleted() then\n            TriggerEvent('scout:prompt:${i + 1}', '${p.label.replace(/'/g, "\\'")}')\n        end`
+          `        if prompt_${i + 1}:HasCompleted() then\n            TriggerEvent('scout:prompt:${i + 1}', '${escapeLuaString(p.label)}')\n        end`
       ),
       '    end',
       'end)',
@@ -129,7 +129,7 @@ export const generatedPromptLua = computed(() => {
       `local promptGroup = UipromptGroup:new('${title}')`,
       ...promptItems.value.map(
         (p, i) =>
-          `local p${i + 1} = Uiprompt:new(${p.controlHash}, '${p.label.replace(/'/g, "\\'")}', promptGroup)\n${
+          `local p${i + 1} = Uiprompt:new(${p.controlHash}, '${escapeLuaString(p.label)}', promptGroup)\n${
             p.mode === 'hold' ? `p${i + 1}:setHoldMode(true)` : `p${i + 1}:setStandardMode(true)`
           }`
       ),
@@ -167,7 +167,7 @@ export const generatedPromptLua = computed(() => {
     '',
     'CreateThread(function()',
     ...promptItems.value.map(
-      (p, i) => `    local p${i + 1} = RegisterScoutPrompt('${p.label.replace(/'/g, "\\'")}', ${p.controlHash}, ${p.mode === 'hold'})`
+      (p, i) => `    local p${i + 1} = RegisterScoutPrompt('${escapeLuaString(p.label)}', ${p.controlHash}, ${p.mode === 'hold'})`
     ),
     "    local groupLabel = CreateVarString(10, 'LITERAL_STRING', '" + title + "')",
     '    while true do',
@@ -269,16 +269,16 @@ export const assembledFiles = computed(() => {
     'Config.Locations = {',
     ...mapFeatures.value.map((f) => {
       if (f.kind === 'blip') {
-        return `    { type = 'blip', label = '${f.label.replace(/'/g, "\\'")}', sprite = '${f.sprite}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), heading = ${f.heading.toFixed(1)} },`;
+        return `    { type = 'blip', label = '${escapeLuaString(f.label)}', sprite = '${f.sprite}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), heading = ${f.heading.toFixed(1)} },`;
       }
       if (f.kind === 'circle') {
-        return `    { type = 'circle', name = '${f.name.replace(/'/g, "\\'")}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), radius = ${f.radius.toFixed(1)} },`;
+        return `    { type = 'circle', name = '${escapeLuaString(f.name)}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), radius = ${f.radius.toFixed(1)} },`;
       }
       if (f.kind === 'box') {
-        return `    { type = 'box', name = '${f.name.replace(/'/g, "\\'")}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), length = ${f.length.toFixed(1)}, width = ${f.width.toFixed(1)}, heading = ${f.heading.toFixed(1)} },`;
+        return `    { type = 'box', name = '${escapeLuaString(f.name)}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), length = ${f.length.toFixed(1)}, width = ${f.width.toFixed(1)}, heading = ${f.heading.toFixed(1)} },`;
       }
       const pts = f.points.map((p) => `vector2(${p.x.toFixed(2)}, ${p.y.toFixed(2)})`).join(', ');
-      return `    { type = 'polyzone', name = '${f.name.replace(/'/g, "\\'")}', points = { ${pts} }, minZ = ${f.minZ}, maxZ = ${f.maxZ} },`;
+      return `    { type = 'polyzone', name = '${escapeLuaString(f.name)}', points = { ${pts} }, minZ = ${f.minZ}, maxZ = ${f.maxZ} },`;
     }),
     '}',
     '',
@@ -446,7 +446,8 @@ export const resourcePath = ref<string | null>(null);
 export const resourceIsExisting = ref(false);
 export const lastSavedAt = ref<number | null>(null);
 const savedSignature = ref<string | null>(null);
-const filesSignature = computed(() => JSON.stringify(assembledFiles.value));
+/** Everything that would be lost if the Studio were cleared: the files it writes and the design behind them. */
+const filesSignature = computed(() => JSON.stringify(assembledFiles.value) + JSON.stringify(designSnapshot()));
 export const hasUnsavedChanges = computed(() => savedSignature.value !== filesSignature.value);
 
 export function markResourceSaved(path: string) {
@@ -455,14 +456,134 @@ export function markResourceSaved(path: string) {
   lastSavedAt.value = Date.now();
 }
 
+/** What is on screen now counts as "nothing to lose" (after loading a resource, or starting an empty one). */
+export function markStudioClean() {
+  savedSignature.value = filesSignature.value;
+}
+
 export function startDraftResource(name: string) {
   const clean = name.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'my_resource';
   resetStudioParts();
   resourceName.value = clean;
   resourcePath.value = null;
   resourceIsExisting.value = false;
-  savedSignature.value = null;
+  writtenFingerprints.value = {};
   lastSavedAt.value = null;
+  markStudioClean();
+}
+
+// ==================== SAVED DESIGN ====================
+// The parts built in Resource Studio (logic, tables, interface, prompts, map) are kept in
+// `<resource>/.scout/studio.json`, so opening the resource again brings them back and Save
+// never has to guess. The folder is left out of release zips.
+export const STUDIO_DESIGN_PATH = ['.scout', 'studio.json'] as const;
+
+/** Fingerprints of the generated files as Studio last wrote them, keyed by path inside the resource. */
+const writtenFingerprints = ref<Record<string, string>>({});
+
+/** Short fingerprint of a file's text. Only used to notice that a file changed outside the Studio. */
+export function textFingerprint(text: string): string {
+  const t = text.replace(/\r\n/g, '\n');
+  let h1 = 0x811c9dc5;
+  let h2 = 5381;
+  for (let i = 0; i < t.length; i++) {
+    const c = t.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = (Math.imul(h2, 33) + c) | 0;
+  }
+  return `${t.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
+function designSnapshot() {
+  return {
+    identity: {
+      author: author.value,
+      description: description.value,
+      framework: framework.value,
+      dbDriver: flowStudioState.dbDriver,
+      includeMap: includeMap.value,
+      includeFlowSql: includeFlowSql.value,
+      includeNui: includeNui.value,
+      includePrompts: includePrompts.value,
+    },
+    prompts: { title: promptGroupTitle.value, style: promptStyle.value, items: promptItems.value },
+    logic: { nodes: flowNodes.value, edges: flowEdges.value },
+    database: { tables: sqlTables.value },
+    interface: { widgets: nuiDesignWidgets.value },
+    map: { features: mapFeatures.value },
+  };
+}
+
+/** The design file's text for the files that were just written (`written`: path inside the resource to its text). */
+export function exportStudioDesign(written: Array<{ rel: string; content: string }>): string {
+  const fingerprints: Record<string, string> = {};
+  for (const w of written) fingerprints[w.rel.replace(/\\/g, '/')] = textFingerprint(w.content);
+  writtenFingerprints.value = fingerprints;
+  return (
+    JSON.stringify(
+      { version: 1, layout: resourceIsExisting.value ? 'scout' : 'full', ...designSnapshot(), written: fingerprints },
+      null,
+      2
+    ) + '\n'
+  );
+}
+
+/**
+ * Load a saved design. Returns false, changing nothing, when the text is not a design this
+ * version understands.
+ */
+export function importStudioDesign(raw: string): boolean {
+  let d: any;
+  try {
+    d = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (!d || typeof d !== 'object' || d.version !== 1) return false;
+  const list = (v: unknown) => (Array.isArray(v) ? v : null);
+  const nodes = list(d.logic?.nodes);
+  const edges = list(d.logic?.edges);
+  const tables = list(d.database?.tables);
+  const widgets = list(d.interface?.widgets);
+  const items = list(d.prompts?.items);
+  const features = list(d.map?.features);
+  if (!nodes || !edges || !tables || !widgets || !items || !features) return false;
+
+  const id = d.identity ?? {};
+  if (typeof id.author === 'string') author.value = id.author;
+  if (typeof id.description === 'string') description.value = id.description;
+  if (['vorp', 'feather', 'bcc', 'rsg', 'standalone'].includes(id.framework)) framework.value = id.framework;
+  if (id.dbDriver === 'oxmysql' || id.dbDriver === 'feathersql') flowStudioState.dbDriver = id.dbDriver;
+  for (const [key, target] of [
+    ['includeMap', includeMap],
+    ['includeFlowSql', includeFlowSql],
+    ['includeNui', includeNui],
+    ['includePrompts', includePrompts],
+  ] as const) {
+    if (typeof id[key] === 'boolean') target.value = id[key];
+  }
+  if (typeof d.prompts?.title === 'string') promptGroupTitle.value = d.prompts.title;
+  if (['native', 'bcc', 'kibook'].includes(d.prompts?.style)) promptStyle.value = d.prompts.style;
+  promptItems.value = items;
+  flowNodes.value = nodes;
+  flowEdges.value = edges;
+  sqlTables.value = tables;
+  nuiDesignWidgets.value = widgets;
+  mapFeatures.value = features as MapFeature[];
+  // A resource the Studio created from scratch keeps its files where they are (not under scout/).
+  if (d.layout === 'full') resourceIsExisting.value = false;
+  writtenFingerprints.value = d.written && typeof d.written === 'object' ? { ...d.written } : {};
+  return true;
+}
+
+/**
+ * True when a generated file on disk is not what the Studio last wrote there: it was edited by
+ * hand, or it comes from before designs were saved. Saving over it would lose that work.
+ */
+export function changedOutsideStudio(rel: string, diskText: string, newText: string): boolean {
+  if (diskText.replace(/\r\n/g, '\n') === newText.replace(/\r\n/g, '\n')) return false;
+  const known = writtenFingerprints.value[rel.replace(/\\/g, '/')];
+  return known !== textFingerprint(diskText);
 }
 
 /** Clears every part so a newly selected resource never shows another resource's leftovers. */
@@ -492,6 +613,7 @@ export function bindExistingResource(info: { name: string; path: string; depende
   const d = info.dependencies.map((x) => x.toLowerCase());
   if (d.some((x) => x.includes('feather-sql') || x.includes('feathersql'))) flowStudioState.dbDriver = 'feathersql';
   else if (d.some((x) => x.includes('oxmysql'))) flowStudioState.dbDriver = 'oxmysql';
+  writtenFingerprints.value = {};
   savedSignature.value = null;
   lastSavedAt.value = null;
 }
@@ -538,3 +660,6 @@ export function scoutManifestPatch(existingManifest: string): string | null {
   }
   return `${existingManifest.replace(/\s*$/, '')}\n${lines.join('\n')}\n`;
 }
+
+// The sample content shown before a resource is picked is not unsaved work.
+markStudioClean();
