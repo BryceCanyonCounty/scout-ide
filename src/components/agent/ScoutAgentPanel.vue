@@ -13,7 +13,6 @@ import {
   Check,
   CornerDownLeft,
   Undo2,
-  Columns2,
   FileCode2,
   Sparkles,
   Hammer,
@@ -24,29 +23,34 @@ import {
   Square,
   Minimize2,
   ShieldCheck,
-  ExternalLink,
   AtSign,
   X,
   MapPin,
-  Database,
   AlertTriangle,
   Rocket,
+  Diff,
+  BookOpenText,
 } from 'lucide-vue-next';
 import Scout from '@/components/scout/Scout.vue';
 import type { SettingsSection } from '@/components/settings/SettingsTab.vue';
 import { mapFeatures } from '@/components/map/mapStudioModel';
 import {
+  activeModelConfigured,
   activeModelDisplayName,
   activeModelId,
   activeProviderId,
   agentConfig,
+  anyModelConfigured,
+  slmInstall,
   BYOK_PRESETS,
+  cloudConfigured,
   enabledSkillNames,
+  localModelInstalled,
+  localModelName,
   memories,
   refreshAgentHealth,
   refreshMemoryAndSkills,
   slmStatus,
-  type ByokProvider,
 } from '@/composables/useAgentConfig';
 import {
   backend,
@@ -269,13 +273,37 @@ function executePlanFromReply() {
   );
 }
 
+const installProgressLine = computed(() => {
+  const p = slmInstall.progress;
+  if (!p) return 'Getting ready…';
+  const what = p.part === 'model' ? 'the model' : 'the runtime';
+  if (p.phase !== 'downloading') return `Finishing ${what}…`;
+  return p.total > 0
+    ? `Downloading ${what}: ${Math.min(100, Math.round((p.received / p.total) * 100))}%`
+    : `Downloading ${what}…`;
+});
+
 const activeFileName = computed(() =>
   props.activeFilePath ? props.activeFilePath.split(/[\\/]/).pop() ?? null : null
 );
 
 const isReady = computed(() =>
-  agentConfig.mode === 'slm' ? Boolean(slmStatus.value?.running) : agentConfig.apiKey.trim().length > 0
+  agentConfig.mode === 'slm' ? Boolean(slmStatus.value?.running) : cloudConfigured.value
 );
+
+/** One honest line about the model: what it is and whether it can answer right now. */
+const modelStateLabel = computed(() => {
+  if (!anyModelConfigured.value) return 'No model set up';
+  if (!activeModelConfigured.value) return 'Choose a model';
+  if (agentConfig.mode === 'slm' && !slmStatus.value?.running) return `${activeModelDisplayName.value} · not started`;
+  return activeModelDisplayName.value;
+});
+
+const modelPillLabel = computed(() => {
+  if (!anyModelConfigured.value) return 'Set up model';
+  if (!activeModelConfigured.value) return 'Choose model';
+  return activeModelDisplayName.value;
+});
 
 watch(
   () => props.workspaceRoot,
@@ -407,20 +435,21 @@ async function toggleLocalScout() {
   }
 }
 
-function pickLocalTier(tier: 'scout-1' | 'scout-1-lite') {
+// The picker only ever lists models that are really set up, so picking one never dead-ends in Settings.
+function pickLocalModel() {
   agentConfig.mode = 'slm';
-  agentConfig.slmModel = tier;
+  agentConfig.slmModel = /lite/i.test(localModelName.value) ? 'scout-1-lite' : 'scout-1';
   modelMenuOpen.value = false;
 }
 
-function pickByok(id: ByokProvider) {
+function pickCloudModel() {
   agentConfig.mode = 'byok';
-  agentConfig.byokProvider = id;
-  agentConfig.byokModel = BYOK_PRESETS[id].defaultModel;
   modelMenuOpen.value = false;
-  if (!agentConfig.apiKey.trim()) {
-    emit('open-settings', 'ai');
-  }
+}
+
+function openModelSetup() {
+  modelMenuOpen.value = false;
+  emit('open-settings', 'ai');
 }
 
 async function revertCheckpoint(cp: CheckpointSummary) {
@@ -575,9 +604,8 @@ onBeforeUnmount(() => {
     <!-- Minimal Modern Single-Row Header (Cursor / Claude Code / Zed style) -->
     <header class="agent-header">
       <div class="header-left">
-        <span class="status-dot" :class="{ ready: isReady }" :title="isReady ? 'Model Ready' : 'Standby — click Settings to start or add key'"></span>
-        <span class="header-title">Scout</span>
-        <span class="header-sub">{{ activeModelDisplayName }}</span>
+        <span class="status-dot" :class="{ ready: isReady }" :title="isReady ? 'Ready to answer' : 'Not ready yet'"></span>
+        <span class="header-title">{{ modelStateLabel }}</span>
       </div>
       <div class="header-actions">
         <button
@@ -588,12 +616,12 @@ onBeforeUnmount(() => {
         >
           <Minimize2 :size="13" />
         </button>
-        <button class="hdr-btn" title="New Thread" @click="startNewSession">
+        <button class="hdr-btn" title="New chat" @click="startNewSession">
           <Plus :size="14" />
         </button>
         <button
           class="hdr-btn"
-          title="Open Settings (AI Models, Memory, Skills)"
+          title="Models, memory & skills"
           @click="emit('open-settings', 'ai')"
         >
           <Settings :size="13" />
@@ -607,9 +635,24 @@ onBeforeUnmount(() => {
       <div v-if="chat.length === 0" class="empty-state">
         <Scout :size="44" :mood="sending ? 'fetching' : 'idle'" />
         <h3 class="empty-title">What are we building, partner?</h3>
-        <p class="empty-sub">
-          Powered by <strong>{{ activeModelDisplayName }}</strong> · {{ enabledSkillNames.length }} RedM skills &amp; {{ memories.length }} memories active
+        <p v-if="activeModelConfigured" class="empty-sub">
+          <strong>{{ activeModelDisplayName }}</strong> · {{ enabledSkillNames.length }} RedM skills &amp; {{ memories.length }} memories
         </p>
+        <div v-else class="setup-card">
+          <KeyRound :size="15" class="setup-ico" />
+          <div class="setup-text">
+            <template v-if="slmInstall.running">
+              <strong>Installing the built-in model…</strong>
+              <span>{{ installProgressLine }}</span>
+            </template>
+            <template v-else>
+              <strong>{{ anyModelConfigured ? 'Pick a model to start' : 'Scout needs a model first' }}</strong>
+              <span>{{ anyModelConfigured ? 'Use the model menu below the message box.' : 'Install the built-in Scout model or add your own API key.' }}</span>
+            </template>
+          </div>
+          <button v-if="slmInstall.running" class="setup-btn" @click="openModelSetup">View</button>
+          <button v-else-if="!anyModelConfigured" class="setup-btn" @click="openModelSetup">Set up</button>
+        </div>
 
         <div class="starter-list">
           <button
@@ -645,11 +688,11 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="empty-links">
-          <button @click="emit('open-settings', 'memory')">Memory &amp; SCOUT.md</button>
+          <button @click="emit('open-settings', 'memory')">Memory</button>
           <span>·</span>
           <button @click="emit('open-settings', 'skills')">Skills ({{ enabledSkillNames.length }})</button>
           <span>·</span>
-          <button @click="emit('open-settings', 'ai')">Model Settings</button>
+          <button @click="emit('open-settings', 'ai')">Models</button>
         </div>
       </div>
 
@@ -727,7 +770,7 @@ onBeforeUnmount(() => {
                 title="Inspect visual before/after diff of Scout's edit"
                 @click="emit('inspect-checkpoint-diff', cp)"
               >
-                <Columns2 :size="11" /> Diff
+                <Diff :size="11" /> Diff
               </button>
               <button class="revert-btn" title="Revert file to pre-edit checkpoint" @click="revertCheckpoint(cp)">
                 <Undo2 :size="11" /> Revert
@@ -795,7 +838,7 @@ onBeforeUnmount(() => {
               <div><strong>@file</strong><span>Attach any workspace file</span></div>
             </button>
             <button class="mention-row" @click="openMentionMenu('native')">
-              <Database :size="13" />
+              <BookOpenText :size="13" />
               <div><strong>@native</strong><span>Attach verified RedLookup 0x hash &amp; signature</span></div>
             </button>
             <button class="mention-row" @click="attachDiagnosticsContext">
@@ -843,7 +886,7 @@ onBeforeUnmount(() => {
                 class="mention-row"
                 @click="attachNativeEntry(n)"
               >
-                <Database :size="12" />
+                <BookOpenText :size="12" />
                 <div>
                   <strong>{{ n.camel_name || n.name }}</strong>
                   <span>{{ n.hash_hex }} · {{ n.kind }}{{ n.namespace ? ' · ' + n.namespace : '' }}</span>
@@ -893,84 +936,87 @@ onBeforeUnmount(() => {
 
             <!-- Unified Model Picker Popover Trigger -->
             <div class="picker-anchor" @click.stop>
-              <button class="pill-ctl model-ctl" @click="modelMenuOpen = !modelMenuOpen">
+              <button
+                class="pill-ctl model-ctl"
+                :class="{ attention: !activeModelConfigured }"
+                :title="activeModelConfigured ? 'Change model' : 'No model is set up yet'"
+                @click="modelMenuOpen = !modelMenuOpen"
+              >
                 <Cpu v-if="agentConfig.mode === 'slm'" :size="11" />
                 <KeyRound v-else :size="11" />
-                <span class="model-label">{{ activeModelDisplayName }}</span>
+                <span class="model-label">{{ modelPillLabel }}</span>
                 <ChevronDown :size="11" />
               </button>
 
-              <!-- Clean Upward Model Picker Menu -->
+              <!-- Model picker: lists ONLY models that are actually set up on this machine / in this session -->
               <div v-if="modelMenuOpen" class="model-popover">
-                <div class="pop-sec">BUILT-IN LOCAL MODEL</div>
-                <div class="pop-row-split">
+                <template v-if="anyModelConfigured">
+                  <div class="pop-sec">Ready to use</div>
+                  <div v-if="localModelInstalled" class="pop-row-split">
+                    <button
+                      class="pop-item"
+                      :class="{ active: agentConfig.mode === 'slm' }"
+                      @click="pickLocalModel"
+                    >
+                      <Cpu :size="13" class="pop-ico" />
+                      <div class="pop-text">
+                        <strong>{{ localModelName }}</strong>
+                        <span>{{ slmStatus?.running ? 'Running on this PC' : 'On this PC · not started' }}</span>
+                      </div>
+                      <Check v-if="agentConfig.mode === 'slm'" :size="13" class="pop-check" />
+                    </button>
+                    <button class="pop-run-btn" @click="toggleLocalScout">
+                      <Square v-if="slmStatus?.running" :size="10" />
+                      <Play v-else :size="10" />
+                      {{ slmStatus?.running ? 'Stop' : 'Start' }}
+                    </button>
+                  </div>
                   <button
+                    v-if="cloudConfigured"
                     class="pop-item"
-                    :class="{ active: agentConfig.mode === 'slm' && agentConfig.slmModel === 'scout-1' }"
-                    @click="pickLocalTier('scout-1')"
+                    :class="{ active: agentConfig.mode === 'byok' }"
+                    @click="pickCloudModel"
                   >
-                    <div>
-                      <strong>Scout 1.0</strong>
-                      <span>Full RedM local model</span>
+                    <KeyRound :size="13" class="pop-ico" />
+                    <div class="pop-text">
+                      <strong>{{ BYOK_PRESETS[agentConfig.byokProvider].label }}</strong>
+                      <span>{{ agentConfig.byokModel }}</span>
                     </div>
+                    <Check v-if="agentConfig.mode === 'byok'" :size="13" class="pop-check" />
                   </button>
-                  <button class="pop-run-btn" @click="toggleLocalScout">
-                    <Square v-if="slmStatus?.running" :size="10" />
-                    <Play v-else :size="10" />
-                    {{ slmStatus?.running ? 'Stop' : 'Start' }}
-                  </button>
-                </div>
-                <button
-                  class="pop-item"
-                  :class="{ active: agentConfig.mode === 'slm' && agentConfig.slmModel === 'scout-1-lite' }"
-                  @click="pickLocalTier('scout-1-lite')"
-                >
-                  <div>
-                    <strong>Scout 1.0 Lite</strong>
-                    <span>Ultra-fast / RDR2 CPU mode</span>
-                  </div>
-                </button>
 
-                <div class="pop-divider"></div>
-                <div class="pop-sec">BYOK CLOUD</div>
-                <button
-                  v-for="(cfg, id) in BYOK_PRESETS"
-                  :key="id"
-                  class="pop-item"
-                  :class="{ active: agentConfig.mode === 'byok' && agentConfig.byokProvider === id }"
-                  @click="pickByok(id as ByokProvider)"
-                >
-                  <div>
-                    <strong>{{ cfg.label }}</strong>
-                    <span>{{ cfg.defaultModel }}</span>
+                  <div class="pop-divider"></div>
+                  <div class="pop-think-row">
+                    <span>Reasoning</span>
+                    <div class="pop-seg">
+                      <button
+                        :class="{ active: agentConfig.thinkingMode === 'fast' }"
+                        @click="agentConfig.thinkingMode = 'fast'"
+                      >
+                        Fast
+                      </button>
+                      <button
+                        :class="{ active: agentConfig.thinkingMode === 'deep' }"
+                        @click="agentConfig.thinkingMode = 'deep'"
+                      >
+                        Deep
+                      </button>
+                    </div>
                   </div>
-                </button>
+                </template>
 
-                <div class="pop-divider"></div>
-                <div class="pop-think-row">
-                  <span>Reasoning</span>
-                  <div class="pop-seg">
-                    <button
-                      :class="{ active: agentConfig.thinkingMode === 'fast' }"
-                      @click="agentConfig.thinkingMode = 'fast'"
-                    >
-                      Fast
-                    </button>
-                    <button
-                      :class="{ active: agentConfig.thinkingMode === 'deep' }"
-                      @click="agentConfig.thinkingMode = 'deep'"
-                    >
-                      Deep
-                    </button>
-                  </div>
+                <div v-else class="pop-empty">
+                  <strong>No model set up yet</strong>
+                  <span>Install the built-in Scout model, or add an API key for Claude, OpenAI, Gemini or OpenRouter.</span>
                 </div>
 
                 <button
                   class="pop-footer-btn"
-                  @click="modelMenuOpen = false; emit('open-settings', 'ai')"
+                  :class="{ primary: !anyModelConfigured }"
+                  @click="openModelSetup"
                 >
-                  <span>Manage API Keys, Memory &amp; Skills</span>
-                  <ExternalLink :size="11" />
+                  <span>{{ anyModelConfigured ? 'Add or manage models' : 'Set up a model' }}</span>
+                  <ChevronRight :size="12" />
                 </button>
               </div>
             </div>
@@ -1656,6 +1702,61 @@ onBeforeUnmount(() => {
 .pop-footer-btn:hover {
   color: var(--acc);
 }
+.pop-footer-btn.primary {
+  background: var(--acc);
+  color: var(--on-acc);
+  font-weight: 600;
+}
+.pop-footer-btn.primary:hover { color: var(--on-acc); filter: brightness(1.08); }
+.pop-item { gap: 9px; justify-content: flex-start; }
+.pop-ico { flex-shrink: 0; color: var(--muted); }
+.pop-item.active .pop-ico { color: var(--acc); }
+.pop-text { flex: 1; min-width: 0; }
+.pop-text span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop-check { flex-shrink: 0; color: var(--acc); }
+.pop-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 8px 6px;
+}
+.pop-empty strong { font-size: 12px; color: var(--text); }
+.pop-empty span { font-size: 11px; line-height: 1.45; color: var(--muted); }
+.pill-ctl.attention {
+  border-color: var(--acc-border);
+  background: var(--acc-soft);
+  color: var(--acc);
+}
+
+/* First-run: say plainly that a model is missing, with the one action that fixes it */
+.setup-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--acc-border);
+  background: var(--acc-soft);
+  text-align: left;
+}
+.setup-ico { flex-shrink: 0; color: var(--acc); }
+.setup-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.setup-text strong { font-size: 12px; color: var(--text); }
+.setup-text span { font-size: 11px; line-height: 1.4; color: var(--muted); }
+.setup-btn {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 7px;
+  background: var(--acc);
+  color: var(--on-acc);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.setup-btn:hover { filter: brightness(1.08); }
 
 .ok { color: var(--ok); flex-shrink: 0; }
 .err { color: var(--err); flex-shrink: 0; }

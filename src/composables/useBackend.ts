@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
+import { open as openInBrowser } from '@tauri-apps/plugin-shell';
 
 /** Friendly error raised whenever a desktop-only command is used outside the Scout IDE desktop app. */
 export class DesktopOnlyError extends Error {
@@ -356,6 +357,21 @@ export interface GitStatusSummary {
   commits: GitCommitItem[];
 }
 
+/** What the "Connect to GitHub" checklist needs: what is done, and what is still missing. */
+export interface GitSetupInfo {
+  git_installed: boolean;
+  git_version: string;
+  is_git_repo: boolean;
+  branch: string;
+  user_name: string;
+  user_email: string;
+  remote_url: string;
+  has_commits: boolean;
+  has_upstream: boolean;
+  ahead: number;
+  behind: number;
+}
+
 export interface ReleaseAuditIssue {
   severity: 'error' | 'warning' | 'info' | string;
   category: string;
@@ -398,6 +414,39 @@ export interface CompactionResult {
 
 export interface ProviderHealth {
   redlookup_mcp_online: boolean;
+}
+
+/** One file the built-in model install would download. */
+export interface SlmDownload {
+  name: string;
+  url: string;
+  size: number;
+  sha256: string;
+}
+
+/** What pressing Install would fetch right now. A part already on this PC is null. */
+export interface SlmInstallPlan {
+  runtime: SlmDownload | null;
+  model: SlmDownload | null;
+  /** False while the model is not published for download, so it has to be added by hand. */
+  model_downloadable: boolean;
+}
+
+export interface SlmInstallProgress {
+  part: 'runtime' | 'model';
+  phase: 'downloading' | 'verifying' | 'unpacking' | 'done';
+  received: number;
+  total: number;
+}
+
+/** One model a cloud provider offers to the user's key. */
+export interface CloudModel {
+  /** Exact string sent as `model`. */
+  id: string;
+  /** Human name when the provider gives one, otherwise the id. */
+  label: string;
+  /** Context window in tokens, when the provider reports it. */
+  context?: number | null;
 }
 
 export interface SlmStatus {
@@ -962,6 +1011,11 @@ export const backend = {
     return invoke<ProviderHealth>('check_ai_providers_cmd', { mcpUrl: mcpUrl || null });
   },
 
+  /** Ask the provider which models this key can use. Desktop only: the call is made by the Rust side. */
+  async listCloudModels(provider: string, apiKey: string | null, baseUrl: string | null): Promise<CloudModel[]> {
+    return invoke<CloudModel[]>('list_cloud_models_cmd', { provider, apiKey, baseUrl });
+  },
+
   async runScoutAgent(request: AgentTurnRequest): Promise<AgentTurnResponse> {
     if (!isTauriRuntime()) {
       return {
@@ -1158,6 +1212,20 @@ export const backend = {
     return invoke<SlmStatus>('stop_slm_cmd');
   },
 
+  /** What installing the built-in model would download, with sizes. */
+  async slmInstallPlan(): Promise<SlmInstallPlan> {
+    return invoke<SlmInstallPlan>('slm_install_plan_cmd');
+  },
+
+  /** Download and install the missing parts. Progress arrives on the `scout-slm-install` event. */
+  async slmInstall(): Promise<SlmStatus> {
+    return invoke<SlmStatus>('slm_install_cmd');
+  },
+
+  async slmInstallCancel(): Promise<void> {
+    return invoke<void>('slm_install_cancel_cmd');
+  },
+
   async fimComplete(
     endpointBase: string,
     model: string,
@@ -1197,6 +1265,40 @@ export const backend = {
   async gitCommit(workspaceRoot: string, message: string): Promise<string> {
     if (!isTauriRuntime()) throw new Error('Git commit requires desktop app runtime.');
     return invoke<string>('git_commit_cmd', { workspaceRoot, message });
+  },
+
+  async gitSetupInfo(workspaceRoot: string): Promise<GitSetupInfo> {
+    return invoke<GitSetupInfo>('git_setup_info_cmd', { workspaceRoot });
+  },
+
+  async gitInit(workspaceRoot: string): Promise<string> {
+    return invoke<string>('git_init_cmd', { workspaceRoot });
+  },
+
+  async gitSetIdentity(workspaceRoot: string, name: string, email: string): Promise<void> {
+    return invoke<void>('git_set_identity_cmd', { workspaceRoot, name, email });
+  },
+
+  async gitSetRemote(workspaceRoot: string, url: string): Promise<string> {
+    return invoke<string>('git_set_remote_cmd', { workspaceRoot, url });
+  },
+
+  async gitPush(workspaceRoot: string): Promise<string> {
+    return invoke<string>('git_push_cmd', { workspaceRoot });
+  },
+
+  async gitPull(workspaceRoot: string): Promise<string> {
+    return invoke<string>('git_pull_cmd', { workspaceRoot });
+  },
+
+  /** Opens a web page in the user's default browser (https links only). */
+  async openExternal(url: string): Promise<void> {
+    if (!/^https:\/\//.test(url)) return;
+    if (!isTauriRuntime()) {
+      window.open(url, '_blank', 'noopener');
+      return;
+    }
+    await openInBrowser(url);
   },
 
   async auditRelease(targetDir: string): Promise<ReleaseAuditReport> {

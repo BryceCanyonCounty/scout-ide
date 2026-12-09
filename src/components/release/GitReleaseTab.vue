@@ -15,9 +15,16 @@ import {
   Sparkles,
   History,
   CheckCircle2,
+  Github,
+  ArrowUp,
+  ArrowDown,
+  ExternalLink,
 } from 'lucide-vue-next';
 import {
   backend,
+  friendlyError,
+  isTauriRuntime,
+  type GitSetupInfo,
   type GitStatusSummary,
   type PackageZipResult,
   type ReleaseAuditReport,
@@ -39,7 +46,9 @@ const emit = defineEmits<{
   (e: 'toast', msg: string): void;
 }>();
 
-const activeSubTab = ref<'git' | 'release'>('git');
+export type GitView = 'git' | 'release' | 'setup';
+// Which view is showing. Parents can bind it (v-model:view) to deep-link straight to GitHub setup.
+const activeSubTab = defineModel<GitView>('view', { default: 'git' });
 
 // ---------- Visual Git ----------
 const gitLoading = ref(false);
@@ -50,12 +59,91 @@ const commitMsg = ref('');
 const committing = ref(false);
 const draftingMsg = ref(false);
 
+// ---------- Git & GitHub setup ----------
+const desktop = isTauriRuntime();
+const setup = ref<GitSetupInfo | null>(null);
+const setupBusy = ref<'init' | 'identity' | 'remote' | 'push' | 'pull' | null>(null);
+const idName = ref('');
+const idEmail = ref('');
+const remoteInput = ref('');
+
+async function loadSetup() {
+  if (!props.workspaceRoot || !desktop) {
+    setup.value = null;
+    return;
+  }
+  try {
+    const info = await backend.gitSetupInfo(props.workspaceRoot);
+    setup.value = info;
+    if (!idName.value) idName.value = info.user_name;
+    if (!idEmail.value) idEmail.value = info.user_email;
+    if (!remoteInput.value) remoteInput.value = info.remote_url;
+  } catch (err) {
+    emit('toast', friendlyError(err));
+  }
+}
+
+const identityDone = computed(() => Boolean(setup.value?.user_name && setup.value?.user_email));
+const identityChanged = computed(
+  () => idName.value.trim() !== (setup.value?.user_name ?? '') || idEmail.value.trim() !== (setup.value?.user_email ?? '')
+);
+const remoteDone = computed(() => Boolean(setup.value?.remote_url));
+const remoteChanged = computed(() => remoteInput.value.trim() !== (setup.value?.remote_url ?? ''));
+const setupComplete = computed(() =>
+  Boolean(setup.value?.git_installed && setup.value.is_git_repo && identityDone.value && remoteDone.value)
+);
+/** "owner/repo" from either an https or an ssh remote. */
+const repoShortName = computed(() => {
+  const url = setup.value?.remote_url ?? '';
+  const m = url.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?$/);
+  return m ? m[1] : url;
+});
+const repoWebUrl = computed(() => {
+  const url = setup.value?.remote_url ?? '';
+  if (url.startsWith('https://')) return url.replace(/\.git$/, '');
+  const m = url.match(/^git@([^:]+):(.+?)(?:\.git)?$/);
+  return m ? `https://${m[1]}/${m[2]}` : '';
+});
+
+async function runSetupStep(step: NonNullable<typeof setupBusy.value>, work: (root: string) => Promise<string>) {
+  if (!props.workspaceRoot || setupBusy.value) return;
+  setupBusy.value = step;
+  try {
+    emit('toast', await work(props.workspaceRoot));
+  } catch (err) {
+    emit('toast', friendlyError(err));
+  } finally {
+    setupBusy.value = null;
+    await loadGit();
+  }
+}
+
+const startTracking = () =>
+  runSetupStep('init', async (root) => {
+    await backend.gitInit(root);
+    return 'This folder is now a Git repository';
+  });
+const saveIdentity = () =>
+  runSetupStep('identity', async (root) => {
+    await backend.gitSetIdentity(root, idName.value, idEmail.value);
+    return 'Saved your commit name and email for this project';
+  });
+const connectRemote = () =>
+  runSetupStep('remote', async (root) => {
+    remoteInput.value = await backend.gitSetRemote(root, remoteInput.value);
+    return 'Connected to your GitHub repository';
+  });
+const pushToGithub = () => runSetupStep('push', (root) => backend.gitPush(root));
+const pullFromGithub = () => runSetupStep('pull', (root) => backend.gitPull(root));
+
 async function loadGit() {
   if (!props.workspaceRoot) {
     gitStatus.value = null;
+    setup.value = null;
     return;
   }
   gitLoading.value = true;
+  void loadSetup();
   try {
     gitStatus.value = await backend.gitStatus(props.workspaceRoot);
     if (gitStatus.value.files.length > 0 && !selectedFile.value) {
@@ -97,7 +185,7 @@ async function stageAll() {
   try {
     await backend.gitStage(props.workspaceRoot, '.', false);
     await loadGit();
-    emit('toast', 'Staged all workspace changes');
+    emit('toast', 'Staged all changes');
   } catch (err) {
     emit('toast', String(err));
   }
@@ -110,7 +198,7 @@ async function commitStaged() {
     await backend.gitCommit(props.workspaceRoot, commitMsg.value.trim());
     commitMsg.value = '';
     await loadGit();
-    emit('toast', 'Committed changes cleanly!');
+    emit('toast', remoteDone.value ? 'Committed. Push to send it to GitHub.' : 'Committed');
   } catch (err) {
     emit('toast', String(err));
   } finally {
@@ -245,18 +333,43 @@ onMounted(() => {
   <div class="gr-shell">
     <header class="gr-header">
       <div class="gr-brand">
-        <ShieldCheck :size="15" class="gr-ico" />
-        <span class="gr-title">Git, Escrow Validator &amp; Release Packager</span>
-        <span v-if="gitStatus?.is_git_repo" class="gr-branch">
+        <GitBranch :size="15" class="gr-ico" />
+        <span class="gr-title">Git &amp; Release</span>
+        <span v-if="gitStatus?.is_git_repo" class="gr-branch" title="Current branch">
           <GitBranch :size="11" /> {{ gitStatus.branch }}
         </span>
+        <!-- Sync lives next to the branch once a GitHub repository is connected -->
+        <template v-if="remoteDone">
+          <button class="sm-btn" :disabled="setupBusy !== null" title="Get the latest commits from GitHub" @click="pullFromGithub">
+            <ArrowDown :size="11" /> {{ setupBusy === 'pull' ? 'Pulling…' : 'Pull' }}
+            <span v-if="setup?.behind" class="sync-count">{{ setup.behind }}</span>
+          </button>
+          <button
+            class="sm-btn"
+            :class="{ primary: (setup?.ahead ?? 0) > 0 || (setup?.has_commits && !setup?.has_upstream) }"
+            :disabled="setupBusy !== null"
+            title="Send your commits to GitHub"
+            @click="pushToGithub"
+          >
+            <ArrowUp :size="11" /> {{ setupBusy === 'push' ? 'Pushing…' : 'Push' }}
+            <span v-if="setup?.ahead" class="sync-count">{{ setup.ahead }}</span>
+          </button>
+        </template>
       </div>
       <div class="gr-tabs">
         <button :class="{ active: activeSubTab === 'git' }" @click="activeSubTab = 'git'">
-          <GitBranch :size="12" /> Visual Git ({{ gitStatus?.files.length ?? 0 }})
+          <GitBranch :size="12" /> Changes ({{ gitStatus?.files.length ?? 0 }})
         </button>
         <button :class="{ active: activeSubTab === 'release' }" @click="activeSubTab = 'release'; if (!auditReport) runAudit()">
-          <Package :size="12" /> Escrow Audit &amp; Zip Packager
+          <Package :size="12" /> Package a Release
+        </button>
+        <button
+          :class="{ active: activeSubTab === 'setup' }"
+          :title="setupComplete ? `Connected to ${repoShortName}` : 'Set up Git and connect this project to GitHub'"
+          @click="activeSubTab = 'setup'"
+        >
+          <Github :size="12" /> {{ setupComplete ? repoShortName : 'Connect GitHub' }}
+          <span class="setup-dot" :class="{ ok: setupComplete }"></span>
         </button>
       </div>
     </header>
@@ -282,7 +395,7 @@ onMounted(() => {
           ></textarea>
           <div class="git-commit-actions">
             <button class="sm-btn" :disabled="draftingMsg || !gitStatus?.is_git_repo" @click="draftAiCommitMessage">
-              <Sparkles :size="11" /> {{ draftingMsg ? 'Drafting…' : 'AI Draft' }}
+              <Sparkles :size="11" /> {{ draftingMsg ? 'Drafting…' : 'Draft with Scout' }}
             </button>
             <button
               class="sm-btn primary"
@@ -294,12 +407,18 @@ onMounted(() => {
           </div>
         </div>
 
-        <div v-if="!workspaceRoot" class="git-empty">Open a RedM workspace folder to inspect Git changes.</div>
+        <div v-if="!workspaceRoot" class="git-empty">Open a folder to see what you've changed.</div>
         <div v-else-if="gitStatus && !gitStatus.is_git_repo" class="git-empty">
-          This folder is not a Git repository yet.
+          <p>Git isn't tracking this folder yet, so there's no history to show.</p>
+          <button class="sm-btn primary" @click="activeSubTab = 'setup'"><Github :size="11" /> Set up Git &amp; GitHub</button>
         </div>
         <div v-else class="git-files">
-          <div v-if="gitStatus?.files.length === 0" class="git-empty">Working tree clean!</div>
+          <button v-if="setup && !remoteDone" class="git-hint" @click="activeSubTab = 'setup'">
+            <Github :size="12" />
+            <span>Not on GitHub yet — your commits only live on this PC.</span>
+            <strong>Connect</strong>
+          </button>
+          <div v-if="gitStatus?.files.length === 0" class="git-empty">Nothing to commit — everything is saved in Git.</div>
           <div
             v-for="f in gitStatus?.files ?? []"
             :key="f.path"
@@ -340,7 +459,7 @@ onMounted(() => {
 
       <section class="git-diff-pane">
         <div class="gd-head">
-          <span>{{ selectedFile || 'Unified Diff Preview' }}</span>
+          <span>{{ selectedFile || 'Pick a changed file to see what changed' }}</span>
         </div>
         <div class="gd-lines">
           <div v-for="(ln, idx) in diffLines" :key="idx" class="gd-line" :class="ln.kind">
@@ -348,6 +467,123 @@ onMounted(() => {
           </div>
         </div>
       </section>
+    </div>
+
+    <!-- SUB-TAB 3: GIT & GITHUB SETUP — a checklist that always shows what is done and the one next thing to do -->
+    <div v-else-if="activeSubTab === 'setup'" class="gr-setup">
+      <div class="su-col">
+        <header class="su-head">
+          <h2>Connect this project to GitHub</h2>
+          <p>
+            Back up your work and share it with your team. Scout uses the Git that's already on your PC —
+            it never sees or stores your GitHub password or token.
+          </p>
+        </header>
+
+        <div v-if="!desktop" class="su-note">Git runs inside the Scout IDE desktop app — open this page there to finish setup.</div>
+        <div v-else-if="!workspaceRoot" class="su-note">Open a folder first. Git works on the folder you have open.</div>
+
+        <ol class="su-steps" :class="{ locked: !setup }">
+          <li class="su-step" :class="{ done: setup?.git_installed }">
+            <span class="su-mark"><Check v-if="setup?.git_installed" :size="12" /><template v-else>1</template></span>
+            <div class="su-body">
+              <strong>Git on this PC</strong>
+              <span v-if="setup?.git_installed">Found Git {{ setup.git_version }}.</span>
+              <span v-else>Scout needs Git installed. Install it, then come back and press Check again.</span>
+            </div>
+            <div v-if="setup && !setup.git_installed" class="su-actions">
+              <button class="sm-btn" @click="backend.openExternal('https://git-scm.com/downloads')"><ExternalLink :size="11" /> Get Git</button>
+              <button class="sm-btn" @click="loadGit"><RefreshCw :size="11" /> Check again</button>
+            </div>
+          </li>
+
+          <li class="su-step" :class="{ done: setup?.is_git_repo }">
+            <span class="su-mark"><Check v-if="setup?.is_git_repo" :size="12" /><template v-else>2</template></span>
+            <div class="su-body">
+              <strong>Track changes in this folder</strong>
+              <span v-if="setup?.is_git_repo">Git is tracking this folder on branch <code>{{ setup.branch || 'main' }}</code>.</span>
+              <span v-else>Lets you save checkpoints (commits) and undo mistakes.</span>
+            </div>
+            <div v-if="!setup?.is_git_repo" class="su-actions">
+              <button class="sm-btn primary" :disabled="!setup?.git_installed || setupBusy !== null" @click="startTracking">
+                {{ setupBusy === 'init' ? 'Starting…' : 'Start tracking' }}
+              </button>
+            </div>
+          </li>
+
+          <li class="su-step stacked" :class="{ done: identityDone }">
+            <span class="su-mark"><Check v-if="identityDone" :size="12" /><template v-else>3</template></span>
+            <div class="su-body">
+              <strong>Your name on commits</strong>
+              <span>Shown next to every change you save. Use the email on your GitHub account so commits link to you.</span>
+              <div class="su-form">
+                <input v-model="idName" placeholder="Your name" :disabled="!setup?.is_git_repo" autocomplete="off" />
+                <input v-model="idEmail" placeholder="you@example.com" :disabled="!setup?.is_git_repo" autocomplete="off" />
+                <button
+                  class="sm-btn"
+                  :class="{ primary: !identityDone }"
+                  :disabled="!setup?.is_git_repo || !identityChanged || !idName.trim() || !idEmail.trim() || setupBusy !== null"
+                  @click="saveIdentity"
+                >
+                  {{ setupBusy === 'identity' ? 'Saving…' : 'Save' }}
+                </button>
+              </div>
+            </div>
+          </li>
+
+          <li class="su-step stacked" :class="{ done: remoteDone }">
+            <span class="su-mark"><Check v-if="remoteDone" :size="12" /><template v-else>4</template></span>
+            <div class="su-body">
+              <strong>Your GitHub repository</strong>
+              <span v-if="remoteDone">Connected to <code>{{ repoShortName }}</code>.</span>
+              <span v-else>Paste the repository's address, or just type <code>you/your-repo</code>.</span>
+              <div class="su-form">
+                <input
+                  v-model="remoteInput"
+                  class="wide"
+                  placeholder="you/your-repo  or  https://github.com/you/your-repo.git"
+                  :disabled="!setup?.is_git_repo"
+                  autocomplete="off"
+                  spellcheck="false"
+                  @keydown.enter="connectRemote"
+                />
+                <button
+                  class="sm-btn"
+                  :class="{ primary: !remoteDone }"
+                  :disabled="!setup?.is_git_repo || !remoteChanged || !remoteInput.trim() || setupBusy !== null"
+                  @click="connectRemote"
+                >
+                  {{ setupBusy === 'remote' ? 'Connecting…' : remoteDone ? 'Change' : 'Connect' }}
+                </button>
+              </div>
+              <div class="su-links">
+                <button @click="backend.openExternal('https://github.com/new')"><ExternalLink :size="11" /> Create a new repository on GitHub</button>
+                <button v-if="repoWebUrl" @click="backend.openExternal(repoWebUrl)"><ExternalLink :size="11" /> Open {{ repoShortName }}</button>
+              </div>
+            </div>
+          </li>
+
+          <li class="su-step" :class="{ done: setup?.has_upstream }">
+            <span class="su-mark"><Check v-if="setup?.has_upstream" :size="12" /><template v-else>5</template></span>
+            <div class="su-body">
+              <strong>Send your work to GitHub</strong>
+              <span v-if="setup?.has_upstream">
+                In sync with GitHub{{ setup.ahead ? ` · ${setup.ahead} to push` : '' }}{{ setup.behind ? ` · ${setup.behind} to pull` : '' }}.
+              </span>
+              <span v-else-if="remoteDone && !setup?.has_commits">Make your first commit on the Changes tab, then push it here.</span>
+              <span v-else>The first push opens a GitHub sign-in window from Git itself. After that it's one click.</span>
+            </div>
+            <div class="su-actions">
+              <button class="sm-btn" :disabled="!remoteDone || setupBusy !== null" @click="pullFromGithub">
+                <ArrowDown :size="11" /> {{ setupBusy === 'pull' ? 'Pulling…' : 'Pull' }}
+              </button>
+              <button class="sm-btn primary" :disabled="!remoteDone || !setup?.has_commits || setupBusy !== null" @click="pushToGithub">
+                <ArrowUp :size="11" /> {{ setupBusy === 'push' ? 'Pushing…' : 'Push' }}
+              </button>
+            </div>
+          </li>
+        </ol>
+      </div>
     </div>
 
     <!-- SUB-TAB 2: ESCROW VALIDATOR & RELEASE PACKAGER -->
@@ -360,10 +596,10 @@ onMounted(() => {
           </select>
         </label>
         <button class="rel-btn" :disabled="auditing" @click="runAudit">
-          <ShieldCheck :size="13" /> {{ auditing ? 'Scanning…' : 'Run Escrow & Secret Audit' }}
+          <ShieldCheck :size="13" /> {{ auditing ? 'Checking…' : 'Check Escrow & Secrets' }}
         </button>
         <button class="rel-btn primary" :disabled="packaging || !selectedTargetDir" @click="buildReleaseZip">
-          <Package :size="13" /> {{ packaging ? 'Packaging…' : '1-Click Build Clean Release .zip' }}
+          <Package :size="13" /> {{ packaging ? 'Packaging…' : 'Build Release .zip' }}
         </button>
       </div>
 
@@ -449,6 +685,108 @@ onMounted(() => {
   color: #34d399;
 }
 .gr-tabs { display: flex; gap: 6px; }
+.sync-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.22);
+}
+.setup-dot { width: 6px; height: 6px; border-radius: 50%; background: #e0a44a; }
+.setup-dot.ok { background: #34d399; }
+.git-empty p { margin: 0 0 10px; line-height: 1.5; }
+.git-hint {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.git-hint span { flex: 1; line-height: 1.35; }
+.git-hint strong { color: var(--accent); font-size: 11px; }
+.git-hint:hover { border-color: var(--accent); }
+
+/* ---------- Git & GitHub setup checklist ---------- */
+.gr-setup { flex: 1; min-height: 0; overflow-y: auto; padding: 28px 20px 40px; }
+.su-col { max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.su-head h2 { margin: 0 0 6px; font-size: 18px; font-weight: 700; }
+.su-head p { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--text-2); }
+.su-note {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(224, 164, 74, 0.4);
+  background: rgba(224, 164, 74, 0.1);
+  font-size: 12px;
+  color: var(--text-1);
+}
+.su-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.su-steps.locked { opacity: 0.55; pointer-events: none; }
+.su-step {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+}
+.su-step.stacked { align-items: flex-start; }
+.su-mark {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-2);
+}
+.su-step.done .su-mark { background: #34d399; border-color: #34d399; color: #0d1f17; }
+.su-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.su-body strong { font-size: 13px; }
+.su-body > span { font-size: 12px; line-height: 1.5; color: var(--text-2); }
+.su-body code { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-1); }
+.su-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.su-form { display: flex; gap: 6px; margin-top: 7px; }
+.su-form input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-1);
+  font-size: 12px;
+  outline: none;
+}
+.su-form input.wide { font-family: var(--font-mono); font-size: 11.5px; }
+.su-form input:focus { border-color: var(--accent); }
+.su-form input:disabled { opacity: 0.5; }
+.su-links { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 7px; }
+.su-links button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.su-links button:hover { text-decoration: underline; }
 .gr-tabs button {
   display: inline-flex;
   align-items: center;

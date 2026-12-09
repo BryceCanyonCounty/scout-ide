@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import { Command, FileCode2, Search } from 'lucide-vue-next';
+import { ctxShort, ctxTitle } from '@/composables/useContextBadge';
 
 export interface IdeCommand {
   id: string;
@@ -184,7 +185,7 @@ function onKeydown(ev: KeyboardEvent) {
                 <span class="cp-label">{{ f.name }}</span>
                 <span class="cp-rel">{{ f.relPath }}</span>
               </div>
-              <span class="cp-badge">{{ f.context.slice(0, 3) }}</span>
+              <span class="cp-badge" :title="ctxTitle(f.context)">{{ ctxShort(f.context) }}</span>
             </button>
           </template>
         </div>

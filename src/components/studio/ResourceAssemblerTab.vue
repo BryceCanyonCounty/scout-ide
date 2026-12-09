@@ -4,7 +4,6 @@ import {
   Package,
   MapPin,
   Workflow,
-  MonitorPlay,
   Database,
   CheckCircle2,
   FolderPlus,
@@ -16,7 +15,8 @@ import {
   Search,
   Plus,
   Trash2,
-  KeyRound,
+  Keyboard,
+  PanelsTopLeft,
 } from 'lucide-vue-next';
 import { mapFeatures, formatSingleFeatureForCode } from '@/components/map/mapStudioModel';
 import {
@@ -249,7 +249,7 @@ async function copyText(txt: string, label: string) {
           <Sparkles :size="12" /> 1-Click Full Resource
         </button>
         <button :class="{ active: studioMode === 'prompts' }" @click="studioMode = 'prompts'">
-          <KeyRound :size="12" /> RDR2 Prompt Builder
+          <Keyboard :size="12" /> RDR2 Prompt Builder
         </button>
         <button :class="{ active: studioMode === 'assets' }" @click="studioMode = 'assets'">
           <Database :size="12" /> Visual Asset Browser (29,967)
@@ -269,8 +269,8 @@ async function copyText(txt: string, label: string) {
           <label class="cfg-field">
             <span>Target Framework</span>
             <select v-model="framework">
-              <option value="vorp">VORP Core (exports.vorp_core:GetCore)</option>
               <option value="feather">Feather Framework (feather-core)</option>
+              <option value="vorp">VORP Core (exports.vorp_core:GetCore)</option>
               <option value="bcc">BCC Scripts (bcc-utils)</option>
               <option value="rsg">RSG-Core (rsg-core)</option>
               <option value="standalone">Standalone RedM Lua 5.4</option>
@@ -283,13 +283,13 @@ async function copyText(txt: string, label: string) {
         </div>
 
         <div class="cfg-sec">
-          <h3>Parts included in {{ resourceName }}</h3>
+          <h3>Include in {{ resourceName }}</h3>
           <label class="studio-link-card" :class="{ on: includeMap }">
             <input v-model="includeMap" type="checkbox" />
             <MapPin :size="15" class="card-ico map" />
             <div>
-              <strong>RDR3 World Map Studio</strong>
-              <span>{{ mapFeatures.length }} PolyZones, Circle/Box Zones &amp; Blips</span>
+              <strong>Map &amp; Zones</strong>
+              <span>{{ mapFeatures.length }} blips &amp; zones</span>
             </div>
             <CheckCircle2 v-if="includeMap" :size="14" class="chk" />
           </label>
@@ -298,27 +298,27 @@ async function copyText(txt: string, label: string) {
             <input v-model="includeFlowSql" type="checkbox" />
             <Workflow :size="15" class="card-ico flow" />
             <div>
-              <strong>Visual Flow &amp; SQL Studio</strong>
-              <span>{{ flowNodes.length }} nodes · {{ sqlTables.length }} tables ({{ dbDriver }})</span>
+              <strong>Logic &amp; Database</strong>
+              <span>{{ flowNodes.length }} steps · {{ sqlTables.length }} tables ({{ dbDriver }})</span>
             </div>
             <CheckCircle2 v-if="includeFlowSql" :size="14" class="chk" />
           </label>
 
           <label class="studio-link-card" :class="{ on: includeNui }">
             <input v-model="includeNui" type="checkbox" />
-            <MonitorPlay :size="15" class="card-ico nui" />
+            <PanelsTopLeft :size="15" class="card-ico nui" />
             <div>
-              <strong>Visual NUI Designer</strong>
-              <span>{{ nuiDesignWidgets.length }} UI widgets + Lua NUI bridge</span>
+              <strong>Interface</strong>
+              <span>{{ nuiDesignWidgets.length }} elements + the Lua that drives them</span>
             </div>
             <CheckCircle2 v-if="includeNui" :size="14" class="chk" />
           </label>
 
           <label class="studio-link-card" :class="{ on: includePrompts }">
             <input v-model="includePrompts" type="checkbox" />
-            <KeyRound :size="15" class="card-ico flow" />
+            <Keyboard :size="15" class="card-ico flow" />
             <div>
-              <strong>RDR2 Prompts</strong>
+              <strong>Prompts</strong>
               <span>{{ promptItems.length }} prompts · {{ promptStyle }} style</span>
             </div>
             <CheckCircle2 v-if="includePrompts" :size="14" class="chk" />
@@ -327,6 +327,7 @@ async function copyText(txt: string, label: string) {
 
         <div class="cfg-cta">
           <button
+            v-if="!embedded"
             class="big-btn primary"
             :disabled="exporting"
             @click="embedded ? emit('save-resource') : exportFullResourceToWorkspace()"
@@ -335,14 +336,14 @@ async function copyText(txt: string, label: string) {
             <span>{{ embedded ? `Save ${resourceName}` : workspaceRoot ? '1-Click Export Complete Resource' : '1-Click Assemble into Tabs' }}</span>
           </button>
           <div class="cta-row">
-            <button class="big-btn" @click="openAllAsTabs">
+            <button v-if="!embedded" class="big-btn" @click="openAllAsTabs">
               <FileCode2 :size="13" /> Open All Files
             </button>
             <button
               class="big-btn"
               @click="emit('simulate-code', { name: `${assembledFiles.res}/client/main.lua`, content: assembledFiles.clientLua })"
             >
-              <Play :size="13" /> Simulate Client
+              <Play :size="13" /> {{ embedded ? 'Test Client Script in Simulator' : 'Simulate Client' }}
             </button>
           </div>
         </div>

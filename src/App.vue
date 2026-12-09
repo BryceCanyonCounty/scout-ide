@@ -5,10 +5,8 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   FolderOpen,
   Search,
-  SlidersHorizontal,
   Files,
   GitBranch,
-  BookOpen,
   AlertTriangle,
   AlertCircle,
   Info,
@@ -36,7 +34,6 @@ import {
   Image as ImageIcon,
   FileCode2,
   Terminal,
-  Wrench,
   WrapText,
   Download,
   Send,
@@ -47,8 +44,19 @@ import {
   ReplaceAll,
   Network,
   Package,
-  ShieldCheck,
-  LayoutGrid,
+  Blocks,
+  Radio,
+  Braces,
+  Settings as SettingsIcon,
+  Diff as DiffIcon,
+  Lightbulb,
+  FileCog,
+  AlignLeft,
+  BookOpenText,
+  Server,
+  PanelsTopLeft,
+  Keyboard,
+  Boxes,
 } from 'lucide-vue-next';
 import Scout, { type ScoutMood } from '@/components/scout/Scout.vue';
 import WindowControls from '@/components/layout/WindowControls.vue';
@@ -62,6 +70,8 @@ import NuiPreviewSandbox from '@/components/nui/NuiPreviewSandbox.vue';
 import NewResourceWizard from '@/components/wizard/NewResourceWizard.vue';
 import ContextMenu, { type ContextMenuItem } from '@/components/layout/ContextMenu.vue';
 import CommandPalette, { type IdeCommand, type QuickFileItem } from '@/components/layout/CommandPalette.vue';
+import UpdatePrompt from '@/components/layout/UpdatePrompt.vue';
+import { checkForAppUpdate, startAppUpdateChecks } from '@/composables/useAppUpdate';
 import ScoutAgentPanel from '@/components/agent/ScoutAgentPanel.vue';
 import SettingsTab, { type SettingsSection } from '@/components/settings/SettingsTab.vue';
 import DiffViewer from '@/components/editor/DiffViewer.vue';
@@ -80,11 +90,12 @@ import {
   plannedResourceWrites,
   scoutManifestPatch,
   markResourceSaved,
+  RESOURCE_PARTS,
   type ResourcePartId,
 } from '@/composables/useResourceProject';
 import { type MapFeature } from '@/components/map/mapStudioModel';
 import { flowStudioState } from '@/components/flow/flowModel';
-import GitReleaseTab from '@/components/release/GitReleaseTab.vue';
+import GitReleaseTab, { type GitView } from '@/components/release/GitReleaseTab.vue';
 import Rdr3WorldMapTab from '@/components/map/Rdr3WorldMapTab.vue';
 import {
   countSpatialFeaturesInLua,
@@ -119,6 +130,7 @@ import {
   type WorkspaceAnalysis,
 } from '@/composables/useBackend';
 import { initPreferencesSync, prefs } from '@/composables/usePreferences';
+import { ctxShort, ctxTitle } from '@/composables/useContextBadge';
 
 type TabKind = 'code' | 'image' | 'nui-preview' | 'map' | 'flow' | 'graph' | 'assembler' | 'git' | 'studio' | 'launcher' | 'settings';
 
@@ -140,7 +152,7 @@ const PLAYGROUND_LUA = `-- Welcome to Scout IDE (by BCC Scripts · RedLookup Fam
 -- Press F5 (or click Simulate) to run this script in <15ms inside Scout's Lua 5.4 Cfx VM!
 
 local BccUtils = exports['bcc-utils'].initiate()
-local VORPcore = exports.vorp_core:GetCore()
+local FeatherMenu = exports['feather-menu'].initiate()
 
 local HORSE_MODEL = 'a_c_horse_arabian_white'
 local SALOON_BLIP = 'blip_saloon'
@@ -232,7 +244,22 @@ const searchingWorkspace = ref(false);
 const leftSidebarOpen = ref(true);
 const bottomPanelOpen = ref(true);
 const rightDockOpen = ref(true);
-const rightTab = ref<'inspector' | 'agent'>('inspector');
+// Scout is the hero of the right dock; RedLookup takes over only when you actually inspect something.
+const rightTab = ref<'inspector' | 'agent'>('agent');
+
+// The rail carries text labels so nobody has to decode icons; Compact density drops them.
+const railWidth = computed(() => (prefs.density === 'compact' ? 44 : 56));
+
+// Studio parts shown on the New Tab page — same names, hints and icons as inside the Studio itself.
+const STUDIO_PART_ICONS: Partial<Record<ResourcePartId, unknown>> = {
+  map: MapIcon,
+  logic: Workflow,
+  database: Database,
+  interface: PanelsTopLeft,
+  prompts: Keyboard,
+  assets: Boxes,
+};
+const launcherParts = RESOURCE_PARTS.filter((p) => p.id !== 'overview');
 
 function selectLeftRailView(view: 'explorer' | 'search' | 'events' | 'snippets') {
   if (leftSidebarOpen.value && leftView.value === view) {
@@ -423,7 +450,7 @@ function handlePatchCodeFromMap(payload: {
     window.setTimeout(() => editorRef.value?.jumpToLine(payload.line), 60);
     showToast(`Updated ${tab.name}:${payload.line} directly from RDR3 Map!`);
   } else {
-    showToast('Code changed since import — click Sync Active Lua or Insert in Editor');
+    showToast('Code changed since import — click Import from Open File or Insert in Editor');
   }
 }
 
@@ -1546,7 +1573,7 @@ function handleWireAllNui(payload: { html: string; lua: string }) {
   showToast('1-Click Complete: Synced web/index.html, client/nui_bridge.lua & wired fxmanifest.lua!');
 }
 
-function openSettingsTab(section: SettingsSection = 'ai') {
+function openSettingsTab(section: SettingsSection = 'setup') {
   const existing = tabs.value.find((t) => t.kind === 'settings');
   if (existing) {
     existing.settingsSection = section;
@@ -1625,6 +1652,28 @@ async function formatActiveTab() {
   }
 }
 
+const unsavedTabCount = computed(
+  () => tabs.value.filter((t) => t.kind === 'code' && t.content !== t.savedContent).length
+);
+
+/** Save every file with unsaved changes (used before restarting for an update). */
+async function saveAllTabs() {
+  let saved = 0;
+  let failed = 0;
+  for (const tab of tabs.value) {
+    if (tab.kind !== 'code' || tab.content === tab.savedContent) continue;
+    try {
+      if (!tab.path.startsWith('playground/')) await backend.saveFile(tab.path, tab.content);
+      tab.savedContent = tab.content;
+      saved++;
+    } catch {
+      failed++;
+    }
+  }
+  if (failed) showToast(`Could not save ${failed} ${failed === 1 ? 'file' : 'files'}`);
+  else if (saved) showToast(`Saved ${saved} ${saved === 1 ? 'file' : 'files'}`);
+}
+
 async function saveActiveTab() {
   const tab = activeTab.value;
   if (!tab || tab.kind !== 'code') return;
@@ -1685,6 +1734,13 @@ async function runSimulator() {
   } finally {
     simulating.value = false;
   }
+}
+
+// Which page of Git & Release is showing. Lives here so Settings can deep-link straight to "Connect GitHub".
+const gitView = ref<GitView>('git');
+function openGitSetup() {
+  gitView.value = 'setup';
+  openGitReleaseTab();
 }
 
 function openGitReleaseTab() {
@@ -2208,23 +2264,23 @@ const ideCommands = computed<IdeCommand[]>(() => [
   {
     id: 'open-agent',
     category: 'AI',
-    label: 'Open Scout Agent Panel (Memory & Skills)',
+    label: 'Open Scout Chat',
     run: () => {
       rightDockOpen.value = true;
       rightTab.value = 'agent';
     },
   },
-  { id: 'sim', category: 'RedM', label: 'Simulate Active Lua File + Resmon Profiler', shortcut: getShortcutKeys('simulate'), run: () => runSimulator() },
-  { id: 'world-map', category: 'RedM', label: 'Open RDR3 World Map & Blip Placer', shortcut: getShortcutKeys('worldMap'), run: () => openWorldMapTab() },
-  { id: 'redlookup', category: 'RedLookup', label: 'Search RedLookup Database (29,967 Entries)', shortcut: getShortcutKeys('redlookup'), run: () => (paletteOpen.value = true) },
-  { id: 'new-res', category: 'RedM', label: 'New RedM Resource Wizard', run: () => (wizardOpen.value = true) },
-  { id: 'nui', category: 'RedM', label: 'Open Visual NUI Studio & Preview', shortcut: getShortcutKeys('nuiStudio'), run: () => openNuiPreviewTab() },
-  { id: 'flow-studio', category: 'RedM', label: 'Open Visual Flow & SQL Studio (n8n · oxmysql / FeatherSQL)', shortcut: getShortcutKeys('flowStudio'), run: () => openFlowStudioTab() },
-  { id: 'global-replace', category: 'Editor', label: 'Global Search & Multi-File Replace', shortcut: getShortcutKeys('globalReplace'), run: () => { leftSidebarOpen.value = true; leftView.value = 'search'; showReplaceRow.value = true; } },
+  { id: 'sim', category: 'RedM', label: 'Simulate Active Lua File', shortcut: getShortcutKeys('simulate'), run: () => runSimulator() },
+  { id: 'world-map', category: 'RedM', label: 'Resource Studio: Map & Zones', shortcut: getShortcutKeys('worldMap'), run: () => openWorldMapTab() },
+  { id: 'redlookup', category: 'RedLookup', label: 'Search RedLookup (natives, peds, objects, controls)', shortcut: getShortcutKeys('redlookup'), run: () => (paletteOpen.value = true) },
+  { id: 'new-res', category: 'RedM', label: 'New RedM Resource…', run: () => (wizardOpen.value = true) },
+  { id: 'nui', category: 'RedM', label: 'Resource Studio: Interface', shortcut: getShortcutKeys('nuiStudio'), run: () => openNuiPreviewTab() },
+  { id: 'flow-studio', category: 'RedM', label: 'Resource Studio: Logic', shortcut: getShortcutKeys('flowStudio'), run: () => openFlowStudioTab() },
+  { id: 'global-replace', category: 'Editor', label: 'Search & Replace in Files', shortcut: getShortcutKeys('globalReplace'), run: () => { leftSidebarOpen.value = true; leftView.value = 'search'; showReplaceRow.value = true; } },
   { id: 'shortcuts', category: 'Settings', label: 'Edit Keyboard Shortcuts', run: () => openSettingsTab('shortcuts') },
-  { id: 'scratch', category: 'File', label: 'New Lua 5.4 Scratchpad Tab', run: () => openUntitledLuaTab() },
-  { id: 'open-folder', category: 'File', label: 'Open RedM Server or Resource Folder', run: () => pickWorkspace() },
-  { id: 'hmr-install', category: 'HMR', label: 'Install scout-hmr Companion Resource', run: () => installScoutHmr() },
+  { id: 'scratch', category: 'File', label: 'New Lua Scratchpad', run: () => openUntitledLuaTab() },
+  { id: 'open-folder', category: 'File', label: 'Open Folder…', run: () => pickWorkspace() },
+  { id: 'hmr-install', category: 'HMR', label: 'Set Up Live Reload (install scout-hmr)', run: () => installScoutHmr() },
   {
     id: 'fx-toggle',
     category: 'HMR',
@@ -2234,7 +2290,7 @@ const ideCommands = computed<IdeCommand[]>(() => [
   {
     id: 'hmr-auto',
     category: 'HMR',
-    label: autoHmrOnSave.value ? 'Pause Auto-HMR on Save' : 'Enable Auto-HMR on Save',
+    label: autoHmrOnSave.value ? 'Pause Live Reload on Save' : 'Turn On Live Reload on Save',
     run: () => {
       autoHmrOnSave.value = !autoHmrOnSave.value;
       showToast(`Auto-HMR on Save: ${autoHmrOnSave.value ? 'Ready' : 'Paused'}`);
@@ -2268,21 +2324,24 @@ const ideCommands = computed<IdeCommand[]>(() => [
       wordWrap.value = !wordWrap.value;
     },
   },
-  { id: 'diff', category: 'Editor', label: 'Toggle Visual Diff Viewer', shortcut: 'Ctrl+Shift+D', run: () => { if (activeTab.value?.kind === 'code') codeViewMode.value = codeViewMode.value === 'diff' ? 'editor' : 'diff'; } },
+  { id: 'diff', category: 'Editor', label: 'Show Unsaved Changes (Diff)', shortcut: 'Ctrl+Shift+D', run: () => { if (activeTab.value?.kind === 'code') codeViewMode.value = codeViewMode.value === 'diff' ? 'editor' : 'diff'; } },
   { id: 'outline', category: 'Editor', label: 'Go to Symbol in Active File', shortcut: 'Ctrl+Shift+O', run: () => { if (activeTab.value?.kind === 'code') toggleOutlineMenu(); } },
   { id: 'split', category: 'Editor', label: splitTabId.value ? 'Close Split Editor' : 'Split Editor Side-by-Side', shortcut: 'Ctrl+\\', run: () => toggleSplitEditor() },
-  { id: 'nui-split', category: 'RedM', label: 'Open Live NUI Preview Side-by-Side', run: () => openNuiSplitSideBySide() },
-  { id: 'zen', category: 'View', label: isZenMode.value ? 'Exit Zen Focus Mode' : 'Enter Zen Focus Mode', shortcut: 'Ctrl+Shift+Z', run: () => toggleZenMode() },
+  { id: 'nui-split', category: 'RedM', label: 'Preview This Interface Side by Side', run: () => openNuiSplitSideBySide() },
+  { id: 'zen', category: 'View', label: isZenMode.value ? 'Exit Focus Mode' : 'Enter Focus Mode', shortcut: 'Ctrl+Shift+Z', run: () => toggleZenMode() },
   { id: 'toggle-left', category: 'View', label: 'Toggle Left Sidebar', shortcut: 'Ctrl+B', run: () => (leftSidebarOpen.value = !leftSidebarOpen.value) },
-  { id: 'toggle-bottom', category: 'View', label: 'Toggle Bottom Console', shortcut: 'Ctrl+J', run: () => (bottomPanelOpen.value = !bottomPanelOpen.value) },
-  { id: 'settings-ai', category: 'Settings', label: 'Open Settings (Scout AI, Memory, Skills, Theme)', shortcut: 'Ctrl+,', run: () => openSettingsTab('ai') },
+  { id: 'toggle-bottom', category: 'View', label: 'Toggle Bottom Panel', shortcut: 'Ctrl+J', run: () => (bottomPanelOpen.value = !bottomPanelOpen.value) },
+  { id: 'settings-ai', category: 'Settings', label: 'Open Settings', shortcut: 'Ctrl+,', run: () => openSettingsTab() },
+  { id: 'settings-models', category: 'Settings', label: 'Set Up Scout AI Models', run: () => openSettingsTab('ai') },
+  { id: 'git-setup', category: 'Settings', label: 'Connect GitHub', run: () => openGitSetup() },
+  { id: 'check-updates', category: 'Settings', label: 'Check for Updates', run: () => { openSettingsTab('updates'); checkForAppUpdate(); } },
   { id: 'customize', category: 'View', label: 'Open Quick Theme Drawer', run: () => (customizeOpen.value = true) },
 ]);
 
 function onGlobalKeydown(ev: KeyboardEvent) {
   if (matchesShortcut(ev, 'openSettings')) {
     ev.preventDefault();
-    openSettingsTab('ai');
+    openSettingsTab();
   } else if (matchesShortcut(ev, 'worldMap')) {
     ev.preventDefault();
     openWorldMapTab();
@@ -2383,6 +2442,7 @@ watch([sidebarWidth, rightDockWidth, bottomHeight, workspaceRoot], () => {
 });
 
 onMounted(async () => {
+  startAppUpdateChecks();
 
   window.addEventListener('keydown', onGlobalKeydown);
   window.addEventListener('click', onGlobalClick);
@@ -2518,7 +2578,7 @@ onBeforeUnmount(() => {
                   :title="srv.path"
                   @click="wsMenuOpen = false; openWorkspace(srv.path)"
                 >
-                  <Files :size="14" />
+                  <Server :size="14" />
                   <span class="ws-item-name">{{ srv.label }}</span>
                   <span v-if="srv.path === workspaceRoot" class="ws-cur">Current</span>
                 </button>
@@ -2546,7 +2606,7 @@ onBeforeUnmount(() => {
 
       <button
         class="command-center"
-        title="Search RedLookup (Ctrl+K) · Files (Ctrl+P) · Commands (Ctrl+Shift+P)"
+        title="Search natives & assets (Ctrl+K) · Go to file (Ctrl+P) · Commands (Ctrl+Shift+P)"
         @click="paletteOpen = true"
       >
         <Search :size="13" />
@@ -2560,7 +2620,7 @@ onBeforeUnmount(() => {
           class="run-btn"
           :class="{ busy: simulating }"
           :disabled="simulating"
-          title="Simulate active Lua file in the Lua 5.4 Cfx VM (F5)"
+          title="Run this Lua file in Scout's simulator — no game needed (F5)"
           @click="runSimulator"
         >
           <RefreshCw v-if="simulating" :size="12" class="spin" />
@@ -2570,39 +2630,45 @@ onBeforeUnmount(() => {
 
         <button
           class="hmr-pill"
-          :class="{ connected: hmrStatus?.companion_connected, off: !autoHmrOnSave }"
+          :class="{
+            connected: autoHmrOnSave && hmrStatus?.companion_connected,
+            waiting: autoHmrOnSave && !hmrStatus?.companion_connected,
+            off: !autoHmrOnSave,
+          }"
           :title="
-            hmrStatus?.companion_connected
-              ? 'scout-hmr connected — click to toggle Auto-HMR on Save'
-              : 'Auto-HMR on Save (install scout-hmr for zero-relog live reloads)'
+            !autoHmrOnSave
+              ? 'Live reload is paused. Click to reload your resource in-game every time you save.'
+              : hmrStatus?.companion_connected
+                ? 'Connected to your server — every save reloads the resource in-game. Click to pause.'
+                : 'Live reload is on, but your server is not connected yet (start it with the scout-hmr resource). Click to pause.'
           "
           @click="autoHmrOnSave = !autoHmrOnSave"
         >
           <span class="hmr-dot"></span>
-          <span>{{ hmrStatus?.companion_connected ? 'Live' : autoHmrOnSave ? 'HMR' : 'Paused' }}</span>
+          <span>{{ !autoHmrOnSave ? 'Reload off' : hmrStatus?.companion_connected ? 'Live' : 'Live reload' }}</span>
         </button>
 
         <div class="seg" role="group" aria-label="Layout">
           <button
             :class="{ active: leftSidebarOpen }"
-            aria-label="Toggle Sidebar"
-            title="Toggle Sidebar (Ctrl+B)"
+            aria-label="Toggle side panel"
+            title="Side panel (Ctrl+B)"
             @click="leftSidebarOpen = !leftSidebarOpen"
           >
             <PanelLeft :size="14" />
           </button>
           <button
             :class="{ active: bottomPanelOpen }"
-            aria-label="Toggle Console"
-            title="Toggle Console (Ctrl+J)"
+            aria-label="Toggle bottom panel"
+            title="Problems, simulator & server console (Ctrl+J)"
             @click="bottomPanelOpen = !bottomPanelOpen"
           >
             <PanelBottom :size="14" />
           </button>
           <button
             :class="{ active: rightDockOpen }"
-            aria-label="Toggle Scout Panel"
-            title="Toggle Scout & RedLookup Panel"
+            aria-label="Toggle Scout panel"
+            title="Scout chat & RedLookup"
             @click="rightDockOpen = !rightDockOpen"
           >
             <PanelRight :size="14" />
@@ -2610,99 +2676,106 @@ onBeforeUnmount(() => {
           <span class="seg-div"></span>
           <button
             :class="{ active: isZenMode }"
-            aria-label="Zen Focus Mode"
-            title="Zen Focus Mode (Ctrl+Shift+Z)"
+            aria-label="Focus mode"
+            title="Focus mode — hide every panel (Ctrl+Shift+Z)"
             @click="toggleZenMode"
           >
             <Maximize2 :size="13" />
           </button>
         </div>
 
-        <button
-          class="icon-btn"
-          aria-label="Settings"
-          title="Settings (Ctrl+,)"
-          @click="openSettingsTab('ai')"
-        >
-          <SlidersHorizontal :size="14" />
-        </button>
-
         <WindowControls />
       </div>
     </header>
 
-    <!-- Main Resizable 3-Pane IDE Body (Always keeps sleek 44px Activity Rail even when Explorer is minimized!) -->
+    <!-- Main Resizable 3-Pane IDE Body (the labelled rail stays put even when the side panel is closed) -->
     <div
       class="main-grid"
       :class="{ resizing: draggingPane !== null }"
       :style="{
-        gridTemplateColumns: `${leftSidebarOpen ? sidebarWidth : 44}px ${leftSidebarOpen ? 4 : 0}px minmax(0, 1fr) ${rightDockOpen ? 4 : 0}px ${rightDockOpen ? rightDockWidth : 0}px`,
+        '--rail-w': `${railWidth}px`,
+        gridTemplateColumns: `${leftSidebarOpen ? sidebarWidth + railWidth - 44 : railWidth}px ${leftSidebarOpen ? 4 : 0}px minmax(0, 1fr) ${rightDockOpen ? 4 : 0}px ${rightDockOpen ? rightDockWidth : 0}px`,
       }"
     >
       <!-- Left Activity Rail + Independently Collapsible Explorer/Side Drawer -->
       <aside class="sidebar" :class="{ collapsed: !leftSidebarOpen }">
-        <div class="rail">
+        <!-- Rail: side panels on top, full workspaces in the middle, Settings pinned at the bottom.
+             Every destination has a word under it; one icon means one thing across the whole app. -->
+        <nav class="rail" aria-label="Main navigation">
           <button
             :class="{ active: leftSidebarOpen && leftView === 'explorer' }"
+            title="Files — browse your workspace (Ctrl+B)"
             @click="selectLeftRailView('explorer')"
-            title="Explorer & Files (Click again to minimize Explorer · Ctrl+B)"
           >
-            <Files :size="17" />
+            <Files :size="18" />
+            <span class="rail-label">Files</span>
           </button>
           <button
             :class="{ active: leftSidebarOpen && leftView === 'search' }"
+            title="Search & replace across files (Ctrl+Shift+F)"
             @click="selectLeftRailView('search')"
-            title="Global Search & Replace (Ctrl+Shift+F)"
           >
-            <Search :size="17" />
+            <Search :size="18" />
+            <span class="rail-label">Search</span>
           </button>
           <button
             :class="{ active: leftSidebarOpen && leftView === 'events' }"
+            title="Events & exports — who triggers what, and who listens, across resources"
             @click="selectLeftRailView('events')"
-            title="Cross-Resource Event & Export Graph"
           >
-            <GitBranch :size="17" />
+            <Radio :size="18" />
+            <span class="rail-label">Events</span>
           </button>
           <button
             :class="{ active: leftSidebarOpen && leftView === 'snippets' }"
+            title="Snippets for Feather, VORP, BCC, RSG, jo_libs & kibook"
             @click="selectLeftRailView('snippets')"
-            title="Framework Snippets (Feather, VORP, BCC, RSG, jo_libs, kibook)"
           >
-            <BookOpen :size="17" />
+            <Braces :size="18" />
+            <span class="rail-label">Snippets</span>
           </button>
           <div class="rail-sep"></div>
           <button
-            class="rail-studio"
             :class="{ active: activeTab?.kind === 'studio' }"
+            title="Resource Studio — build a resource visually, with Scout, or as code"
             @click="openStudio()"
-            title="Resource Studio — build one resource visually, with Scout AI, or as code"
           >
-            <LayoutGrid :size="17" />
+            <Blocks :size="18" />
+            <span class="rail-label">Studio</span>
           </button>
           <button
             :class="{ active: activeTab?.kind === 'graph' }"
+            title="Resource graph — which resources depend on which"
             @click="openResourceGraphTab"
-            title="Visual Resource Dependency Graph"
           >
-            <Network :size="17" />
+            <Network :size="18" />
+            <span class="rail-label">Graph</span>
           </button>
           <button
             :class="{ active: activeTab?.kind === 'git' }"
+            title="Git & Release — commit changes, check escrow, package a release zip"
             @click="openGitReleaseTab"
-            title="Visual Git, Escrow Validator & Release Zip Packager"
           >
-            <ShieldCheck :size="17" />
+            <GitBranch :size="18" />
+            <span class="rail-label">Release</span>
           </button>
-          <button @click="paletteOpen = true" title="RedLookup Palette (Ctrl+K)">
-            <Database :size="17" />
+          <div class="rail-spacer"></div>
+          <button
+            :class="{ active: activeTab?.kind === 'settings' }"
+            title="Settings (Ctrl+,)"
+            @click="openSettingsTab()"
+          >
+            <SettingsIcon :size="18" />
+            <span class="rail-label">Settings</span>
           </button>
-        </div>
+        </nav>
 
-        <div v-if="leftSidebarOpen" class="side-panel">
+        <!-- Fixed min-width: while the panel animates open, content is clipped instead of re-wrapping word by word -->
+        <div v-if="leftSidebarOpen" class="side-panel" :style="{ minWidth: `${sidebarWidth - 45}px` }">
           <!-- Explorer View -->
           <template v-if="leftView === 'explorer'">
             <div class="side-head">
-              <span>EXPLORER</span>
+              <span>FILES</span>
               <div class="side-head-actions">
                 <button
                   v-if="workspaceRoot"
@@ -2730,7 +2803,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                   class="mini-btn"
-                  title="Minimize Explorer (Ctrl+B)"
+                  title="Hide side panel (Ctrl+B)"
                   @click="leftSidebarOpen = false"
                 >
                   <PanelLeftClose :size="13" />
@@ -2773,13 +2846,13 @@ onBeforeUnmount(() => {
               <Scout v-if="prefs.scoutVisibility === 'lively'" :size="40" mood="idle" />
               <p class="fell">Pick a trail, partner.</p>
               <button class="btn-primary full" @click="pickWorkspace">
-                <FolderOpen :size="14" /> Open RedM Workspace
+                <FolderOpen :size="14" /> Open Folder
               </button>
               <button class="btn-ghost full" @click="wizardOpen = true">
                 <Plus :size="14" /> New RedM Resource
               </button>
               <button class="btn-ghost full" @click="openStudio('overview')">
-                <LayoutGrid :size="14" /> Open Resource Studio
+                <Blocks :size="14" /> Open Resource Studio
               </button>
               <p class="side-hint">
                 Build one resource three ways — visually, with Scout AI, or as code. Map, Logic, Database, Interface &amp; Prompts all compile into the same files.
@@ -2918,7 +2991,7 @@ onBeforeUnmount(() => {
           <!-- Cross-Resource Event & Export Graph -->
           <template v-else-if="leftView === 'events'">
             <div class="side-head">
-              <span>EVENT &amp; EXPORT GRAPH</span>
+              <span>EVENTS &amp; EXPORTS</span>
               <span class="muted mono">{{ analysis?.events.length ?? 0 }}</span>
             </div>
             <div class="side-search">
@@ -2926,7 +2999,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="event-list">
               <div v-if="!analysis" class="side-empty">
-                Open a RedM server folder to index &amp; pair every TriggerServerEvent, RegisterNetEvent, BCC RPC, and export across resources.
+                Open a server folder and Scout pairs every event trigger with its listener — and flags the ones nobody is listening to.
               </div>
               <div v-for="grp in groupedEvents" :key="grp.name" class="ev-group-card">
                 <div class="ev-group-head">
@@ -2953,7 +3026,7 @@ onBeforeUnmount(() => {
           <!-- RedM Framework Snippets -->
           <template v-else-if="leftView === 'snippets'">
             <div class="side-head">
-              <span>FRAMEWORK PACKS</span>
+              <span>SNIPPETS</span>
             </div>
             <div class="snippet-scroll">
               <div v-for="fw in frameworkPacks.frameworks" :key="fw.id" class="fw-group">
@@ -3018,9 +3091,12 @@ onBeforeUnmount(() => {
               <Workflow v-else-if="tab.kind === 'flow'" :size="12" class="tab-kind-icon flow" />
               <MapIcon v-else-if="tab.kind === 'map'" :size="12" class="tab-kind-icon map" />
               <ImageIcon v-else-if="tab.kind === 'image'" :size="12" class="tab-kind-icon img" />
-              <SlidersHorizontal v-else-if="tab.kind === 'settings'" :size="12" class="tab-kind-icon" />
+              <SettingsIcon v-else-if="tab.kind === 'settings'" :size="12" class="tab-kind-icon" />
               <Plus v-else-if="tab.kind === 'launcher'" :size="12" class="tab-kind-icon" />
-              <span v-else class="ctx-badge" :class="`ctx-${tab.context}`">{{ tab.context.slice(0, 3) }}</span>
+              <Blocks v-else-if="tab.kind === 'studio' || tab.kind === 'assembler'" :size="12" class="tab-kind-icon studio" />
+              <Network v-else-if="tab.kind === 'graph'" :size="12" class="tab-kind-icon" />
+              <GitBranch v-else-if="tab.kind === 'git'" :size="12" class="tab-kind-icon" />
+              <span v-else class="ctx-badge" :class="`ctx-${tab.context}`" :title="ctxTitle(tab.context)">{{ ctxShort(tab.context) }}</span>
               <span class="tab-name">{{ tab.name }}</span>
               <span
                 v-if="tab.kind === 'code' && tab.content !== tab.savedContent"
@@ -3031,7 +3107,7 @@ onBeforeUnmount(() => {
                 <X :size="12" />
               </button>
             </div>
-            <button class="new-tab-btn" title="Open New Tab (Lua file, NUI Preview, Resource Wizard)" @click="openNewTabLauncher">
+            <button class="new-tab-btn" title="New tab" @click="openNewTabLauncher">
               <Plus :size="14" />
             </button>
           </div>
@@ -3041,7 +3117,7 @@ onBeforeUnmount(() => {
               v-if="activeTab?.kind === 'code'"
               class="mini-tool"
               :class="{ active: Boolean(splitTab) }"
-              title="Split Editor Side-by-Side (Ctrl+\)"
+              title="Split editor (Ctrl+\)"
               @click="toggleSplitEditor()"
             >
               <Columns2 :size="13" />
@@ -3049,16 +3125,16 @@ onBeforeUnmount(() => {
             <button
               v-if="activeTab?.kind === 'code'"
               class="mini-tool"
-              title="Format Document (Shift+Alt+F)"
+              title="Tidy up formatting (Shift+Alt+F)"
               @click="formatActiveTab"
             >
-              <Wrench :size="13" />
+              <AlignLeft :size="13" />
             </button>
             <button
               v-if="activeTab?.kind === 'code'"
               class="mini-tool"
               :class="{ active: wordWrap }"
-              title="Toggle word wrap"
+              title="Wrap long lines"
               @click="wordWrap = !wordWrap"
             >
               <WrapText :size="13" />
@@ -3087,7 +3163,7 @@ onBeforeUnmount(() => {
                   <button
                     class="outline-trigger"
                     :class="{ active: outlineOpen }"
-                    title="Jump to Function, NetEvent, NUI Callback or Thread (Ctrl+Shift+O)"
+                    title="Jump to a function, event or thread in this file (Ctrl+Shift+O)"
                     @click="toggleOutlineMenu"
                   >
                     <ListTree :size="11" />
@@ -3134,47 +3210,48 @@ onBeforeUnmount(() => {
                 v-if="isActiveManifest"
                 class="crumb-pill"
                 :class="{ active: codeViewMode === 'manifest' }"
-                title="Toggle Visual RedM fxmanifest.lua Inspector"
+                title="Edit this manifest as a form instead of code"
                 @click="codeViewMode = codeViewMode === 'manifest' ? 'editor' : 'manifest'"
               >
-                <Sparkles :size="11" />
-                <span>{{ codeViewMode === 'manifest' ? 'Code View' : 'Visual Manifest' }}</span>
+                <FileCog :size="11" />
+                <span>{{ codeViewMode === 'manifest' ? 'Edit as Code' : 'Edit as Form' }}</span>
               </button>
               <button
                 v-if="isActiveNuiFile"
                 class="crumb-pill"
-                title="Open Live NUI Preview Side-by-Side"
+                title="See this interface rendered live, next to its code"
                 @click="openNuiSplitSideBySide"
               >
                 <MonitorPlay :size="11" />
-                <span>Split NUI Preview</span>
+                <span>Preview</span>
               </button>
               <button
                 v-if="activeLuaSpatialCount > 0"
                 class="crumb-pill map-pill"
-                title="Open & edit this file's vector3 / PolyZone coordinates on the real RDR3 Map"
+                title="See and move this file's coordinates and zones on the map"
                 @click="openActiveFileOnMap"
               >
                 <MapIcon :size="11" />
-                <span>Edit on Map ({{ activeLuaSpatialCount }})</span>
+                <span>Show on Map</span>
+                <span class="crumb-count">{{ activeLuaSpatialCount }}</span>
               </button>
               <button
                 class="crumb-pill"
                 :class="{ active: inlineEditOpen }"
-                title="Scout Inline AI Edit (Ctrl+I)"
+                title="Tell Scout what to change in this file or selection (Ctrl+I)"
                 @click="openInlineAiEdit"
               >
                 <Sparkles :size="11" />
-                <span>AI Edit</span>
+                <span>Ask Scout</span>
               </button>
               <button
                 class="crumb-pill"
                 :class="{ active: codeViewMode === 'diff', dirty: activeTab.content !== activeTab.savedContent }"
-                title="Toggle Visual Diff Viewer (Ctrl+Shift+D)"
+                title="Compare with the last saved version (Ctrl+Shift+D)"
                 @click="codeViewMode = codeViewMode === 'diff' ? 'editor' : 'diff'"
               >
-                <Columns2 :size="11" />
-                <span>{{ codeViewMode === 'diff' ? 'Editor' : 'Diff' }}</span>
+                <DiffIcon :size="11" />
+                <span>{{ codeViewMode === 'diff' ? 'Back to Editor' : 'Changes' }}</span>
               </button>
             </div>
           </div>
@@ -3259,7 +3336,7 @@ onBeforeUnmount(() => {
             <div v-if="splitTab" class="split-pane secondary-pane">
               <div class="split-header">
                 <div class="split-picker-wrap">
-                  <span class="ctx-badge" :class="`ctx-${splitTab.context}`">{{ splitTab.context.slice(0, 3) }}</span>
+                  <span class="ctx-badge" :class="`ctx-${splitTab.context}`" :title="ctxTitle(splitTab.context)">{{ ctxShort(splitTab.context) }}</span>
                   <select
                     class="split-select"
                     :value="splitTab.id"
@@ -3376,6 +3453,7 @@ onBeforeUnmount(() => {
             />
             <Rdr3WorldMapTab
               v-else-if="studioPart === 'map'"
+              embedded
               :active-file-path="lastActiveCodeTab?.path ?? null"
               :active-file-content="lastActiveCodeTab?.content ?? null"
               :active-file-name="lastActiveCodeTab?.name ?? null"
@@ -3386,6 +3464,7 @@ onBeforeUnmount(() => {
             />
             <RedmFlowBuilderTab
               v-else-if="studioPart === 'logic' || studioPart === 'database'"
+              embedded
               :resource-name="resourceName || 'scout_resource'"
               @open-generated-file="openGeneratedFileTab"
               @wire-manifest="wireManifestAutomatically({ dbDriver: $event.dbDriver, includeNui: $event.includeNui, includeFlow: true })"
@@ -3442,6 +3521,7 @@ onBeforeUnmount(() => {
 
           <GitReleaseTab
             v-else-if="activeTab?.kind === 'git'"
+            v-model:view="gitView"
             :workspace-root="workspaceRoot"
             :resources="analysis?.resources ?? []"
             @open-file="openFileByPath"
@@ -3450,57 +3530,69 @@ onBeforeUnmount(() => {
 
           <SettingsTab
             v-else-if="activeTab?.kind === 'settings'"
-            :initial-section="activeTab.settingsSection ?? 'ai'"
+            :initial-section="activeTab.settingsSection ?? 'setup'"
             :stats="stats"
             :workspace-root="workspaceRoot"
             :auto-hmr-on-save="autoHmrOnSave"
+            :hmr-status="hmrStatus"
+            :hmr-installed="(analysis?.resources ?? []).some((r) => r.name === 'scout-hmr')"
+            @open-git-setup="openGitSetup"
+            @open-folder="pickWorkspace"
             @stats-updated="stats = $event"
             @toggle-auto-hmr="autoHmrOnSave = $event"
             @install-hmr="installScoutHmr"
             @toast="showToast"
           />
 
-          <!-- New Tab Launcher / Empty Workbench -->
+          <!-- New Tab: two plain questions — where do you want to start, and what do you want to build?
+               The build cards ARE the Studio parts (same names, hints and icons), so nothing has two names. -->
           <div v-else class="launcher">
-            <Scout :size="54" mood="idle" />
-            <h2 class="empty-heading">What are we building, partner?</h2>
-            <p class="fell">Start a RedM resource, test NUI live, or search 29,967 RedLookup assets.</p>
-            <div class="launcher-grid">
-              <button class="launch-card" @click="wizardOpen = true">
-                <FolderPlus :size="18" class="acc-icon" />
-                <strong>New RedM Resource</strong>
-                <span>Guided Feather / VORP / BCC / RSG / RedEM / jo_libs scaffold</span>
-              </button>
-              <button class="launch-card" @click="openUntitledLuaTab">
-                <FileCode2 :size="18" class="acc-icon" />
-                <strong>New Lua 5.4 Scratchpad</strong>
-                <span>Test natives &amp; framework logic instantly with F5 Simulator</span>
-              </button>
-              <button class="launch-card" @click="openNuiPreviewTab">
-                <MonitorPlay :size="18" class="acc-icon" />
-                <strong>Visual NUI Studio &amp; Preview</strong>
-                <span>Drag-and-drop RedM UI builder + 1-click HTML/Lua/Manifest wiring</span>
-              </button>
-              <button class="launch-card" @click="openFlowStudioTab">
-                <Workflow :size="18" class="acc-icon" />
-                <strong>Visual Flow &amp; SQL Studio</strong>
-                <span>No-code n8n RedM logic flows + oxmysql &amp; FeatherSQL table designer</span>
-              </button>
-              <button class="launch-card" @click="openStarterManifestTab">
-                <Sparkles :size="18" class="acc-icon" />
-                <strong>Visual fxmanifest.lua Editor</strong>
-                <span>Configure rdr3_warning, lua54 &amp; dependencies visually</span>
-              </button>
-              <button class="launch-card" @click="openWorldMapTab">
-                <MapIcon :size="18" class="acc-icon" />
-                <strong>RDR3 World Map &amp; Blip Placer</strong>
-                <span>Click map to place blips, plot active vector3s &amp; export Lua</span>
-              </button>
-              <button class="launch-card" @click="paletteOpen = true">
-                <Database :size="18" class="acc-icon" />
-                <strong>Search RedLookup (Ctrl+K)</strong>
-                <span>Natives, objects, peds, controls, blips &amp; reverse hash lookup</span>
-              </button>
+            <div class="launcher-inner">
+              <Scout :size="48" mood="idle" />
+              <h2 class="empty-heading">What are we building, partner?</h2>
+
+              <section class="launch-group">
+                <h3 class="launch-label">Start</h3>
+                <div class="launcher-grid">
+                  <button class="launch-card" @click="pickWorkspace">
+                    <FolderOpen :size="18" class="acc-icon" />
+                    <strong>Open Folder</strong>
+                    <span>A RedM server or a single resource</span>
+                  </button>
+                  <button class="launch-card" @click="wizardOpen = true">
+                    <FolderPlus :size="18" class="acc-icon" />
+                    <strong>New Resource</strong>
+                    <span>Guided setup for Feather, VORP, BCC, RSG &amp; more</span>
+                  </button>
+                  <button class="launch-card" @click="openUntitledLuaTab">
+                    <FileCode2 :size="18" class="acc-icon" />
+                    <strong>Scratchpad</strong>
+                    <span>Try Lua &amp; natives, run it with F5</span>
+                  </button>
+                </div>
+              </section>
+
+              <section class="launch-group">
+                <h3 class="launch-label">Build in Resource Studio</h3>
+                <div class="launcher-grid">
+                  <button
+                    v-for="p in launcherParts"
+                    :key="p.id"
+                    class="launch-card"
+                    @click="openStudio(p.id)"
+                  >
+                    <component :is="STUDIO_PART_ICONS[p.id]" :size="18" class="acc-icon" />
+                    <strong>{{ p.label }}</strong>
+                    <span>{{ p.hint }}</span>
+                  </button>
+                </div>
+              </section>
+
+              <div class="launch-links">
+                <button @click="paletteOpen = true"><BookOpenText :size="13" /> Search RedLookup <span class="kbd">Ctrl K</span></button>
+                <button @click="openStarterManifestTab"><FileCog :size="13" /> Edit an fxmanifest</button>
+                <button @click="openSettingsTab()"><SettingsIcon :size="13" /> Settings</button>
+              </div>
             </div>
           </div>
         </div>
@@ -3517,15 +3609,15 @@ onBeforeUnmount(() => {
         <section class="bottom-panel row-bpanel" :class="{ closed: !bottomPanelOpen }" :inert="!bottomPanelOpen">
           <div class="bottom-head">
             <div class="bottom-tabs">
-              <button :class="{ active: bottomTab === 'diagnostics' }" @click="bottomTab = 'diagnostics'">
-                Diagnostics
-                <span class="pill-count" :class="{ err: errorCount > 0 }">{{ activeDiagnostics.length }}</span>
+              <button :class="{ active: bottomTab === 'diagnostics' }" title="Issues Scout found in this file" @click="bottomTab = 'diagnostics'">
+                <AlertCircle :size="11" /> Problems
+                <span v-if="activeDiagnostics.length" class="pill-count" :class="{ err: errorCount > 0 }">{{ activeDiagnostics.length }}</span>
               </button>
-              <button :class="{ active: bottomTab === 'simulator' }" @click="bottomTab = 'simulator'">
-                <Play :size="11" /> Lua 5.4 Simulator
+              <button :class="{ active: bottomTab === 'simulator' }" title="Output from running this file in Scout's Lua simulator" @click="bottomTab = 'simulator'">
+                <Play :size="11" /> Simulator
               </button>
-              <button :class="{ active: bottomTab === 'hmr' }" @click="bottomTab = 'hmr'">
-                <Terminal :size="11" /> FXServer &amp; HMR
+              <button :class="{ active: bottomTab === 'hmr' }" title="Your local FXServer console and live-reload log" @click="bottomTab = 'hmr'">
+                <Terminal :size="11" /> Server Console
                 <span v-if="hmrStatus?.companion_connected" class="live-dot"></span>
               </button>
             </div>
@@ -3549,13 +3641,13 @@ onBeforeUnmount(() => {
             </template>
 
             <template v-else-if="bottomTab === 'hmr'">
-              <button class="mini-action" @click="installScoutHmr" title="Install packages/scout-hmr into your server resources/[scout]/">
-                <Download :size="11" /> Install scout-hmr
+              <button class="mini-action" @click="installScoutHmr" title="Adds the scout-hmr resource to your server so saves reload in-game without relogging">
+                <Download :size="11" /> Set up live reload
               </button>
               <button class="mini-action" :class="{ danger: hmrStatus?.fxserver_running }" @click="toggleFxServer">
                 <Square v-if="hmrStatus?.fxserver_running" :size="11" />
                 <Play v-else :size="11" />
-                {{ hmrStatus?.fxserver_running ? 'Stop FXServer' : 'Start FXServer' }}
+                {{ hmrStatus?.fxserver_running ? 'Stop server' : 'Start server' }}
               </button>
             </template>
           </div>
@@ -3564,7 +3656,7 @@ onBeforeUnmount(() => {
           <div v-if="bottomTab === 'diagnostics'" class="diag-list">
             <div v-if="activeDiagnostics.length === 0" class="diag-clean">
               <span class="ok-dot"></span>
-              No RedM manifest, native-hash, security, or resmon issues in this file.
+              No problems in this file. Scout checks the manifest, native hashes, security and performance as you type.
             </div>
             <div
               v-for="(d, i) in activeDiagnostics"
@@ -3580,7 +3672,7 @@ onBeforeUnmount(() => {
                 class="fix-btn"
                 @click.stop="applyQuickFix(d)"
               >
-                <Wrench :size="11" /> Quick Fix
+                <Lightbulb :size="11" /> Fix
               </button>
               <span class="diag-loc mono">Ln {{ d.line }}:{{ d.col }}</span>
             </div>
@@ -3619,7 +3711,7 @@ onBeforeUnmount(() => {
               <span class="mono muted">FXServer &gt;</span>
               <input
                 v-model="fxCmdInput"
-                placeholder="Send console command (e.g. refresh, ensure my-script, resmon)…"
+                placeholder="Type a server command — e.g. refresh, ensure my-script, resmon"
                 @keydown.enter="sendFxCmd"
               />
               <button class="mini-action" @click="sendFxCmd">
@@ -3641,12 +3733,12 @@ onBeforeUnmount(() => {
       <!-- Right Dock: RedLookup Inspector & Scout Agent Panel (kept mounted so chat state survives toggling) -->
       <aside class="right-dock col-rdock" :class="{ closed: !rightDockOpen }" :inert="!rightDockOpen">
         <div class="right-dock-inner" :style="{ minWidth: `${rightDockWidth - 1}px` }">
-        <div class="dock-tabs">
-          <button :class="{ active: rightTab === 'inspector' }" @click="rightTab = 'inspector'">
-            <Database :size="13" /> RedLookup
+        <div class="dock-tabs" role="tablist">
+          <button :class="{ active: rightTab === 'agent' }" title="Chat with Scout, your RedM coding partner" @click="rightTab = 'agent'">
+            <Sparkles :size="13" /> Scout
           </button>
-          <button :class="{ active: rightTab === 'agent' }" @click="rightTab = 'agent'">
-            <Sparkles :size="13" /> Scout Agent
+          <button :class="{ active: rightTab === 'inspector' }" title="Details for the native, ped, object or control you clicked" @click="rightTab = 'inspector'">
+            <BookOpenText :size="13" /> RedLookup
           </button>
         </div>
 
@@ -3679,10 +3771,19 @@ onBeforeUnmount(() => {
     <!-- Status Bar -->
     <footer class="statusbar">
       <div class="status-left">
-        <span class="mono">RedM · rdr3 · Lua 5.4</span>
-        <span v-if="stats" class="mono muted">RedLookup: {{ stats.total.toLocaleString() }} indexed</span>
-        <span v-if="hmrStatus" class="mono muted">
-          HMR Bridge :{{ hmrStatus.bridge_port }} ({{ hmrStatus.companion_connected ? 'connected' : 'standby' }})
+        <button
+          class="status-btn"
+          :class="{ err: errorCount > 0, warn: errorCount === 0 && warnCount > 0 }"
+          title="Show problems in this file (Ctrl+J)"
+          @click="bottomPanelOpen = true; bottomTab = 'diagnostics'"
+        >
+          <AlertCircle :size="11" /> {{ errorCount }}
+          <AlertTriangle :size="11" class="status-gap" /> {{ warnCount }}
+        </button>
+        <span class="muted">RedM · Lua 5.4</span>
+        <span v-if="hmrStatus" class="muted" :title="`Live-reload bridge on port ${hmrStatus.bridge_port}`">
+          <span class="status-dot" :class="{ on: hmrStatus.companion_connected }"></span>
+          {{ hmrStatus.companion_connected ? 'Server connected' : 'Server not connected' }}
         </span>
       </div>
       <div class="status-right">
@@ -3736,6 +3837,8 @@ onBeforeUnmount(() => {
       :items="ctxMenu.items"
       @close="ctxMenu.open = false"
     />
+
+    <UpdatePrompt :unsaved-count="unsavedTabCount" @save-all="saveAllTabs" />
 
     <Transition name="toast">
       <div v-if="toastMsg" class="scout-toast">
@@ -4004,11 +4107,24 @@ onBeforeUnmount(() => {
   font-size: 11px;
   cursor: pointer;
 }
-.hmr-pill.off {
+.hmr-pill {
+  font-family: var(--sans);
+  font-weight: 500;
+  white-space: nowrap;
+}
+/* On, but nothing to talk to yet: must not look "green and fine" */
+.hmr-pill.waiting {
   background: var(--subtle);
+  border-color: var(--line2);
+  color: var(--text2);
+}
+.hmr-pill.waiting .hmr-dot { background: var(--warn); }
+.hmr-pill.off {
+  background: transparent;
   border-color: var(--line2);
   color: var(--muted);
 }
+.hmr-pill.off .hmr-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--faint); }
 .icon-btn {
   display: inline-flex;
   align-items: center;
@@ -4053,14 +4169,14 @@ onBeforeUnmount(() => {
 
 .sidebar {
   display: grid;
-  grid-template-columns: 44px 1fr;
+  grid-template-columns: var(--rail-w, 56px) 1fr;
   background: var(--bar);
   border-right: 1px solid var(--line);
   min-height: 0;
   overflow: hidden;
 }
 .sidebar.collapsed {
-  grid-template-columns: 44px;
+  grid-template-columns: var(--rail-w, 56px);
 }
 .rail-sep {
   width: 22px;
@@ -4072,25 +4188,43 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
-  padding: 8px 0;
+  gap: 2px;
+  padding: 6px 0;
   border-right: 1px solid var(--line);
   background: var(--bg);
+  min-height: 0;
+  overflow: hidden;
 }
 .rail button {
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
+  width: calc(var(--rail-w, 56px) - 8px);
+  height: 44px;
+  border-radius: 9px;
   border: none;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 4px;
+  flex-shrink: 0;
+  transition: color 140ms var(--ease), background 140ms var(--ease);
+}
+.rail-label {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
 }
 .rail button:hover { color: var(--text); background: var(--subtle); }
 .rail button.active { color: var(--acc); background: var(--acc-soft); }
+.rail button.active .rail-label { font-weight: 600; }
+.rail-spacer { flex: 1 1 auto; min-height: 4px; }
+:root[data-density='compact'] .rail { gap: 6px; padding: 8px 0; }
+:root[data-density='compact'] .rail button { width: 32px; height: 32px; border-radius: 8px; }
+:root[data-density='compact'] .rail-label { display: none; }
 
 .side-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .side-head {
@@ -4332,6 +4466,8 @@ onBeforeUnmount(() => {
 .tab-kind-icon.flow { color: #9fd8ae; }
 .tab-kind-icon.map { color: #e0a44a; }
 .tab-kind-icon.img { color: #6fa8e8; }
+.tab-kind-icon.studio { color: var(--acc); }
+.tab-kind-icon { flex-shrink: 0; }
 .search-stack { display: flex; flex-direction: column; gap: 5px; }
 .search-input-row { display: flex; align-items: center; gap: 4px; }
 .search-input-row input { flex: 1; min-width: 0; }
@@ -4715,20 +4851,55 @@ onBeforeUnmount(() => {
   height: 100%;
   overflow-y: auto;
   display: flex;
+  padding: 28px;
+}
+.launcher-inner {
+  margin: auto;
+  width: 100%;
+  max-width: 720px;
+  display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
   gap: 10px;
-  padding: 28px;
   text-align: center;
 }
-.empty-heading { margin: 0; font-family: var(--slab); font-size: 20px; }
+.empty-heading { margin: 0 0 4px; font-family: var(--slab); font-size: 20px; }
+.launch-group { width: 100%; display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.launch-label {
+  margin: 0;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
 .launcher-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(210px, 260px));
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   gap: 10px;
-  margin-top: 10px;
 }
+.launch-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 6px;
+  margin-top: 14px;
+}
+.launch-links button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.launch-links button:hover { background: var(--subtle); color: var(--text); }
 .launch-card {
   display: flex;
   flex-direction: column;
@@ -4962,6 +5133,36 @@ onBeforeUnmount(() => {
 }
 .status-left,
 .status-right { display: flex; align-items: center; gap: 14px; }
+.status-left > span { display: inline-flex; align-items: center; gap: 6px; }
+.status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  margin-left: -6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+.status-gap { margin-left: 5px; }
+.status-btn:hover { background: var(--chip); color: var(--text); }
+.status-btn.err { color: var(--err); }
+.status-btn.warn { color: var(--warn); }
+.status-dot { width: 6px; height: 6px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--faint); }
+.status-dot.on { background: var(--ok); box-shadow: none; }
+.crumb-count {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--chip);
+  color: inherit;
+}
 .mono { font-family: var(--mono); }
 .muted { color: var(--muted); }
 .acc-sel { color: var(--acc); }
@@ -5051,6 +5252,4 @@ onBeforeUnmount(() => {
   height: 24px;
   padding-right: 12px;
 }
-.rail-studio.active,
-.rail-studio:hover { color: var(--acc) !important; }
 </style>

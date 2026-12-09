@@ -1,6 +1,8 @@
 pub mod checkpoints;
 pub mod compaction;
 pub mod memory;
+pub mod models;
+mod responses;
 pub mod skills;
 
 use crate::analyzer::{classify_file_context, lint_lua_content};
@@ -254,6 +256,18 @@ fn run_agent_loop(
             is_subagent,
             max_steps,
         )?
+    } else if req.provider == "openai" {
+        // OpenAI's current models only call tools through the Responses API.
+        responses::run_openai_responses_loop(
+            &req,
+            &system_prompt,
+            &compacted_history,
+            budget.clone(),
+            services,
+            on_event,
+            is_subagent,
+            max_steps,
+        )?
     } else {
         run_openai_compat_loop(
             &req,
@@ -335,6 +349,10 @@ fn run_anthropic_loop(
     let mut checkpoints = Vec::new();
     let mut last_call_sig = String::new();
     let mut repeat_count = 0usize;
+    // Only against Anthropic's own endpoint: a proxy may not know the parameter.
+    let mut use_fallbacks = anthropic_supports_refusal_fallback(&req.model)
+        && endpoint.starts_with("https://api.anthropic.com/");
+    let mut served_model = req.model.clone();
 
     for step in 0..max_steps {
         on_event(AgentStreamEvent {
@@ -344,9 +362,12 @@ fn run_anthropic_loop(
             ok: None,
         });
 
-        let payload = json!({
+        // No `temperature`: current Claude models choose their own sampling and reject a
+        // custom value. Thinking is on by default and counts toward `max_tokens`, so the
+        // ceiling leaves room for it.
+        let mut payload = json!({
             "model": req.model,
-            "max_tokens": 4096,
+            "max_tokens": 16000,
             "system": [
                 {
                     "type": "text",
@@ -356,24 +377,53 @@ fn run_anthropic_loop(
             ],
             "tools": tools_schema,
             "messages": messages,
-            "temperature": 0.2,
         });
+        if use_fallbacks {
+            payload["fallbacks"] = json!("default");
+        }
 
-        let resp = ureq::post(&endpoint)
-            .timeout(Duration::from_secs(90))
-            .set("Content-Type", "application/json")
-            .set("x-api-key", &api_key)
-            .set("anthropic-version", "2023-06-01")
-            .set("anthropic-beta", "prompt-caching-2024-07-31")
-            .send_json(payload)
-            .with_context(|| format!("Anthropic request failed at {}", endpoint))?;
-        let val: Value = resp.into_json()?;
+        let val = match post_anthropic(&endpoint, &api_key, &payload, use_fallbacks) {
+            Ok(v) => v,
+            // If the fallback option itself is what was rejected, carry on without it.
+            Err(e) if use_fallbacks && e.status == 400 => {
+                use_fallbacks = false;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("fallbacks");
+                }
+                post_anthropic(&endpoint, &api_key, &payload, false).map_err(|e| anyhow!(e.message))?
+            }
+            Err(e) => return Err(anyhow!(e.message)),
+        };
 
-        let content_blocks = val
-            .get("content")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
+            served_model = m.to_string();
+        }
+
+        if val.get("stop_reason").and_then(|v| v.as_str()) == Some("refusal") {
+            let why = val
+                .pointer("/stop_details/explanation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return Ok(AgentTurnResponse {
+                reply: format!(
+                    "{} declined this request, so nothing was changed.{}\n\nTry rewording it, or pick a different model in Settings.",
+                    served_model,
+                    if why.is_empty() { String::new() } else { format!(" Reason given: {}", why) }
+                ),
+                traces,
+                edited_files,
+                checkpoints,
+                budget,
+                provider_used: format!("Anthropic ({})", served_model),
+            });
+        }
+
+        let content_blocks = blocks_after_fallback(
+            val.get("content")
+                .and_then(|v| v.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[]),
+        );
 
         let mut text_parts = Vec::new();
         let mut tool_uses = Vec::new();
@@ -390,13 +440,17 @@ fn run_anthropic_loop(
         }
 
         if tool_uses.is_empty() {
+            let mut reply = text_parts.join("\n");
+            if val.get("stop_reason").and_then(|v| v.as_str()) == Some("max_tokens") {
+                reply.push_str("\n\n(This reply hit the length limit. Ask Scout to continue.)");
+            }
             return Ok(AgentTurnResponse {
-                reply: text_parts.join("\n"),
+                reply,
                 traces,
                 edited_files,
                 checkpoints,
                 budget,
-                provider_used: format!("Anthropic ({})", req.model),
+                provider_used: format!("Anthropic ({})", served_model),
             });
         }
 
@@ -478,11 +532,89 @@ fn run_anthropic_loop(
         edited_files,
         checkpoints,
         budget,
-        provider_used: format!("Anthropic ({})", req.model),
+        provider_used: format!("Anthropic ({})", served_model),
     })
 }
 
-/// OpenAI-compatible loop for Built-in Qwen3.5 RedM SLM (`slm`), OpenAI, OpenRouter, Gemini & Custom BYOK.
+/// Models whose safety classifiers can decline a whole request. For these, Anthropic can
+/// re-run a declined request on another model inside the same call if we opt in, so a
+/// false positive does not dead-end the user. The rescue is billed at that model's rate.
+fn anthropic_supports_refusal_fallback(model: &str) -> bool {
+    matches!(
+        model,
+        "claude-fable-5-2" | "claude-fable-5-1" | "claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5"
+    )
+}
+
+struct ProviderHttpError {
+    status: u16,
+    message: String,
+}
+
+/// Turn a failed HTTP call into a sentence that includes the provider's own explanation
+/// (for example "model not found"), instead of a bare status code.
+fn provider_http_error(provider: &str, endpoint: &str, err: ureq::Error) -> ProviderHttpError {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let body: Value = resp.into_json().unwrap_or(Value::Null);
+            let detail = body
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("no details given");
+            ProviderHttpError {
+                status: code,
+                message: format!("{} rejected the request ({}): {}", provider, code, detail),
+            }
+        }
+        other => ProviderHttpError {
+            status: 0,
+            message: format!("Could not reach {} at {}: {}", provider, endpoint, other),
+        },
+    }
+}
+
+fn post_anthropic(
+    endpoint: &str,
+    api_key: &str,
+    payload: &Value,
+    with_fallbacks: bool,
+) -> std::result::Result<Value, ProviderHttpError> {
+    let mut http = ureq::post(endpoint)
+        // Thinking models can take minutes on a hard step.
+        .timeout(Duration::from_secs(300))
+        .set("Content-Type", "application/json")
+        .set("x-api-key", api_key)
+        .set("anthropic-version", "2023-06-01");
+    if with_fallbacks {
+        http = http.set("anthropic-beta", "server-side-fallback-2026-07-01");
+    }
+    match http.send_json(payload) {
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| ProviderHttpError {
+            status: 0,
+            message: format!("Could not read Anthropic's reply: {}", e),
+        }),
+        Err(e) => Err(provider_http_error("Anthropic", endpoint, e)),
+    }
+}
+
+/// When a fallback model took over mid-reply, the response carries a `fallback` block.
+/// Thinking and tool calls written before it belong to the model that declined and must
+/// not be run or sent back; text and everything from the boundary on is kept.
+fn blocks_after_fallback(blocks: &[Value]) -> Vec<Value> {
+    let kind = |b: &Value| b.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let Some(boundary) = blocks.iter().rposition(|b| kind(b) == "fallback") else {
+        return blocks.to_vec();
+    };
+    blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| *i >= boundary || kind(b) == "text")
+        .map(|(_, b)| b.clone())
+        .collect()
+}
+
+/// Chat Completions loop for the built-in model (`slm`), OpenRouter, Gemini and custom
+/// endpoints. OpenAI itself runs in `responses.rs`.
 #[allow(clippy::too_many_arguments)]
 fn run_openai_compat_loop(
     req: &AgentTurnRequest,
@@ -500,7 +632,6 @@ fn run_openai_compat_loop(
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "http://127.0.0.1:47322/v1".into()),
-        "openai" => "https://api.openai.com/v1".into(),
         "openrouter" => "https://openrouter.ai/api/v1".into(),
         "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai".into(),
         _ => req
@@ -578,8 +709,12 @@ fn run_openai_compat_loop(
             "messages": messages,
             "tools": tools_schema,
             "tool_choice": "auto",
-            "temperature": if deep_think { 0.4 } else { 0.2 },
         });
+        // Hosted providers' current models pick their own sampling, and several reject a
+        // custom temperature. Local and self-hosted models still benefit from a low one.
+        if req.provider == "slm" || req.provider == "custom" {
+            payload["temperature"] = json!(if deep_think { 0.4 } else { 0.2 });
+        }
         // Native Qwen3.5 / llama.cpp thinking toggle
         if req.provider == "slm" {
             payload["chat_template_kwargs"] = json!({ "enable_thinking": deep_think });
@@ -599,7 +734,7 @@ fn run_openai_compat_loop(
 
         let resp = http_req
             .send_json(payload)
-            .with_context(|| format!("Model request failed at {} (provider: {})", endpoint, req.provider))?;
+            .map_err(|e| anyhow!(provider_http_error(&req.provider, &endpoint, e).message))?;
         let val: Value = resp.into_json()?;
 
         let choice_msg = val

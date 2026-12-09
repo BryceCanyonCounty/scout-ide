@@ -1,10 +1,16 @@
 import { computed, reactive, ref, watch } from 'vue';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   backend,
+  friendlyError,
+  isTauriRuntime,
+  type CloudModel,
   type MemoryEntry,
   type ProviderHealth,
   type SessionSummary,
   type SkillSummary,
+  type SlmInstallPlan,
+  type SlmInstallProgress,
   type SlmStatus,
 } from '@/composables/useBackend';
 
@@ -12,6 +18,10 @@ export type AgentMode = 'slm' | 'byok';
 export type ScoutModelTier = 'scout-1' | 'scout-1-lite';
 export type ByokProvider = 'anthropic' | 'openai' | 'openrouter' | 'gemini' | 'custom';
 
+// The real model list is loaded live from the provider (see `refreshCloudModels`).
+// `models` here is only the offline fallback shown before a key is added or when the
+// provider can't be reached, and `defaultModel` is the suggested starting choice.
+// IDs checked against each provider's own model list on 2026-12-09.
 export const BYOK_PRESETS: Record<
   ByokProvider,
   { label: string; shortLabel: string; defaultModel: string; placeholderKey: string; models: string[] }
@@ -19,39 +29,55 @@ export const BYOK_PRESETS: Record<
   anthropic: {
     label: 'Anthropic (Claude)',
     shortLabel: 'Claude',
-    defaultModel: 'claude-sonnet-4-20250514',
+    defaultModel: 'claude-opus-5-5',
     placeholderKey: 'sk-ant-...',
-    models: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-20250219', 'claude-3-5-haiku-20241022'],
+    models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
   },
   openai: {
     label: 'OpenAI',
     shortLabel: 'OpenAI',
-    defaultModel: 'gpt-4.1',
+    // Scout talks to OpenAI through the Responses API, which is where its current
+    // models do tool calling.
+    defaultModel: 'gpt-6.2-sol',
     placeholderKey: 'sk-...',
-    models: ['gpt-4.1', 'gpt-4.1-mini', 'o3-mini'],
+    models: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-luna'],
   },
   openrouter: {
     label: 'OpenRouter',
     shortLabel: 'OpenRouter',
-    defaultModel: 'anthropic/claude-sonnet-4',
+    defaultModel: 'anthropic/claude-opus-5.5',
     placeholderKey: 'sk-or-v1-...',
-    models: ['anthropic/claude-sonnet-4', 'openai/gpt-4.1', 'google/gemini-2.5-pro'],
+    models: [
+      'anthropic/claude-opus-5.5',
+      'anthropic/claude-sonnet-5.5',
+      'openai/gpt-6.2-sol',
+      'google/gemini-4-hydrogen',
+    ],
   },
   gemini: {
     label: 'Google Gemini',
     shortLabel: 'Gemini',
-    defaultModel: 'gemini-2.5-pro',
+    defaultModel: 'gemini-4-hydrogen',
     placeholderKey: 'AIza...',
-    models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    models: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite'],
   },
   custom: {
     label: 'Custom OpenAI-Compatible',
     shortLabel: 'Custom',
-    defaultModel: 'custom-model',
+    defaultModel: '',
     placeholderKey: 'Optional API key',
     models: [],
   },
 };
+
+/** Defaults that earlier versions saved. Nobody chose these by hand, so they move to the current default. */
+const RETIRED_DEFAULTS = new Set([
+  'claude-sonnet-4-20250514',
+  'gpt-4.1',
+  'anthropic/claude-sonnet-4',
+  'gemini-2.5-pro',
+  'custom-model',
+]);
 
 const STORAGE_KEY = 'scout-ide:agent-cfg:v1';
 
@@ -60,6 +86,8 @@ interface PersistedConfig {
   slmModel: ScoutModelTier;
   byokProvider: ByokProvider;
   byokModel: string;
+  /** The model last chosen for each provider, so switching back restores it. */
+  byokModels: Partial<Record<ByokProvider, string>>;
   customBaseUrl: string;
   mcpUrl: string;
   executionMode: 'build' | 'plan';
@@ -72,6 +100,7 @@ const defaultPersisted: PersistedConfig = {
   slmModel: 'scout-1',
   byokProvider: 'anthropic',
   byokModel: BYOK_PRESETS.anthropic.defaultModel,
+  byokModels: {},
   customBaseUrl: '',
   mcpUrl: 'http://localhost:3001/mcp',
   executionMode: 'build',
@@ -83,7 +112,11 @@ function loadConfig(): PersistedConfig {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...defaultPersisted };
-    return { ...defaultPersisted, ...JSON.parse(raw) };
+    const cfg: PersistedConfig = { ...defaultPersisted, ...JSON.parse(raw) };
+    if (RETIRED_DEFAULTS.has(cfg.byokModel)) {
+      cfg.byokModel = (BYOK_PRESETS[cfg.byokProvider] ?? BYOK_PRESETS.anthropic).defaultModel;
+    }
+    return cfg;
   } catch {
     return { ...defaultPersisted };
   }
@@ -94,12 +127,33 @@ export const agentConfig = reactive<PersistedConfig & { apiKey: string }>({
   apiKey: '', // Strictly session memory only — never persisted to localStorage or disk!
 });
 
+// Each provider's key, for this session only. `agentConfig.apiKey` is always the key of
+// the provider that is selected, so a key is only ever sent to the provider it belongs to.
+const sessionKeys = reactive<Partial<Record<ByokProvider, string>>>({});
+
+export function providerHasKey(id: ByokProvider): boolean {
+  const key = id === agentConfig.byokProvider ? agentConfig.apiKey : sessionKeys[id];
+  return Boolean(key && key.trim());
+}
+
+/** Switch cloud provider, putting away this provider's key and model and bringing back the other's. */
+export function selectByokProvider(id: ByokProvider) {
+  const from = agentConfig.byokProvider;
+  if (from === id) return;
+  sessionKeys[from] = agentConfig.apiKey;
+  agentConfig.byokModels = { ...agentConfig.byokModels, [from]: agentConfig.byokModel };
+  agentConfig.byokProvider = id;
+  agentConfig.apiKey = sessionKeys[id] ?? '';
+  agentConfig.byokModel = agentConfig.byokModels[id] || BYOK_PRESETS[id].defaultModel;
+}
+
 watch(
   () => ({
     mode: agentConfig.mode,
     slmModel: agentConfig.slmModel,
     byokProvider: agentConfig.byokProvider,
     byokModel: agentConfig.byokModel,
+    byokModels: agentConfig.byokModels,
     customBaseUrl: agentConfig.customBaseUrl,
     mcpUrl: agentConfig.mcpUrl,
     executionMode: agentConfig.executionMode,
@@ -131,13 +185,129 @@ export const activeModelId = computed(() =>
   agentConfig.mode === 'slm' ? agentConfig.slmModel : agentConfig.byokModel
 );
 
+/** The built-in model file AND its runtime are really on this machine (or already running). */
+export const localModelInstalled = computed(() =>
+  Boolean(
+    slmStatus.value?.running ||
+      (slmStatus.value?.model_present && slmStatus.value?.llama_server_present)
+  )
+);
+
+/** Name of the local model that is actually installed (the backend detects the tier from the file). */
+export const localModelName = computed(() => slmStatus.value?.model_tier || 'Scout 1.0');
+
+/** The selected cloud provider has what it needs to answer: a key in session memory, or a custom endpoint. */
+export const cloudConfigured = computed(
+  () =>
+    agentConfig.byokModel.trim().length > 0 &&
+    (agentConfig.apiKey.trim().length > 0 ||
+      (agentConfig.byokProvider === 'custom' && agentConfig.customBaseUrl.trim().length > 0))
+);
+
+/** At least one model could answer a prompt right now (after a Start click, for the local one). */
+export const anyModelConfigured = computed(() => localModelInstalled.value || cloudConfigured.value);
+
+/** The model that is currently selected is one that is actually set up. */
+export const activeModelConfigured = computed(() =>
+  agentConfig.mode === 'slm' ? localModelInstalled.value : cloudConfigured.value
+);
+
 export const activeModelDisplayName = computed(() => {
   if (agentConfig.mode === 'slm') {
+    if (localModelInstalled.value) return localModelName.value;
     return agentConfig.slmModel === 'scout-1-lite' ? 'Scout 1.0 Lite' : 'Scout 1.0';
   }
-  const m = agentConfig.byokModel;
+  const m = agentConfig.byokModel.trim();
+  if (!m) return 'No model chosen';
   return m.includes('/') ? m.split('/').pop()! : m;
 });
+
+// ── Live model list ─────────────────────────────────────────────────────────
+// Each provider can say which models a key may use, so the list never needs
+// hand-maintaining. It loads when a key (or custom endpoint) is present.
+
+export const cloudModels = reactive<{
+  /** Which provider `items` belongs to. */
+  provider: ByokProvider | null;
+  status: 'idle' | 'loading' | 'ready' | 'error';
+  items: CloudModel[];
+  error: string;
+}>({ provider: null, status: 'idle', items: [], error: '' });
+
+/** We have what the provider needs before it will list models. OpenRouter's list is public. */
+export const canListCloudModels = computed(() => {
+  const p = agentConfig.byokProvider;
+  if (p === 'openrouter') return true;
+  if (p === 'custom') return agentConfig.customBaseUrl.trim().length > 0;
+  return agentConfig.apiKey.trim().length > 0;
+});
+
+let cloudModelsRequest = 0;
+export async function refreshCloudModels() {
+  const provider = agentConfig.byokProvider;
+  const request = ++cloudModelsRequest;
+  if (cloudModels.provider !== provider) cloudModels.items = [];
+  cloudModels.provider = provider;
+  cloudModels.error = '';
+  if (!canListCloudModels.value) {
+    cloudModels.status = 'idle';
+    cloudModels.items = [];
+    return;
+  }
+  cloudModels.status = 'loading';
+  try {
+    const items = await backend.listCloudModels(
+      provider,
+      agentConfig.apiKey.trim() || null,
+      provider === 'custom' ? agentConfig.customBaseUrl.trim() : null
+    );
+    if (request !== cloudModelsRequest) return; // a newer request superseded this one
+    cloudModels.items = items;
+    cloudModels.status = 'ready';
+    // Nothing chosen yet: start on the suggested model if this key has it.
+    if (!agentConfig.byokModel.trim()) {
+      const suggested = items.find((m) => m.id === BYOK_PRESETS[provider].defaultModel) ?? items[0];
+      if (suggested && provider !== 'custom') agentConfig.byokModel = suggested.id;
+    }
+  } catch (err) {
+    if (request !== cloudModelsRequest) return;
+    cloudModels.items = [];
+    cloudModels.status = 'error';
+    cloudModels.error = friendlyError(err);
+  }
+}
+
+/** What the model field offers: the provider's live list, or the short built-in list until that loads. */
+export const cloudModelOptions = computed<CloudModel[]>(() => {
+  const provider = agentConfig.byokProvider;
+  if (cloudModels.provider === provider && cloudModels.items.length) return cloudModels.items;
+  return BYOK_PRESETS[provider].models.map((id) => ({ id, label: id, context: null }));
+});
+
+/** The live list loaded and the chosen model is not in it (retired, mistyped, or not on this key). */
+export const cloudModelMissing = computed(() => {
+  const m = agentConfig.byokModel.trim();
+  return (
+    Boolean(m) &&
+    cloudModels.status === 'ready' &&
+    cloudModels.provider === agentConfig.byokProvider &&
+    cloudModels.items.length > 0 &&
+    !cloudModels.items.some((o) => o.id === m)
+  );
+});
+
+// Reload when the provider, key or endpoint changes. Debounced so typing a key
+// does not fire a request per keystroke; skipped while the built-in model is in use.
+let cloudModelsTimer: ReturnType<typeof setTimeout> | undefined;
+watch(
+  () => [agentConfig.mode, agentConfig.byokProvider, agentConfig.apiKey, agentConfig.customBaseUrl],
+  () => {
+    clearTimeout(cloudModelsTimer);
+    if (agentConfig.mode !== 'byok') return;
+    cloudModelsTimer = setTimeout(refreshCloudModels, 700);
+  },
+  { immediate: true }
+);
 
 export const enabledSkillNames = computed(() =>
   skills.value.filter((s) => !agentConfig.disabledSkills.includes(s.name)).map((s) => s.name)
@@ -158,6 +328,58 @@ export async function refreshAgentHealth() {
   ]);
   providerHealth.value = h;
   slmStatus.value = s;
+}
+
+// ── One-click install of the built-in model ─────────────────────────────────
+// Lives here, not in the Settings page, so a download keeps going (and keeps
+// reporting) if the user wanders off to another tab.
+
+export const slmInstall = reactive<{
+  plan: SlmInstallPlan | null;
+  running: boolean;
+  progress: SlmInstallProgress | null;
+  error: string;
+}>({ plan: null, running: false, progress: null, error: '' });
+
+/** Ask what Install would download, so the button can show the size up front. */
+export async function loadSlmInstallPlan() {
+  try {
+    slmInstall.plan = await backend.slmInstallPlan();
+  } catch {
+    slmInstall.plan = null; // offline, or not the desktop app: Install still explains itself when pressed
+  }
+}
+
+/** Returns true when everything the install could fetch is now in place. */
+export async function installLocalModel(): Promise<boolean> {
+  if (slmInstall.running) return false;
+  slmInstall.running = true;
+  slmInstall.error = '';
+  slmInstall.progress = null;
+  let unlisten: UnlistenFn | undefined;
+  let ok = false;
+  try {
+    if (isTauriRuntime()) {
+      unlisten = await listen<SlmInstallProgress>('scout-slm-install', (ev) => {
+        slmInstall.progress = ev.payload;
+      });
+    }
+    slmStatus.value = await backend.slmInstall();
+    ok = true;
+  } catch (err) {
+    const msg = friendlyError(err);
+    slmInstall.error = /cancelled/i.test(msg) ? '' : msg;
+  } finally {
+    unlisten?.();
+    slmInstall.running = false;
+    slmInstall.progress = null;
+  }
+  await Promise.allSettled([refreshAgentHealth(), loadSlmInstallPlan()]);
+  return ok;
+}
+
+export function cancelLocalModelInstall() {
+  backend.slmInstallCancel().catch(() => {});
 }
 
 export async function refreshMemoryAndSkills(workspaceRoot: string | null) {

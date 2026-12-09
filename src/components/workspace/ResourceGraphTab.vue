@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import {
-  GitBranch,
+  Network,
   Maximize2,
   RefreshCw,
   FileCode2,
@@ -228,9 +228,9 @@ function openManifest(res: ResourceInfo) {
   <div class="rg-shell">
     <header class="rg-toolbar">
       <div class="rg-left">
-        <GitBranch :size="15" class="rg-ico" />
-        <span class="rg-title">Resource Dependency Graph</span>
-        <span v-if="isDemo" class="rg-demo-badge">Demo RedM Server · Open Workspace to scan live</span>
+        <Network :size="15" class="rg-ico" />
+        <span class="rg-title">Resource Graph</span>
+        <span v-if="isDemo" class="rg-demo-badge">Sample data — open a folder to see your own resources</span>
         <span v-else class="rg-stat">{{ resources.length }} resources · {{ layoutEdges.length }} dependency links</span>
       </div>
       <div class="rg-right">

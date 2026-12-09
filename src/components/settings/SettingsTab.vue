@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue';
 import {
   Cpu,
   KeyRound,
   Brain,
   Sparkles,
   Palette,
-  Database,
+  BookOpenText,
   ShieldCheck,
   Play,
   Square,
@@ -21,8 +21,14 @@ import {
   X,
   Keyboard,
   RotateCcw,
+  Download,
+  ArrowUpCircle,
+  ListChecks,
+  FolderOpen,
+  GitBranch,
 } from 'lucide-vue-next';
 import Scout from '@/components/scout/Scout.vue';
+import ModelPicker from '@/components/settings/ModelPicker.vue';
 import { ACCENT_SWATCHES, prefs } from '@/composables/usePreferences';
 import {
   BUILTIN_CANVAS_SHORTCUTS,
@@ -35,40 +41,74 @@ import {
   SHORTCUT_CATALOG,
   type ShortcutActionId,
 } from '@/composables/useKeybindings';
+import { appUpdate, checkForAppUpdate, downloadAppUpdate, installAppUpdate } from '@/composables/useAppUpdate';
 import {
   agentConfig,
+  anyModelConfigured,
   BYOK_PRESETS,
+  cancelLocalModelInstall,
+  canListCloudModels,
+  cloudModelMissing,
+  cloudModelOptions,
+  cloudModels,
   enabledSkillNames,
+  installLocalModel,
+  loadSlmInstallPlan,
+  providerHasKey,
+  selectByokProvider,
+  localModelInstalled,
+  localModelName,
   memories,
   providerHealth,
   refreshAgentHealth,
+  refreshCloudModels,
   refreshMemoryAndSkills,
   scoutMdText,
   sessions,
   skills,
+  slmInstall,
   slmStatus,
   toggleSkillEnabled,
   type ByokProvider,
 } from '@/composables/useAgentConfig';
-import { backend, type RedLookupStats, type ScoutSkill } from '@/composables/useBackend';
+import {
+  backend,
+  type GitSetupInfo,
+  type HmrStatus,
+  type RedLookupStats,
+  type ScoutSkill,
+} from '@/composables/useBackend';
 
-export type SettingsSection = 'ai' | 'memory' | 'skills' | 'editor' | 'shortcuts' | 'redlookup';
+export type SettingsSection =
+  | 'setup'
+  | 'ai'
+  | 'memory'
+  | 'skills'
+  | 'editor'
+  | 'shortcuts'
+  | 'livereload'
+  | 'redlookup'
+  | 'updates';
 
 const props = defineProps<{
   initialSection?: SettingsSection;
   stats: RedLookupStats | null;
   workspaceRoot: string | null;
   autoHmrOnSave: boolean;
+  hmrStatus?: HmrStatus | null;
+  hmrInstalled?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'stats-updated', stats: RedLookupStats): void;
   (e: 'toggle-auto-hmr', val: boolean): void;
   (e: 'install-hmr'): void;
+  (e: 'open-git-setup'): void;
+  (e: 'open-folder'): void;
   (e: 'toast', msg: string): void;
 }>();
 
-const section = ref<SettingsSection>(props.initialSection ?? 'ai');
+const section = ref<SettingsSection>(props.initialSection ?? 'setup');
 watch(
   () => props.initialSection,
   (next) => {
@@ -76,10 +116,150 @@ watch(
   }
 );
 
+// ── Setup overview ──────────────────────────────────────────────────────────
+// One list of everything Scout IDE connects to, what state each is in, and the
+// single next action. The first unfinished item gets the only filled button.
+const gitInfo = ref<GitSetupInfo | null>(null);
+async function loadGitInfo() {
+  if (!props.workspaceRoot) {
+    gitInfo.value = null;
+    return;
+  }
+  try {
+    gitInfo.value = await backend.gitSetupInfo(props.workspaceRoot);
+  } catch {
+    gitInfo.value = null;
+  }
+}
+watch(
+  () => [props.workspaceRoot, section.value] as const,
+  ([, sec]) => {
+    if (sec === 'setup') loadGitInfo();
+  },
+  { immediate: true }
+);
+
+const folderName = computed(() => props.workspaceRoot?.split(/[\\/]/).filter(Boolean).pop() ?? '');
+const gitRepoName = computed(() => {
+  const url = gitInfo.value?.remote_url ?? '';
+  const m = url.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?$/);
+  return m ? m[1] : url;
+});
+const liveReloadConnected = computed(() => Boolean(props.hmrStatus?.companion_connected));
+const lookupTotal = computed(() => props.stats?.total ?? 0);
+
+interface SetupItem {
+  id: string;
+  icon: Component;
+  title: string;
+  status: string;
+  done: boolean;
+  action: string;
+  run: () => void;
+}
+
+const setupItems = computed<SetupItem[]>(() => {
+  const hasFolder = Boolean(props.workspaceRoot);
+  const git = gitInfo.value;
+
+  let modelStatus = 'Chat and inline edits need a model. Use the built-in one, or add your own API key.';
+  if (localModelInstalled.value) modelStatus = `${localModelName.value} is installed on this PC.`;
+  else if (anyModelConfigured.value) modelStatus = `Using ${BYOK_PRESETS[agentConfig.byokProvider].label} with your key.`;
+
+  let gitStatus = 'Keep a history of your changes and back your work up to GitHub.';
+  let gitAction = 'Set up';
+  if (!hasFolder) gitStatus = 'Open a folder first, then connect it to GitHub.';
+  else if (git && !git.git_installed) gitStatus = 'Git is not installed on this PC yet. Setup shows you where to get it.';
+  else if (git?.remote_url) {
+    gitStatus = `Connected to ${gitRepoName.value}.`;
+    gitAction = 'Open';
+  } else if (git?.is_git_repo) {
+    gitStatus = 'Changes are tracked on this PC, but not backed up to GitHub yet.';
+    gitAction = 'Connect';
+  }
+
+  let reloadStatus = 'See saved changes in game without relogging. Needs a small helper resource on your server.';
+  if (liveReloadConnected.value) reloadStatus = 'Connected to your server. Saved changes show up in game.';
+  else if (props.hmrInstalled) reloadStatus = 'The helper is on your server. Start the server to connect.';
+
+  return [
+    {
+      id: 'folder',
+      icon: FolderOpen,
+      title: 'Your server folder',
+      status: hasFolder
+        ? `Working in ${folderName.value}.`
+        : 'Open your RedM server or resource folder so Scout can see your files.',
+      done: hasFolder,
+      action: hasFolder ? 'Change' : 'Open Folder',
+      run: () => emit('open-folder'),
+    },
+    {
+      id: 'model',
+      icon: Sparkles,
+      title: 'Scout AI',
+      status: modelStatus,
+      done: anyModelConfigured.value,
+      action: anyModelConfigured.value ? 'Manage' : 'Set up',
+      run: () => (section.value = 'ai'),
+    },
+    {
+      id: 'git',
+      icon: GitBranch,
+      title: 'Git & GitHub',
+      status: gitStatus,
+      done: Boolean(git?.remote_url),
+      action: gitAction,
+      run: () => emit('open-git-setup'),
+    },
+    {
+      id: 'reload',
+      icon: Zap,
+      title: 'Live reload',
+      status: reloadStatus,
+      done: liveReloadConnected.value,
+      action: liveReloadConnected.value ? 'Manage' : 'Set up',
+      run: () => (section.value = 'livereload'),
+    },
+    {
+      id: 'data',
+      icon: BookOpenText,
+      title: 'RedLookup data',
+      status:
+        lookupTotal.value > 0
+          ? `${lookupTotal.value.toLocaleString()} natives, objects, peds and more, ready offline.`
+          : 'The offline reference has not been loaded yet.',
+      done: lookupTotal.value > 0,
+      action: lookupTotal.value > 0 ? 'Manage' : 'Load',
+      run: () => (section.value = 'redlookup'),
+    },
+  ];
+});
+const setupDoneCount = computed(() => setupItems.value.filter((i) => i.done).length);
+const nextSetupId = computed(() => setupItems.value.find((i) => !i.done)?.id ?? null);
+
+const MEMORY_KINDS: Array<{ value: string; label: string }> = [
+  { value: 'fact', label: 'Fact' },
+  { value: 'framework', label: 'Framework' },
+  { value: 'pitfall', label: 'Gotcha' },
+  { value: 'schema', label: 'Database' },
+  { value: 'preference', label: 'Preference' },
+];
+function memoryKindLabel(value: string) {
+  return MEMORY_KINDS.find((k) => k.value === value)?.label ?? value;
+}
+
 const showKey = ref(false);
 const syncing = ref(false);
 const generatingStubs = ref(false);
 const customDataDir = ref(props.stats?.source_dir ?? '');
+// Stats can arrive after this tab opens; fill the folder in once, without overwriting what was typed.
+watch(
+  () => props.stats?.source_dir,
+  (dir) => {
+    if (dir && !customDataDir.value.trim()) customDataDir.value = dir;
+  }
+);
 
 // Memory form
 const memFilter = ref('');
@@ -140,10 +320,100 @@ const filteredMemories = computed(() => {
   );
 });
 
-function selectByokProvider(id: ByokProvider) {
-  agentConfig.byokProvider = id;
-  agentConfig.byokModel = BYOK_PRESETS[id].defaultModel;
+/** The model field was opened: make sure the live list is loading (it may not be, while the built-in model is active). */
+function loadCloudModelsIfNeeded() {
+  const stale = cloudModels.provider !== agentConfig.byokProvider || cloudModels.status === 'idle' || cloudModels.status === 'error';
+  if (stale && canListCloudModels.value && cloudModels.status !== 'loading') refreshCloudModels();
 }
+
+// ── App updates ─────────────────────────────────────────────────────────────
+const updateBusy = computed(() => ['checking', 'downloading', 'installing'].includes(appUpdate.status));
+const updateHeadline = computed(() => {
+  switch (appUpdate.status) {
+    case 'checking':
+      return 'Checking for updates…';
+    case 'available':
+      return `Version ${appUpdate.version} is available`;
+    case 'downloading':
+      return `Downloading version ${appUpdate.version}…`;
+    case 'ready':
+      return `Version ${appUpdate.version} is ready. Restart to finish.`;
+    case 'installing':
+      return 'Installing the update…';
+    case 'current':
+      return 'You have the newest version.';
+    case 'error':
+      return appUpdate.error;
+    default:
+      return 'Scout checks for updates by itself when it starts.';
+  }
+});
+const updateLastChecked = computed(() =>
+  appUpdate.lastChecked
+    ? `Last checked ${new Date(appUpdate.lastChecked).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+    : ''
+);
+
+watch(
+  () => section.value === 'updates',
+  (open) => (appUpdate.pageOpen = open),
+  { immediate: true }
+);
+onBeforeUnmount(() => (appUpdate.pageOpen = false));
+
+// ── Built-in model: one-click install ───────────────────────────────────────
+function formatBytes(n: number) {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
+  if (n >= 1e6) return `${Math.round(n / 1e6)} MB`;
+  return `${Math.max(1, Math.round(n / 1e3))} KB`;
+}
+
+const modelDownloadable = computed(() => slmInstall.plan?.model_downloadable ?? true);
+/** There is something Install can fetch (unknown until the plan loads, so assume yes). */
+const canInstallLocalModel = computed(() => {
+  const plan = slmInstall.plan;
+  if (!plan) return true;
+  return Boolean(plan.runtime || plan.model);
+});
+const installSize = computed(() => {
+  const plan = slmInstall.plan;
+  if (!plan) return '';
+  const total = (plan.runtime?.size ?? 0) + (plan.model?.size ?? 0);
+  return total > 0 ? formatBytes(total) : '';
+});
+const installPercent = computed(() => {
+  const p = slmInstall.progress;
+  return p && p.total > 0 ? Math.min(100, Math.round((p.received / p.total) * 100)) : 0;
+});
+const installLine = computed(() => {
+  const p = slmInstall.progress;
+  if (!p) return 'Getting ready…';
+  const what = p.part === 'model' ? 'the model' : 'the runtime';
+  if (p.phase === 'verifying') return `Checking ${what} downloaded correctly…`;
+  if (p.phase === 'unpacking') return 'Unpacking the runtime…';
+  if (p.phase === 'done') return `Finished ${what}.`;
+  return p.total > 0
+    ? `Downloading ${what}: ${formatBytes(p.received)} of ${formatBytes(p.total)}`
+    : `Downloading ${what}: ${formatBytes(p.received)}`;
+});
+
+async function runLocalInstall() {
+  const ok = await installLocalModel();
+  if (ok && localModelInstalled.value) {
+    agentConfig.mode = 'slm';
+    emit('toast', 'Scout model installed. Press Start to use it.');
+  } else if (ok) {
+    emit('toast', 'Runtime installed. The model file still needs adding by hand.');
+  }
+}
+
+watch(
+  () => [section.value, localModelInstalled.value] as const,
+  ([sec, installed]) => {
+    if (sec === 'ai' && !installed && !slmInstall.plan && !slmInstall.running) loadSlmInstallPlan();
+  },
+  { immediate: true }
+);
 
 async function toggleLocalScout() {
   try {
@@ -193,7 +463,7 @@ function insertScoutMdStarter() {
 
 async function saveScoutMd() {
   if (!props.workspaceRoot) {
-    emit('toast', 'Open a RedM workspace folder first to save SCOUT.md');
+    emit('toast', 'Open your server folder first, then save project instructions');
     return;
   }
   try {
@@ -221,7 +491,7 @@ async function inspectSkill(name: string) {
 
 async function createSkill() {
   if (!props.workspaceRoot) {
-    emit('toast', 'Open a RedM workspace folder first to create a custom .scout/skills/ SKILL.md');
+    emit('toast', 'Open your server folder first, then create a skill');
     return;
   }
   if (!newSkillName.value.trim() || !newSkillDesc.value.trim()) return;
@@ -247,7 +517,7 @@ async function resyncDb() {
   try {
     const next = await backend.syncRedLookupData(customDataDir.value);
     emit('stats-updated', next);
-    emit('toast', `Indexed ${next.total.toLocaleString()} RedLookup entries into local SQLite FTS5`);
+    emit('toast', `Loaded ${next.total.toLocaleString()} RedLookup entries`);
   } catch (err) {
     emit('toast', `Sync failed: ${String(err)}`);
   } finally {
@@ -257,7 +527,7 @@ async function resyncDb() {
 
 async function generateStubs() {
   if (!props.workspaceRoot) {
-    emit('toast', 'Open a RedM workspace first to generate .scout/rdr3_natives.lua');
+    emit('toast', 'Open your server folder first, then create the definitions file');
     return;
   }
   generatingStubs.value = true;
@@ -283,38 +553,59 @@ onMounted(() => {
     <aside class="settings-nav">
       <div class="nav-brand">
         <Scout :size="26" mood="idle" />
-        <div>
-          <div class="nav-title">Settings</div>
-          <div class="nav-sub">Scout IDE · RedLookup</div>
-        </div>
+        <div class="nav-title">Settings</div>
       </div>
 
       <nav class="nav-list">
+        <button :class="{ active: section === 'setup' }" @click="section = 'setup'">
+          <ListChecks :size="15" />
+          <span>Setup</span>
+          <span class="nav-count" :class="{ ok: setupDoneCount === setupItems.length }">
+            {{ setupDoneCount }}/{{ setupItems.length }}
+          </span>
+        </button>
+
+        <div class="nav-group">Scout AI</div>
         <button :class="{ active: section === 'ai' }" @click="section = 'ai'">
           <Cpu :size="15" />
-          <span>Scout AI &amp; Models</span>
+          <span>Models</span>
         </button>
         <button :class="{ active: section === 'memory' }" @click="section = 'memory'">
           <Brain :size="15" />
-          <span>Memory &amp; SCOUT.md</span>
+          <span>Memory</span>
           <span class="nav-count">{{ memories.length }}</span>
         </button>
         <button :class="{ active: section === 'skills' }" @click="section = 'skills'">
           <Sparkles :size="15" />
-          <span>RedM Skills</span>
+          <span>Skills</span>
           <span class="nav-count">{{ enabledSkillNames.length }}/{{ skills.length }}</span>
         </button>
+
+        <div class="nav-group">Editor</div>
         <button :class="{ active: section === 'editor' }" @click="section = 'editor'">
           <Palette :size="15" />
-          <span>Appearance &amp; Editor</span>
+          <span>Appearance</span>
         </button>
         <button :class="{ active: section === 'shortcuts' }" @click="section = 'shortcuts'">
           <Keyboard :size="15" />
           <span>Keyboard Shortcuts</span>
         </button>
+
+        <div class="nav-group">RedM</div>
+        <button :class="{ active: section === 'livereload' }" @click="section = 'livereload'">
+          <Zap :size="15" />
+          <span>Live Reload</span>
+        </button>
         <button :class="{ active: section === 'redlookup' }" @click="section = 'redlookup'">
-          <Database :size="15" />
-          <span>RedLookup &amp; HMR</span>
+          <BookOpenText :size="15" />
+          <span>RedLookup Data</span>
+        </button>
+
+        <div class="nav-group">Scout IDE</div>
+        <button :class="{ active: section === 'updates' }" @click="section = 'updates'">
+          <ArrowUpCircle :size="15" />
+          <span>Updates</span>
+          <span v-if="appUpdate.status === 'available' || appUpdate.status === 'ready'" class="nav-count ok">New</span>
         </button>
       </nav>
     </aside>
@@ -323,32 +614,62 @@ onMounted(() => {
     <div class="settings-main">
       <div class="settings-container">
         <!-- 1. SCOUT AI & MODELS -->
-        <template v-if="section === 'ai'">
+        <!-- 0. SETUP: everything Scout connects to, its state, and the one next action -->
+        <template v-if="section === 'setup'">
           <div class="sec-head">
             <div>
-              <h1>Scout AI &amp; Models</h1>
-              <p>Choose between our built-in local RedM model (<strong>Scout 1.0</strong>) or Bring Your Own Key (BYOK).</p>
+              <h1>Setup</h1>
+              <p>
+                {{
+                  setupDoneCount === setupItems.length
+                    ? 'Everything is connected. You can change any of it here.'
+                    : `${setupDoneCount} of ${setupItems.length} ready. None of these are required. Set up the ones you want.`
+                }}
+              </p>
+            </div>
+          </div>
+
+          <section class="card setup-list">
+            <div v-for="item in setupItems" :key="item.id" class="setup-item" :class="{ done: item.done }">
+              <span class="step-mark"><Check v-if="item.done" :size="12" /></span>
+              <component :is="item.icon" :size="17" class="setup-icon" />
+              <div class="setup-text">
+                <strong>{{ item.title }}</strong>
+                <span>{{ item.status }}</span>
+              </div>
+              <button :class="item.id === nextSetupId ? 'btn-primary' : 'btn-ghost'" @click="item.run()">
+                {{ item.action }}
+              </button>
+            </div>
+          </section>
+        </template>
+
+        <template v-else-if="section === 'ai'">
+          <div class="sec-head">
+            <div>
+              <h1>Models</h1>
+              <p>Scout can think with the built-in model on this PC, or with a cloud model using your own API key.</p>
             </div>
             <button class="btn-ghost" @click="refreshAgentHealth">
-              <RefreshCw :size="13" /> Refresh Status
+              <RefreshCw :size="13" /> Check again
             </button>
           </div>
 
           <!-- Active Engine Choice -->
           <section class="card">
             <div class="card-head">
-              <h3>Active AI Engine</h3>
+              <h3>Scout uses</h3>
               <div class="seg-inline">
                 <button :class="{ active: agentConfig.mode === 'slm' }" @click="agentConfig.mode = 'slm'">
-                  <Cpu :size="13" /> Built-in Scout 1.0
+                  <Cpu :size="13" /> Built-in, on this PC
                 </button>
                 <button :class="{ active: agentConfig.mode === 'byok' }" @click="agentConfig.mode = 'byok'">
-                  <KeyRound :size="13" /> BYOK Cloud
+                  <KeyRound :size="13" /> Cloud, with my key
                 </button>
               </div>
             </div>
             <p class="desc">
-              All Scout Agent tools — 29,967-entry RedLookup lookup, Lua 5.4 syntax auto-verify, headless Cfx simulator, 4-pillar memory, and RedM skills — work identically on both engines.
+              Either way Scout gets the same tools: RedLookup, the Lua simulator, memory and skills.
             </p>
           </section>
 
@@ -358,18 +679,73 @@ onMounted(() => {
               <div class="title-row">
                 <span class="status-dot" :class="{ live: slmStatus?.running }"></span>
                 <div>
-                  <h3>Scout 1.0 — Built-in Local RedM Model</h3>
-                  <div class="sub">Trained exclusively on RedLookup, Cfx.re internals, Feather, BCC, VORP, RSG, RedEM, jo_libs &amp; rdr3_discoveries</div>
+                  <h3>Built-in Scout model</h3>
+                  <div class="sub">Runs on this PC, offline. Trained on RedLookup, Cfx.re internals and the major RedM frameworks.</div>
                 </div>
               </div>
-              <button class="btn-primary" @click="toggleLocalScout">
+              <button v-if="localModelInstalled" class="btn-primary" @click="toggleLocalScout">
                 <Square v-if="slmStatus?.running" :size="12" />
                 <Play v-else :size="12" />
-                {{ slmStatus?.running ? 'Stop Runtime' : 'Start Scout 1.0' }}
+                {{ slmStatus?.running ? 'Stop' : 'Start' }}
               </button>
+              <button v-else-if="slmInstall.running" class="btn-ghost" @click="cancelLocalModelInstall">
+                <X :size="13" /> Cancel
+              </button>
+              <button v-else-if="canInstallLocalModel" class="btn-primary" @click="runLocalInstall">
+                <Download :size="13" /> Install{{ installSize ? ` (${installSize})` : '' }}
+              </button>
+              <span v-else class="pill">Not installed</span>
             </div>
 
-            <div class="tier-grid">
+            <div v-if="!localModelInstalled" class="setup-steps">
+              <div v-if="slmInstall.running" class="install-progress" role="status">
+                <div class="install-line">
+                  <span>{{ installLine }}</span>
+                  <span v-if="slmInstall.progress?.phase === 'downloading' && slmInstall.progress.total" class="mono">
+                    {{ installPercent }}%
+                  </span>
+                </div>
+                <div class="install-bar" :class="{ busy: slmInstall.progress?.phase !== 'downloading' }">
+                  <span :style="{ width: `${slmInstall.progress?.phase === 'downloading' ? installPercent : 100}%` }"></span>
+                </div>
+                <span class="install-hint">You can keep working. Cancel keeps what has downloaded so far.</span>
+              </div>
+              <div v-else-if="slmInstall.error" class="install-error" role="alert">
+                {{ slmInstall.error }}
+              </div>
+
+              <div class="setup-step" :class="{ done: slmStatus?.model_present }">
+                <span class="step-mark"><Check v-if="slmStatus?.model_present" :size="12" /></span>
+                <div>
+                  <strong>Model file</strong>
+                  <span v-if="slmStatus?.model_present">On this PC.</span>
+                  <span v-else-if="modelDownloadable">
+                    {{ slmInstall.plan?.model ? `${formatBytes(slmInstall.plan.model.size)} download. ` : '' }}Install fetches it for you.
+                  </span>
+                  <span v-else>
+                    Not available to download yet. Put <code>scout-1-q4_k_m.gguf</code> in
+                    <code>%LOCALAPPDATA%\scout-ide\models\</code>, then press Check again.
+                  </span>
+                </div>
+              </div>
+              <div class="setup-step" :class="{ done: slmStatus?.llama_server_present }">
+                <span class="step-mark"><Check v-if="slmStatus?.llama_server_present" :size="12" /></span>
+                <div>
+                  <strong>Runtime</strong>
+                  <span v-if="slmStatus?.llama_server_present">On this PC.</span>
+                  <span v-else>
+                    {{ slmInstall.plan?.runtime ? `${formatBytes(slmInstall.plan.runtime.size)} download. ` : '' }}The
+                    program that runs the model (llama.cpp, from its official releases). Install fetches it for you.
+                  </span>
+                </div>
+              </div>
+              <p class="desc">
+                Everything goes in <code>%LOCALAPPDATA%\scout-ide\</code> and each download is checked before it is
+                used. Prefer not to install anything? Add a cloud API key below instead.
+              </p>
+            </div>
+
+            <div v-if="localModelInstalled" class="tier-grid">
               <button
                 class="tier-card"
                 :class="{ active: agentConfig.slmModel === 'scout-1' }"
@@ -394,16 +770,14 @@ onMounted(() => {
               </button>
             </div>
 
-            <div class="meta-strip">
-              <span class="pill" :class="{ warn: slmStatus?.rdr2_running, ok: !slmStatus?.rdr2_running }">
-                <ShieldCheck :size="12" />
-                {{ slmStatus?.rdr2_running ? 'RDR2 / RedM Active — CPU VRAM Guard On' : 'GPU Free — Full CUDA Offload Ready' }}
-              </span>
-              <span class="pill" :class="{ ok: slmStatus?.llama_server_present }">
-                Runtime: {{ slmStatus?.llama_server_present ? 'Installed' : 'Not found' }}
-              </span>
-              <span class="pill" :class="{ ok: slmStatus?.model_present }">
-                Model: {{ slmStatus?.model_present ? 'Ready' : 'Not installed' }}
+            <div v-if="localModelInstalled" class="meta-strip">
+              <span
+                class="pill"
+                :class="{ warn: slmStatus?.rdr2_running, ok: !slmStatus?.rdr2_running }"
+                :title="slmStatus?.rdr2_running ? 'RedM is using your graphics card, so Scout runs on the CPU to keep the game smooth.' : 'Your graphics card is free, so Scout can use it for faster answers.'"
+              >
+                <Zap :size="12" />
+                {{ slmStatus?.rdr2_running ? 'Game is running — Scout uses the CPU' : 'Graphics card free — full speed' }}
               </span>
             </div>
           </section>
@@ -412,11 +786,11 @@ onMounted(() => {
           <section class="card" :class="{ highlighted: agentConfig.mode === 'byok' }">
             <div class="card-head">
               <div>
-                <h3>BYOK Cloud Providers</h3>
-                <div class="sub">API keys stay strictly in session memory — never written to disk or git.</div>
+                <h3>Cloud model, with your own API key</h3>
+                <div class="sub">Each provider keeps its own key. Keys stay in memory for this session only and are never written to disk or git.</div>
               </div>
               <span class="pill" :class="{ ok: agentConfig.apiKey.trim().length > 0 }">
-                {{ agentConfig.apiKey.trim() ? 'Key Active' : 'No Key Set' }}
+                {{ agentConfig.apiKey.trim() ? 'Key added' : 'No key yet' }}
               </span>
             </div>
 
@@ -426,31 +800,17 @@ onMounted(() => {
                 :key="id"
                 class="prov-chip"
                 :class="{ active: agentConfig.byokProvider === id }"
+                :title="providerHasKey(id as ByokProvider) ? 'Key added for this session' : undefined"
                 @click="selectByokProvider(id as ByokProvider); agentConfig.mode = 'byok'"
               >
+                <Check v-if="providerHasKey(id as ByokProvider)" :size="12" class="prov-check" />
                 {{ cfg.label }}
               </button>
             </div>
 
             <div class="form-grid">
               <div class="field">
-                <label>Model ID</label>
-                <input v-model="agentConfig.byokModel" class="input" placeholder="e.g. claude-sonnet-4-20250514" />
-                <div v-if="BYOK_PRESETS[agentConfig.byokProvider].models.length" class="preset-row">
-                  <button
-                    v-for="m in BYOK_PRESETS[agentConfig.byokProvider].models"
-                    :key="m"
-                    class="mini-chip"
-                    :class="{ active: agentConfig.byokModel === m }"
-                    @click="agentConfig.byokModel = m"
-                  >
-                    {{ m }}
-                  </button>
-                </div>
-              </div>
-
-              <div class="field">
-                <label>API Key (RAM only)</label>
+                <label>API key</label>
                 <div class="input-with-btn">
                   <input
                     v-model="agentConfig.apiKey"
@@ -465,9 +825,47 @@ onMounted(() => {
                 </div>
               </div>
 
-              <div v-if="agentConfig.byokProvider === 'custom'" class="field full">
-                <label>Custom OpenAI-Compatible Base URL</label>
+              <div v-if="agentConfig.byokProvider === 'custom'" class="field">
+                <label>Endpoint address</label>
                 <input v-model="agentConfig.customBaseUrl" class="input" placeholder="https://api.example.com/v1" />
+              </div>
+
+              <div class="field full">
+                <label>Model</label>
+                <ModelPicker
+                  v-model="agentConfig.byokModel"
+                  :options="cloudModelOptions"
+                  :loading="cloudModels.status === 'loading'"
+                  :suggested="BYOK_PRESETS[agentConfig.byokProvider].defaultModel"
+                  :placeholder="agentConfig.byokProvider === 'custom' ? 'The model name your endpoint expects' : 'Choose a model'"
+                  @open="loadCloudModelsIfNeeded"
+                />
+                <div class="model-note" :class="{ warn: cloudModels.status === 'error' || cloudModelMissing }">
+                  <template v-if="cloudModels.status === 'loading'">
+                    Loading the models from {{ BYOK_PRESETS[agentConfig.byokProvider].shortLabel }}…
+                  </template>
+                  <template v-else-if="cloudModels.status === 'error' && cloudModels.provider === agentConfig.byokProvider">
+                    {{ cloudModels.error }}
+                    {{ cloudModelOptions.length ? 'Showing a short built-in list for now.' : '' }}
+                    <button class="link-btn" @click="refreshCloudModels">Try again</button>
+                  </template>
+                  <template v-else-if="cloudModelMissing">
+                    <code>{{ agentConfig.byokModel }}</code> is not in
+                    {{ BYOK_PRESETS[agentConfig.byokProvider].shortLabel }}'s list for this key. It may have been
+                    retired. Pick one from the list.
+                  </template>
+                  <template v-else-if="cloudModels.status === 'ready' && cloudModels.provider === agentConfig.byokProvider">
+                    {{ cloudModels.items.length }} models loaded live from
+                    {{ BYOK_PRESETS[agentConfig.byokProvider].shortLabel }}.
+                    <button class="link-btn" @click="refreshCloudModels">Refresh</button>
+                  </template>
+                  <template v-else-if="agentConfig.byokProvider === 'custom'">
+                    Enter your endpoint's address and Scout will ask it which models it has. You can also type the name.
+                  </template>
+                  <template v-else>
+                    Add your key and Scout loads the models it can use. Until then, these are common choices.
+                  </template>
+                </div>
               </div>
             </div>
           </section>
@@ -480,7 +878,7 @@ onMounted(() => {
                 <div class="sub">Connects Scout directly to live redlookup.com MCP tools alongside your offline 29,967-entry DB.</div>
               </div>
               <span class="pill" :class="{ ok: providerHealth?.redlookup_mcp_online }">
-                {{ providerHealth?.redlookup_mcp_online ? 'Connected Live' : 'Using Local DB' }}
+                {{ providerHealth?.redlookup_mcp_online ? 'Connected' : 'Using offline database' }}
               </span>
             </div>
             <input
@@ -495,23 +893,25 @@ onMounted(() => {
         <template v-else-if="section === 'memory'">
           <div class="sec-head">
             <div>
-              <h1>Memory &amp; SCOUT.md</h1>
-              <p>Persistent 4-pillar memory: workspace rules (<code>SCOUT.md</code>), SQLite FTS5 semantic facts, and saved episodic sessions.</p>
+              <h1>Memory</h1>
+              <p>What Scout remembers about this project between chats.</p>
             </div>
           </div>
 
           <section class="card">
             <div class="card-head">
               <div>
-                <h3>Project Instructions (SCOUT.md)</h3>
-                <div class="sub">Automatically loaded at the start of every Scout session for this workspace.</div>
+                <h3>Project instructions</h3>
+                <div class="sub">
+                  Rules Scout reads at the start of every chat in this folder. Saved as <code>SCOUT.md</code> in your project.
+                </div>
               </div>
               <div class="row-actions">
                 <button class="btn-ghost" @click="insertScoutMdStarter">
-                  <FileText :size="13" /> Starter Template
+                  <FileText :size="13" /> Insert Starter
                 </button>
                 <button class="btn-primary" @click="saveScoutMd">
-                  <Check :size="13" /> Save SCOUT.md
+                  <Check :size="13" /> Save
                 </button>
               </div>
             </div>
@@ -519,55 +919,53 @@ onMounted(() => {
               v-model="scoutMdText"
               rows="6"
               class="textarea"
-              placeholder="# Server conventions, DB schemas, custom framework rules…"
+              placeholder="How your server is set up: framework, database tables, naming rules, things Scout should never do…"
             ></textarea>
           </section>
 
           <section class="card">
             <div class="card-head">
               <div>
-                <h3>Semantic Memory Store ({{ memories.length }})</h3>
-                <div class="sub">Learned RedM pitfalls, preferences, and schema notes indexed via SQLite FTS5 &amp; mirrored to <code>.scout/memory/MEMORY.md</code>.</div>
+                <h3>Saved notes ({{ memories.length }})</h3>
+                <div class="sub">
+                  Facts, gotchas and preferences. Scout adds these on its own as it learns your project. You can add or delete them here.
+                </div>
               </div>
-              <input v-model="memFilter" class="input search-mini" placeholder="Filter memories…" />
+              <input v-model="memFilter" class="input search-mini" placeholder="Filter notes…" />
             </div>
 
             <div class="mem-form">
               <div class="mem-form-row">
-                <select v-model="newMemCategory" class="input cat-select">
-                  <option value="fact">fact</option>
-                  <option value="framework">framework</option>
-                  <option value="pitfall">pitfall</option>
-                  <option value="schema">schema</option>
-                  <option value="preference">preference</option>
+                <select v-model="newMemCategory" class="input cat-select" aria-label="Kind of note">
+                  <option v-for="k in MEMORY_KINDS" :key="k.value" :value="k.value">{{ k.label }}</option>
                 </select>
-                <input v-model="newMemTitle" class="input flex1" placeholder="Short memory title…" />
+                <input v-model="newMemTitle" class="input flex1" placeholder="Short title" />
               </div>
               <div class="mem-form-row">
-                <input v-model="newMemContent" class="input flex1" placeholder="Exact fact, native hash, or rule to remember…" @keydown.enter="addMemory" />
-                <button class="btn-primary" @click="addMemory"><Plus :size="13" /> Add Memory</button>
+                <input v-model="newMemContent" class="input flex1" placeholder="What should Scout remember?" @keydown.enter="addMemory" />
+                <button class="btn-primary" @click="addMemory"><Plus :size="13" /> Add Note</button>
               </div>
             </div>
 
             <div class="mem-grid">
               <div v-for="m in filteredMemories" :key="m.id" class="mem-card">
                 <div class="mem-card-top">
-                  <span class="cat-pill">{{ m.category }}</span>
+                  <span class="cat-pill">{{ memoryKindLabel(m.category) }}</span>
                   <strong>{{ m.title }}</strong>
-                  <button class="icon-del" title="Delete memory" @click="removeMemory(m.id)">
+                  <button class="icon-del" title="Delete this note" @click="removeMemory(m.id)">
                     <Trash2 :size="13" />
                   </button>
                 </div>
                 <p>{{ m.content }}</p>
               </div>
               <div v-if="filteredMemories.length === 0" class="empty-note">
-                No matching semantic memories yet. Scout saves discoveries automatically via <code>memory_save</code>.
+                {{ memFilter.trim() ? 'No notes match that filter.' : 'Nothing saved yet. Scout adds notes on its own as it learns your project.' }}
               </div>
             </div>
           </section>
 
           <section v-if="sessions.length" class="card">
-            <h3>Past Episodic Sessions ({{ sessions.length }})</h3>
+            <h3>Past chats ({{ sessions.length }})</h3>
             <div class="session-list">
               <div v-for="s in sessions" :key="s.id" class="session-row">
                 <span class="mono">{{ s.id }}</span>
@@ -578,39 +976,42 @@ onMounted(() => {
           </section>
         </template>
 
-        <!-- 3. REDM SKILLS (SKILL.MD) -->
+        <!-- 3. SKILLS -->
         <template v-else-if="section === 'skills'">
           <div class="sec-head">
             <div>
-              <h1>RedM Procedural Skills (SKILL.md)</h1>
-              <p>Progressive disclosure: Scout only sees a tiny 1-line index and loads full skill guides on demand when relevant.</p>
+              <h1>Skills</h1>
+              <p>How-to guides Scout pulls in when a task calls for them. Turn off any you don't want it to use.</p>
             </div>
             <button class="btn-primary" @click="creatingSkill = !creatingSkill">
-              <Plus :size="13" /> New Workspace Skill
+              <Plus :size="13" /> New Skill
             </button>
           </div>
 
           <section v-if="creatingSkill" class="card highlighted">
             <div class="card-head">
-              <h3>Create Custom Workspace SKILL.md</h3>
-              <button class="icon-del" @click="creatingSkill = false"><X :size="15" /></button>
+              <div>
+                <h3>New skill for this project</h3>
+                <div class="sub">Saved in your project under <code>.scout/skills/</code>, so it travels with the code.</div>
+              </div>
+              <button class="icon-del" title="Cancel" @click="creatingSkill = false"><X :size="15" /></button>
             </div>
             <div class="form-grid">
               <div class="field">
-                <label>Skill Name (slug)</label>
-                <input v-model="newSkillName" class="input" placeholder="e.g. my-server-economy" />
+                <label>Name</label>
+                <input v-model="newSkillName" class="input" placeholder="my-server-economy" />
               </div>
               <div class="field">
-                <label>One-Line Trigger Description</label>
-                <input v-model="newSkillDesc" class="input" placeholder="Custom economy & banking conventions for our server" />
+                <label>When should Scout use it?</label>
+                <input v-model="newSkillDesc" class="input" placeholder="Anything touching money, banking or shops on our server" />
               </div>
               <div class="field full">
-                <label>Markdown Instructions</label>
+                <label>Instructions</label>
                 <textarea v-model="newSkillBody" rows="5" class="textarea"></textarea>
               </div>
             </div>
             <div class="row-actions" style="justify-content: flex-end;">
-              <button class="btn-primary" @click="createSkill">Write .scout/skills/SKILL.md</button>
+              <button class="btn-primary" @click="createSkill">Create Skill</button>
             </div>
           </section>
 
@@ -626,7 +1027,7 @@ onMounted(() => {
                   <span class="mono skill-title">{{ sk.name }}</span>
                   <span class="pill">{{ sk.source }}</span>
                 </div>
-                <label class="switch">
+                <label class="switch" :title="agentConfig.disabledSkills.includes(sk.name) ? 'Off. Scout will not use this skill' : 'On'">
                   <input
                     type="checkbox"
                     :checked="!agentConfig.disabledSkills.includes(sk.name)"
@@ -636,7 +1037,7 @@ onMounted(() => {
                 </label>
               </div>
               <p class="desc">{{ sk.description }}</p>
-              <button class="link-btn" @click="inspectSkill(sk.name)">Inspect SKILL.md →</button>
+              <button class="link-btn" @click="inspectSkill(sk.name)">Read the guide →</button>
             </div>
           </div>
 
@@ -646,27 +1047,27 @@ onMounted(() => {
                 <h3 class="mono">{{ previewSkill.name }}</h3>
                 <div class="sub">{{ previewSkill.description }}</div>
               </div>
-              <button class="icon-del" @click="previewSkill = null"><X :size="15" /></button>
+              <button class="icon-del" title="Close" @click="previewSkill = null"><X :size="15" /></button>
             </div>
             <pre class="skill-preview">{{ previewSkill.body }}</pre>
           </section>
         </template>
 
-        <!-- 4. APPEARANCE & EDITOR -->
+        <!-- 4. APPEARANCE -->
         <template v-else-if="section === 'editor'">
           <div class="sec-head">
             <div>
-              <h1>Appearance &amp; Editor</h1>
-              <p>Match Scout IDE to your favorite RedLookup palette and Lua 5.4 formatting workflow.</p>
+              <h1>Appearance</h1>
+              <p>How Scout IDE looks, and how it tidies and inserts code.</p>
             </div>
           </div>
 
           <section class="card">
-            <h3>Theme &amp; Accent</h3>
+            <h3>Look</h3>
             <div class="pref-row">
               <div>
-                <strong>Color Theme</strong>
-                <div class="sub">Full CodeMirror 6 syntax theme switches automatically.</div>
+                <strong>Theme</strong>
+                <div class="sub">Changes the whole app, including code colors.</div>
               </div>
               <div class="seg-inline">
                 <button :class="{ active: prefs.theme === 'dark' }" @click="prefs.theme = 'dark'">Saloon Dark</button>
@@ -676,8 +1077,8 @@ onMounted(() => {
 
             <div class="pref-row">
               <div>
-                <strong>Accent Swatch</strong>
-                <div class="sub">Highlights active tabs, focus rings, and Scout badges.</div>
+                <strong>Accent color</strong>
+                <div class="sub">Used for the active tab, main buttons and highlights.</div>
               </div>
               <div class="swatches">
                 <button
@@ -695,8 +1096,31 @@ onMounted(() => {
 
             <div class="pref-row">
               <div>
-                <strong>Scout Mascot</strong>
-                <div class="sub">Choose how lively Scout appears in the workbench.</div>
+                <strong>Spacing</strong>
+                <div class="sub">Compact fits more on a small screen and hides the sidebar labels.</div>
+              </div>
+              <div class="seg-inline">
+                <button :class="{ active: prefs.density === 'comfortable' }" @click="prefs.density = 'comfortable'">Comfortable</button>
+                <button :class="{ active: prefs.density === 'compact' }" @click="prefs.density = 'compact'">Compact</button>
+              </div>
+            </div>
+
+            <div class="pref-row">
+              <div>
+                <strong>Animations</strong>
+                <div class="sub">Turn these down if movement is distracting.</div>
+              </div>
+              <div class="seg-inline">
+                <button :class="{ active: prefs.motion === 'playful' }" @click="prefs.motion = 'playful'">Playful</button>
+                <button :class="{ active: prefs.motion === 'calm' }" @click="prefs.motion = 'calm'">Calm</button>
+                <button :class="{ active: prefs.motion === 'off' }" @click="prefs.motion = 'off'">Off</button>
+              </div>
+            </div>
+
+            <div class="pref-row">
+              <div>
+                <strong>Scout the mascot</strong>
+                <div class="sub">How much of Scout you see around the app.</div>
               </div>
               <div class="seg-inline">
                 <button :class="{ active: prefs.scoutVisibility === 'lively' }" @click="prefs.scoutVisibility = 'lively'">Lively</button>
@@ -704,23 +1128,29 @@ onMounted(() => {
                 <button :class="{ active: prefs.scoutVisibility === 'hidden' }" @click="prefs.scoutVisibility = 'hidden'">Hidden</button>
               </div>
             </div>
+          </section>
 
+          <section class="card">
+            <h3>Saving</h3>
             <div class="pref-row">
               <div>
-                <strong>Auto-Format on Save (Ctrl+S)</strong>
-                <div class="sub">Automatically format Lua 5.4 &amp; JSON documents whenever you save.</div>
+                <strong>Tidy code when I save</strong>
+                <div class="sub">Formats Lua and JSON each time you press Ctrl+S. You can always format by hand with Shift+Alt+F.</div>
               </div>
               <div class="seg-inline">
-                <button :class="{ active: prefs.formatOnSave }" @click="prefs.formatOnSave = true">Enabled</button>
-                <button :class="{ active: !prefs.formatOnSave }" @click="prefs.formatOnSave = false">Manual (Shift+Alt+F)</button>
+                <button :class="{ active: prefs.formatOnSave }" @click="prefs.formatOnSave = true">On</button>
+                <button :class="{ active: !prefs.formatOnSave }" @click="prefs.formatOnSave = false">Off</button>
               </div>
             </div>
           </section>
 
           <section class="card">
-            <h3>RedLookup Code Generation Preferences</h3>
+            <div>
+              <h3>Code copied from RedLookup</h3>
+              <div class="sub">How natives are written when you insert them from RedLookup.</div>
+            </div>
             <div class="pref-row">
-              <strong>Default Snippet Language</strong>
+              <strong>Language</strong>
               <div class="seg-inline">
                 <button :class="{ active: prefs.snippetLang === 'lua' }" @click="prefs.snippetLang = 'lua'">Lua</button>
                 <button :class="{ active: prefs.snippetLang === 'invoke' }" @click="prefs.snippetLang = 'invoke'">InvokeNative</button>
@@ -729,15 +1159,15 @@ onMounted(() => {
               </div>
             </div>
             <div class="pref-row">
-              <strong>Hash Display Format</strong>
+              <strong>Hash numbers</strong>
               <div class="seg-inline">
-                <button :class="{ active: prefs.hashFormat === 'hex' }" @click="prefs.hashFormat = 'hex'">Hex</button>
+                <button :class="{ active: prefs.hashFormat === 'hex' }" @click="prefs.hashFormat = 'hex'">Hex (0x…)</button>
                 <button :class="{ active: prefs.hashFormat === 'signed' }" @click="prefs.hashFormat = 'signed'">Signed</button>
                 <button :class="{ active: prefs.hashFormat === 'unsigned' }" @click="prefs.hashFormat = 'unsigned'">Unsigned</button>
               </div>
             </div>
             <div class="pref-row">
-              <strong>Native Naming Case</strong>
+              <strong>Native names</strong>
               <div class="seg-inline">
                 <button :class="{ active: prefs.nativeCase === 'pascal' }" @click="prefs.nativeCase = 'pascal'">CreateObject</button>
                 <button :class="{ active: prefs.nativeCase === 'screaming' }" @click="prefs.nativeCase = 'screaming'">CREATE_OBJECT</button>
@@ -751,23 +1181,23 @@ onMounted(() => {
           <div class="sec-head">
             <div>
               <h1>Keyboard Shortcuts</h1>
-              <p>Click any binding to record a custom key combo. Changes apply immediately across Scout IDE.</p>
+              <p>Click a shortcut, then press the keys you want. It takes effect right away.</p>
             </div>
             <button
               class="btn-ghost"
-              @click="resetAllShortcuts(); emit('toast', 'Reset all keyboard shortcuts to defaults')"
+              @click="resetAllShortcuts(); emit('toast', 'All shortcuts are back to their defaults')"
             >
-              <RotateCcw :size="13" /> Reset All Defaults
+              <RotateCcw :size="13" /> Reset All
             </button>
           </div>
 
           <section class="card">
             <div class="card-head">
-              <h3>Customizable Workbench Shortcuts</h3>
+              <h3>Shortcuts you can change</h3>
               <input
                 v-model="shortcutFilter"
                 class="input compact-search"
-                placeholder="Filter commands or keys (e.g. Ctrl+P, Map, Save)…"
+                placeholder="Filter by name or key…"
               />
             </div>
 
@@ -781,10 +1211,10 @@ onMounted(() => {
                   <button
                     class="sc-record-btn"
                     :class="{ recording: recordingAction === sc.id, customized: Boolean(keybindingOverrides[sc.id]) }"
-                    title="Click to record a new shortcut (Esc to cancel)"
+                    title="Click, then press the new keys (Esc to cancel)"
                     @click="startRecordingShortcut(sc.id)"
                   >
-                    {{ recordingAction === sc.id ? 'Press keys… (Esc)' : getShortcutKeys(sc.id) }}
+                    {{ recordingAction === sc.id ? 'Press keys…' : getShortcutKeys(sc.id) }}
                   </button>
                   <button
                     v-if="keybindingOverrides[sc.id]"
@@ -800,7 +1230,10 @@ onMounted(() => {
           </section>
 
           <section class="card">
-            <h3>Editor &amp; Visual NUI Canvas Shortcuts</h3>
+            <div>
+              <h3>Built-in shortcuts</h3>
+              <div class="sub">Standard editing keys. These can't be changed.</div>
+            </div>
             <div class="shortcut-list">
               <div v-for="b in BUILTIN_CANVAS_SHORTCUTS" :key="b.label" class="shortcut-row">
                 <div class="sc-info">
@@ -813,17 +1246,125 @@ onMounted(() => {
           </section>
         </template>
 
-        <!-- 6. REDLOOKUP & HMR -->
-        <template v-else-if="section === 'redlookup'">
+        <!-- 6. LIVE RELOAD -->
+        <template v-else-if="section === 'livereload'">
           <div class="sec-head">
             <div>
-              <h1>RedLookup Engine &amp; 4-Tier HMR</h1>
-              <p>Local SQLite FTS5 index, LuaLS RDR3 native definitions, and zero-relog RedM hot reload.</p>
+              <h1>Live Reload</h1>
+              <p>Save a file and see the change in game right away, without relogging.</p>
             </div>
+            <span class="pill" :class="liveReloadConnected ? 'ok' : 'warn'">
+              {{ liveReloadConnected ? 'Connected' : 'Not connected' }}
+            </span>
           </div>
 
           <section class="card">
-            <h3>Local RedLookup SQLite FTS5 Index</h3>
+            <h3>How to turn it on</h3>
+            <div class="setup-steps">
+              <div class="setup-step" :class="{ done: hmrInstalled || liveReloadConnected }">
+                <span class="step-mark"><Check v-if="hmrInstalled || liveReloadConnected" :size="12" /></span>
+                <div class="step-body">
+                  <strong>Add the helper to your server</strong>
+                  <span>
+                    Scout adds a small resource called <code>scout-hmr</code> to your server folder. It restarts your
+                    resource for you and cleans up leftover prompts, blips and menus.
+                  </span>
+                </div>
+                <button
+                  :class="hmrInstalled || liveReloadConnected ? 'btn-ghost' : 'btn-primary'"
+                  :disabled="!workspaceRoot"
+                  :title="workspaceRoot ? '' : 'Open your server folder first'"
+                  @click="emit('install-hmr')"
+                >
+                  <Zap :size="13" /> {{ hmrInstalled || liveReloadConnected ? 'Add Again' : 'Add to My Server' }}
+                </button>
+              </div>
+              <div class="setup-step" :class="{ done: liveReloadConnected }">
+                <span class="step-mark"><Check v-if="liveReloadConnected" :size="12" /></span>
+                <div class="step-body">
+                  <strong>Start your server</strong>
+                  <span>
+                    Use Start server in the Server Console panel at the bottom, or start it the way you normally do.
+                    This turns green once the helper checks in.
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div v-if="!workspaceRoot" class="empty-note">
+              Open your server folder first.
+              <button class="link-btn" @click="emit('open-folder')">Open Folder</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="pref-row">
+              <div>
+                <strong>Reload when I save</strong>
+                <div class="sub">Every Ctrl+S on a Lua file reloads that resource in game. Same switch as the Live pill in the title bar.</div>
+              </div>
+              <div class="seg-inline">
+                <button :class="{ active: autoHmrOnSave }" @click="emit('toggle-auto-hmr', true)">On</button>
+                <button :class="{ active: !autoHmrOnSave }" @click="emit('toggle-auto-hmr', false)">Off</button>
+              </div>
+            </div>
+          </section>
+        </template>
+
+        <!-- 7. REDLOOKUP DATA -->
+        <template v-else-if="section === 'updates'">
+          <div class="sec-head">
+            <div>
+              <h1>Updates</h1>
+              <p>Scout IDE keeps itself up to date. You choose when it restarts.</p>
+            </div>
+            <span v-if="appUpdate.currentVersion" class="pill">Version {{ appUpdate.currentVersion }}</span>
+          </div>
+
+          <section class="card" :class="{ highlighted: appUpdate.status === 'available' || appUpdate.status === 'ready' }">
+            <div class="card-head">
+              <div>
+                <h3>{{ updateHeadline }}</h3>
+                <div v-if="updateLastChecked" class="sub">{{ updateLastChecked }}</div>
+              </div>
+              <button v-if="appUpdate.status === 'available'" class="btn-primary" @click="downloadAppUpdate">
+                <Download :size="13" /> Update
+              </button>
+              <button v-else-if="appUpdate.status === 'ready'" class="btn-primary" @click="installAppUpdate">
+                <RefreshCw :size="13" /> Restart now
+              </button>
+              <button v-else class="btn-ghost" :disabled="updateBusy" @click="checkForAppUpdate()">
+                <RefreshCw :size="13" /> Check for updates
+              </button>
+            </div>
+            <div v-if="appUpdate.status === 'downloading'" class="install-bar" :class="{ busy: !appUpdate.total }">
+              <span
+                :style="{ width: appUpdate.total ? `${Math.round((appUpdate.received / appUpdate.total) * 100)}%` : '100%' }"
+              ></span>
+            </div>
+            <template v-if="appUpdate.notes && (appUpdate.status === 'available' || appUpdate.status === 'ready')">
+              <h3>What's new in {{ appUpdate.version }}</h3>
+              <p class="desc update-notes">{{ appUpdate.notes }}</p>
+            </template>
+            <p class="desc">
+              Updates come from Scout IDE's official releases and are checked against the publisher's signature before
+              they install. Your files, settings and models are not touched.
+            </p>
+          </section>
+        </template>
+
+        <template v-else-if="section === 'redlookup'">
+          <div class="sec-head">
+            <div>
+              <h1>RedLookup Data</h1>
+              <p>The offline reference Scout searches for natives, objects, peds and controls.</p>
+            </div>
+            <span class="pill" :class="lookupTotal > 0 ? 'ok' : 'warn'">
+              {{ lookupTotal > 0 ? `${lookupTotal.toLocaleString()} entries` : 'Not loaded' }}
+            </span>
+          </div>
+
+          <section class="card">
+            <h3>What's loaded</h3>
             <div v-if="stats" class="stats-grid">
               <div class="stat-tile"><span class="mono big">{{ stats.total.toLocaleString() }}</span><span class="muted">Total</span></div>
               <div class="stat-tile"><span class="mono big">{{ stats.natives.toLocaleString() }}</span><span class="muted">Natives</span></div>
@@ -832,18 +1373,16 @@ onMounted(() => {
               <div class="stat-tile"><span class="mono big">{{ stats.controls.toLocaleString() }}</span><span class="muted">Controls</span></div>
               <div class="stat-tile"><span class="mono big">{{ stats.blips.toLocaleString() }}</span><span class="muted">Blips</span></div>
             </div>
+            <div v-else class="empty-note">Nothing loaded yet. Point Scout at the data folder below, then press Reload Data.</div>
             <div class="field">
-              <label>RedLookup JSON Data Directory</label>
-              <input v-model="customDataDir" class="input" placeholder="Path to redlookup/public/data" />
+              <label>Data folder</label>
+              <input v-model="customDataDir" class="input" placeholder="Folder that holds the RedLookup data files" />
+              <div class="sub">Where Scout loads its reference from. Change it only if you keep your own copy of the data.</div>
             </div>
             <div class="row-actions">
-              <button class="btn-ghost" :disabled="syncing" @click="resyncDb">
+              <button class="btn-ghost" :disabled="syncing || !customDataDir.trim()" @click="resyncDb">
                 <RefreshCw :size="13" :class="{ spin: syncing }" />
-                {{ syncing ? 'Indexing…' : 'Sync RedLookup Data' }}
-              </button>
-              <button class="btn-primary" :disabled="generatingStubs" @click="generateStubs">
-                <Sparkles :size="13" />
-                {{ generatingStubs ? 'Writing…' : 'Generate LuaLS RDR3 Stubs' }}
+                {{ syncing ? 'Loading…' : 'Reload Data' }}
               </button>
             </div>
           </section>
@@ -851,33 +1390,16 @@ onMounted(() => {
           <section class="card">
             <div class="card-head">
               <div>
-                <h3>Zero-Relog RedM HMR Companion</h3>
-                <div class="sub">Auto-cleans prompts/blips/entities/NUI focus and replays character sessions on every save.</div>
+                <h3>Autocomplete for natives</h3>
+                <div class="sub">
+                  Writes a definitions file to <code>.scout/rdr3_natives.lua</code> in your project, so the Lua
+                  extension in VS Code and other editors can autocomplete RedM natives too.
+                </div>
               </div>
-              <button class="btn-primary" @click="emit('install-hmr')">
-                <Zap :size="13" /> Install scout-hmr
+              <button class="btn-ghost" :disabled="generatingStubs || !workspaceRoot" @click="generateStubs">
+                <FileText :size="13" />
+                {{ generatingStubs ? 'Writing…' : 'Create Definitions File' }}
               </button>
-            </div>
-            <div class="pref-row">
-              <strong>Auto-HMR on Lua Save (Ctrl+S)</strong>
-              <div class="seg-inline">
-                <button :class="{ active: autoHmrOnSave }" @click="emit('toggle-auto-hmr', true)">Enabled</button>
-                <button :class="{ active: !autoHmrOnSave }" @click="emit('toggle-auto-hmr', false)">Paused</button>
-              </div>
-            </div>
-          </section>
-
-          <section class="card">
-            <h3>Keyboard Shortcuts</h3>
-            <div class="kbd-grid">
-              <div><span>Search RedLookup (29,967 entries)</span><kbd>Ctrl+K</kbd></div>
-              <div><span>Command Palette</span><kbd>Ctrl+Shift+P</kbd></div>
-              <div><span>Quick Open File</span><kbd>Ctrl+P</kbd></div>
-              <div><span>Open Settings Tab</span><kbd>Ctrl+,</kbd></div>
-              <div><span>Format Document</span><kbd>Shift+Alt+F</kbd></div>
-              <div><span>Simulate Lua 5.4 in Cfx VM</span><kbd>F5</kbd></div>
-              <div><span>Scout 1.0 Inline Ghost Text</span><kbd>Alt+\</kbd></div>
-              <div><span>Workspace Text Search</span><kbd>Ctrl+Shift+F</kbd></div>
             </div>
           </section>
         </template>
@@ -914,10 +1436,6 @@ onMounted(() => {
   font-size: 15px;
   letter-spacing: 0.02em;
 }
-.nav-sub {
-  font-size: 11px;
-  color: var(--muted);
-}
 .nav-list {
   display: flex;
   flex-direction: column;
@@ -945,6 +1463,15 @@ onMounted(() => {
   color: var(--acc);
   font-weight: 600;
 }
+.nav-group {
+  margin: 12px 10px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.nav-count.ok { background: var(--ok-bg); color: var(--ok); }
 .nav-count {
   margin-left: auto;
   font-family: var(--mono);
@@ -1037,6 +1564,121 @@ onMounted(() => {
   box-shadow: 0 0 8px var(--ok);
 }
 
+.update-notes { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
+.install-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--acc-border, var(--line2));
+  background: var(--acc-soft);
+}
+.install-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.install-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line2);
+  overflow: hidden;
+}
+.install-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--acc);
+  transition: width 0.2s linear;
+}
+.install-bar.busy span { animation: install-pulse 1.1s ease-in-out infinite; }
+@keyframes install-pulse {
+  50% { opacity: 0.45; }
+}
+.install-hint { font-size: 11.5px; color: var(--muted); }
+.install-error {
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--warn-line);
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.model-note {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.model-note.warn { color: var(--warn); }
+.model-note code { font-family: var(--mono); font-size: 11.5px; }
+.model-note .link-btn { margin-left: 4px; }
+
+/* Setup overview: one row per thing Scout connects to */
+.setup-list { padding: 4px 18px; }
+.setup-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.setup-item:first-child { border-top: none; }
+.setup-item .step-mark {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--faint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-acc);
+}
+.setup-item.done .step-mark { background: var(--ok); border-color: var(--ok); }
+.setup-icon { flex-shrink: 0; color: var(--text2); }
+.setup-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.setup-text strong { font-size: 13px; font-weight: 600; }
+.setup-text span { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.setup-item button { flex-shrink: 0; min-width: 92px; justify-content: center; }
+.setup-step .step-body { flex: 1; }
+.setup-step > button { flex-shrink: 0; align-self: center; }
+.empty-note .link-btn { margin-left: 6px; }
+
+/* Not installed yet: a short checklist of what is missing, instead of a Start button that can only fail */
+.setup-steps { display: flex; flex-direction: column; gap: 8px; }
+.setup-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--code);
+}
+.setup-step > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.setup-step strong { font-size: 12.5px; }
+.setup-step span { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.setup-step code { font-family: var(--mono); font-size: 11.5px; color: var(--text2); }
+.setup-step .step-mark {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  border: 1.5px solid var(--faint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-acc);
+}
+.setup-step.done .step-mark { background: var(--ok); border-color: var(--ok); }
+.setup-step.done strong { color: var(--muted); }
+
 .tier-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -1067,7 +1709,6 @@ onMounted(() => {
 
 .meta-strip,
 .provider-grid,
-.preset-row,
 .row-actions,
 .swatches {
   display: flex;
@@ -1091,6 +1732,9 @@ onMounted(() => {
 .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-line); }
 
 .prov-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 6px 11px;
   border-radius: 8px;
   background: var(--subtle);
@@ -1099,6 +1743,7 @@ onMounted(() => {
   font-size: 12px;
   cursor: pointer;
 }
+.prov-check { color: var(--ok); }
 .prov-chip.active {
   background: var(--acc-soft);
   border-color: var(--acc);
@@ -1157,22 +1802,6 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
 }
-.mini-chip {
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: var(--subtle);
-  border: 1px solid var(--line2);
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  cursor: pointer;
-}
-.mini-chip.active {
-  background: var(--acc-soft);
-  border-color: var(--acc-border);
-  color: var(--acc);
-}
-
 .seg-inline {
   display: inline-flex;
   gap: 3px;
@@ -1211,6 +1840,11 @@ onMounted(() => {
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+}
+.btn-primary:disabled,
+.btn-ghost:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .btn-primary {
   background: var(--acc);

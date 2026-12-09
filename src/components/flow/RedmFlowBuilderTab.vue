@@ -6,7 +6,7 @@ import {
   Plus,
   Trash2,
   Zap,
-  ShieldCheck,
+  Layers,
   Send,
   FileCode2,
   Sparkles,
@@ -26,6 +26,7 @@ import {
   Redo2,
   ChevronRight,
 } from 'lucide-vue-next';
+import { ctxShort, ctxTitle } from '@/composables/useContextBadge';
 import {
   compileFlowToLua,
   compileServerDbLua,
@@ -45,6 +46,8 @@ import {
 
 const props = defineProps<{
   resourceName: string;
+  /** Inside Resource Studio, whose header already has the view switch, framework, code view and save. */
+  embedded?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -621,8 +624,8 @@ onBeforeUnmount(() => {
 <template>
   <div class="flow-studio">
     <!-- Clean Single-Row Studio Top Bar -->
-    <header class="flow-bar">
-      <div class="seg">
+    <header v-if="!embedded || flowStudioState.activeView === 'flow'" class="flow-bar">
+      <div v-if="!embedded" class="seg">
         <button :class="{ active: flowStudioState.activeView === 'flow' }" @click="flowStudioState.activeView = 'flow'">
           <Workflow :size="14" /> Flow Canvas
         </button>
@@ -646,6 +649,7 @@ onBeforeUnmount(() => {
         <Sparkles :size="13" /> Templates
       </button>
 
+      <template v-if="!embedded">
       <div class="bar-div"></div>
 
       <div class="driver-pickers">
@@ -685,11 +689,12 @@ onBeforeUnmount(() => {
         <Sparkles :size="13" /> Wire Manifest
       </button>
       <button v-if="flowStudioState.activeView === 'flow'" class="btn-primary" @click="exportClientServerFlow">
-        <Cpu :size="14" /> Generate Lua
+        <Code2 :size="14" /> Generate Lua
       </button>
       <button v-else class="btn-primary" @click="exportServerDb">
         <FileCode2 :size="14" /> Export SQL + DB
       </button>
+      </template>
     </header>
 
     <!-- Main Studio Stage + Optional Full-Width Bottom Code Drawer -->
@@ -771,12 +776,12 @@ onBeforeUnmount(() => {
             <div class="fn-head">
               <span class="fn-ico-box" :class="`bg-${node.category}`">
                 <Zap v-if="node.category === 'trigger'" :size="14" />
-                <ShieldCheck v-else-if="node.category === 'framework'" :size="14" />
+                <Layers v-else-if="node.category === 'framework'" :size="14" />
                 <Database v-else-if="node.category === 'database'" :size="14" />
                 <Send v-else :size="14" />
               </span>
               <span class="fn-title">{{ node.title }}</span>
-              <span class="ctx-badge" :class="`ctx-${node.side}`">{{ node.side.slice(0, 3) }}</span>
+              <span class="ctx-badge" :class="`ctx-${node.side}`" :title="ctxTitle(node.side)">{{ ctxShort(node.side) }}</span>
             </div>
 
             <div class="fn-sub">{{ node.subtitle }}</div>
@@ -860,7 +865,7 @@ onBeforeUnmount(() => {
               >
                 <span class="fn-ico-box" :class="`bg-${item.category}`">
                   <Zap v-if="item.category === 'trigger'" :size="14" />
-                  <ShieldCheck v-else-if="item.category === 'framework'" :size="14" />
+                  <Layers v-else-if="item.category === 'framework'" :size="14" />
                   <Database v-else-if="item.category === 'database'" :size="14" />
                   <Send v-else :size="14" />
                 </span>
@@ -891,7 +896,7 @@ onBeforeUnmount(() => {
           <div class="fi-head">
             <span class="fn-ico-box" :class="`bg-${selectedNode.category}`">
               <Zap v-if="selectedNode.category === 'trigger'" :size="14" />
-              <ShieldCheck v-else-if="selectedNode.category === 'framework'" :size="14" />
+              <Layers v-else-if="selectedNode.category === 'framework'" :size="14" />
               <Database v-else-if="selectedNode.category === 'database'" :size="14" />
               <Send v-else :size="14" />
             </span>

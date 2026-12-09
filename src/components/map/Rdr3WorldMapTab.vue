@@ -55,6 +55,8 @@ const props = defineProps<{
   activeFilePath?: string | null;
   activeFileContent?: string | null;
   activeFileName?: string | null;
+  /** Inside Resource Studio, whose header already has the code view. */
+  embedded?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -881,10 +883,11 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <button class="tool-btn" title="Import & link all vector3/PolyZone/BoxZone/CircleZone from active Lua file" @click="importFromActiveLua">
-          <FileSearch :size="14" /> Sync Active Lua
+        <button class="tool-btn" title="Bring in every coordinate and zone from the Lua file you have open, and keep them linked" @click="importFromActiveLua">
+          <FileSearch :size="14" /> Import from Open File
         </button>
         <button
+          v-if="!embedded"
           class="tool-btn"
           :class="{ active: codeDrawerOpen }"
           title="Toggle full-width Live Lua Export Drawer"

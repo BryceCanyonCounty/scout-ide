@@ -1,8 +1,11 @@
-use anyhow::{Context, Result};
+pub mod install;
+
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +34,8 @@ pub struct SlmManager {
     proc: Arc<Mutex<Option<Child>>>,
     mode: Arc<Mutex<String>>,
     custom_model_path: Arc<Mutex<Option<PathBuf>>>,
+    installing: AtomicBool,
+    install_cancel: AtomicBool,
 }
 
 impl SlmManager {
@@ -39,7 +44,33 @@ impl SlmManager {
             proc: Arc::new(Mutex::new(None)),
             mode: Arc::new(Mutex::new("standby".into())),
             custom_model_path: Arc::new(Mutex::new(None)),
+            installing: AtomicBool::new(false),
+            install_cancel: AtomicBool::new(false),
         }
+    }
+
+    /// Download whichever of the runtime and the model file is missing. One install at a
+    /// time; `cancel_install` stops it and keeps the partial download for next time.
+    pub fn install_missing(&self, on_progress: &dyn Fn(install::InstallProgress)) -> Result<SlmStatus> {
+        if self.installing.swap(true, Ordering::SeqCst) {
+            bail!("An install is already running.");
+        }
+        self.install_cancel.store(false, Ordering::SeqCst);
+        let result = (|| -> Result<()> {
+            if self.find_llama_server().is_none() {
+                install::install_runtime(&self.install_cancel, on_progress)?;
+            }
+            if self.find_model_path().is_none() && !install::SCOUT_MODEL_REPO.is_empty() {
+                install::install_model(&self.install_cancel, on_progress)?;
+            }
+            Ok(())
+        })();
+        self.installing.store(false, Ordering::SeqCst);
+        result.map(|_| self.status())
+    }
+
+    pub fn cancel_install(&self) {
+        self.install_cancel.store(true, Ordering::SeqCst);
     }
 
     pub fn detect_rdr2_or_redm_running() -> bool {
@@ -173,10 +204,10 @@ impl SlmManager {
 
         let model = self
             .find_model_path()
-            .context("Built-in Scout 1.0 model not found yet. Finish training or place `scout-1-q4_k_m.gguf` in `%LOCALAPPDATA%\\scout-ide\\models\\`.")?;
+            .context("The built-in model is not installed yet. Open Settings, then Models, and press Install.")?;
         let bin = self
             .find_llama_server()
-            .context("`llama-server.exe` sidecar not found in `%LOCALAPPDATA%\\scout-ide\\bin\\` or `src-tauri/binaries/`.")?;
+            .context("The runtime for the built-in model is not installed yet. Open Settings, then Models, and press Install.")?;
 
         let rdr2 = Self::detect_rdr2_or_redm_running();
         // RDR2.exe / RedM.exe GPU Guard: offload to CPU threads while game is running to prevent VRAM OOM!
