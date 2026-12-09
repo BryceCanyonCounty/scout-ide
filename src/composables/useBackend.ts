@@ -1,5 +1,28 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
+
+/** Friendly error raised whenever a desktop-only command is used outside the Scout IDE desktop app. */
+export class DesktopOnlyError extends Error {
+  constructor(cmd: string) {
+    super(`This action needs the Scout IDE desktop app (${cmd}).`);
+    this.name = 'DesktopOnlyError';
+  }
+}
+
+function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new DesktopOnlyError(cmd));
+  }
+  return tauriInvoke<T>(cmd, args);
+}
+
+/** Human-friendly message for any thrown value (never shows raw TypeErrors to users). */
+export function friendlyError(err: unknown): string {
+  if (err instanceof DesktopOnlyError) return err.message;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/reading 'invoke'|__TAURI|ipc/i.test(msg)) return 'This action needs the Scout IDE desktop app.';
+  return msg.replace(/^Error:\s*/, '');
+}
 
 export interface RedLookupEntry {
   id: number;

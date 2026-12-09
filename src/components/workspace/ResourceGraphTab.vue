@@ -540,7 +540,13 @@ function openManifest(res: ResourceInfo) {
   cursor: pointer;
 }
 .ri-btn.primary { background: var(--accent); border-color: var(--accent); color: #140f0f; }
-.ri-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.ri-btn:disabled {
+  opacity: 1;
+  cursor: not-allowed;
+  background: var(--chip);
+  border-color: var(--line);
+  color: var(--muted);
+}
 .ri-sec h4 {
   margin: 0 0 6px;
   font-size: 11px;

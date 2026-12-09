@@ -48,8 +48,10 @@ import {
   Network,
   Package,
   ShieldCheck,
+  LayoutGrid,
 } from 'lucide-vue-next';
 import Scout, { type ScoutMood } from '@/components/scout/Scout.vue';
+import WindowControls from '@/components/layout/WindowControls.vue';
 import CodeMirrorEditor from '@/components/editor/CodeMirrorEditor.vue';
 import RedLookupPalette from '@/components/redlookup/RedLookupPalette.vue';
 import RedLookupInspector from '@/components/redlookup/RedLookupInspector.vue';
@@ -67,6 +69,21 @@ import InlineAiEditBar from '@/components/editor/InlineAiEditBar.vue';
 import VisualManifestEditor from '@/components/editor/VisualManifestEditor.vue';
 import ResourceGraphTab from '@/components/workspace/ResourceGraphTab.vue';
 import ResourceAssemblerTab from '@/components/studio/ResourceAssemblerTab.vue';
+import ResourceStudioShell, { type StudioViewMode } from '@/components/studio/ResourceStudioShell.vue';
+import {
+  buildScoutPartPrompt,
+  resourceName,
+  resourcePath,
+  resourceIsExisting,
+  bindExistingResource,
+  resetStudioParts,
+  plannedResourceWrites,
+  scoutManifestPatch,
+  markResourceSaved,
+  type ResourcePartId,
+} from '@/composables/useResourceProject';
+import { type MapFeature } from '@/components/map/mapStudioModel';
+import { flowStudioState } from '@/components/flow/flowModel';
 import GitReleaseTab from '@/components/release/GitReleaseTab.vue';
 import Rdr3WorldMapTab from '@/components/map/Rdr3WorldMapTab.vue';
 import {
@@ -83,6 +100,8 @@ import frameworkPacks from '../packages/framework-packs/redm-frameworks.json';
 import {
   backend,
   isTauriRuntime,
+  friendlyError,
+  type ResourceInfo,
   type CheckpointDiff,
   type CheckpointSummary,
   type DetectedServerPath,
@@ -101,7 +120,7 @@ import {
 } from '@/composables/useBackend';
 import { initPreferencesSync, prefs } from '@/composables/usePreferences';
 
-type TabKind = 'code' | 'image' | 'nui-preview' | 'map' | 'flow' | 'graph' | 'assembler' | 'git' | 'launcher' | 'settings';
+type TabKind = 'code' | 'image' | 'nui-preview' | 'map' | 'flow' | 'graph' | 'assembler' | 'git' | 'studio' | 'launcher' | 'settings';
 
 interface OpenTab {
   id: string;
@@ -235,6 +254,7 @@ function applyStudioFocus(kind: TabKind | undefined) {
     kind === 'graph' ||
     kind === 'assembler' ||
     kind === 'git' ||
+    kind === 'studio' ||
     kind === 'settings';
   if (isFullStudio) {
     if (!savedPanelsBeforeStudio) {
@@ -246,7 +266,7 @@ function applyStudioFocus(kind: TabKind | undefined) {
     }
     leftSidebarOpen.value = false;
     rightDockOpen.value = false;
-    if (kind === 'flow' || kind === 'map' || kind === 'nui-preview' || kind === 'graph' || kind === 'assembler' || kind === 'git') {
+    if (kind === 'flow' || kind === 'map' || kind === 'nui-preview' || kind === 'graph' || kind === 'assembler' || kind === 'git' || kind === 'studio') {
       bottomPanelOpen.value = false;
     }
   } else if (savedPanelsBeforeStudio) {
@@ -317,15 +337,28 @@ const isZenMode = computed(() => !leftSidebarOpen.value && !bottomPanelOpen.valu
 
 function toggleZenMode() {
   if (isZenMode.value) {
-    leftSidebarOpen.value = true;
-    bottomPanelOpen.value = true;
-    rightDockOpen.value = true;
+    const prev = panelsBeforeZen ?? { left: true, bottom: true, right: true };
+    leftSidebarOpen.value = prev.left;
+    bottomPanelOpen.value = prev.bottom;
+    rightDockOpen.value = prev.right;
+    if (!prev.left && !prev.bottom && !prev.right) {
+      leftSidebarOpen.value = true;
+      bottomPanelOpen.value = true;
+      rightDockOpen.value = true;
+    }
+    panelsBeforeZen = null;
   } else {
+    panelsBeforeZen = {
+      left: leftSidebarOpen.value,
+      bottom: bottomPanelOpen.value,
+      right: rightDockOpen.value,
+    };
     leftSidebarOpen.value = false;
     bottomPanelOpen.value = false;
     rightDockOpen.value = false;
   }
 }
+let panelsBeforeZen: { left: boolean; bottom: boolean; right: boolean } | null = null;
 
 const isActiveManifest = computed(() => {
   const n = activeTab.value?.name.toLowerCase() ?? '';
@@ -571,6 +604,7 @@ watch(activeTabId, () => {
   codeViewMode.value = 'editor';
   checkpointDiff.value = null;
   outlineOpen.value = false;
+  cursorPos.value = { line: 1, col: 1, selectedLines: 0, selectedChars: 0, selectedText: '' };
   if (activeTab.value?.kind === 'code') {
     lastActiveCodeTab.value = activeTab.value;
   }
@@ -658,7 +692,12 @@ const liveNuiHtml = computed(() => {
 
 let toastTimer: number | null = null;
 function showToast(msg: string) {
-  toastMsg.value = msg;
+  // Never surface raw exception prefixes / IPC internals to users
+  let clean = String(msg)
+    .replace(/^(DesktopOnlyError|TypeError|Error):\s*/i, '')
+    .replace(/Revert failed:\s*(DesktopOnlyError|Error):\s*/i, 'Revert failed: ');
+  if (/reading 'invoke'|__TAURI_INTERNALS__/i.test(clean)) clean = 'This action needs the Scout IDE desktop app.';
+  toastMsg.value = clean;
   copiedPulse.value = true;
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
@@ -763,8 +802,16 @@ async function openWorkspace(rootPath: string) {
 }
 
 async function pickWorkspace() {
-  const picked = await backend.pickFolderDialog();
-  if (picked) await openWorkspace(picked);
+  if (!isTauriRuntime()) {
+    showToast('Opening folders needs the Scout IDE desktop app');
+    return;
+  }
+  try {
+    const picked = await backend.pickFolderDialog();
+    if (picked) await openWorkspace(picked);
+  } catch (err) {
+    showToast(friendlyError(err));
+  }
 }
 
 async function openFileByPath(filePath: string, jumpLine?: number) {
@@ -1099,7 +1146,144 @@ function openUntitledLuaTab() {
   activeTabId.value = id;
 }
 
+// ---------- Unified Resource Studio (Visual · AI · Code are three views of ONE resource) ----------
+const studioPart = ref<ResourcePartId>('overview');
+const studioView = ref<StudioViewMode>('visual');
+
+watch(studioPart, (p) => {
+  if (p === 'logic') flowStudioState.activeView = 'flow';
+  else if (p === 'database') flowStudioState.activeView = 'sql';
+});
+
+function openStudio(part?: ResourcePartId) {
+  if (part) studioPart.value = part;
+  // Auto-bind to the resource that owns the file you were just editing (the most intuitive default)
+  if (!resourcePath.value && lastActiveCodeTab.value && analysis.value?.resources.length) {
+    const fp = lastActiveCodeTab.value.path;
+    const owner = analysis.value.resources
+      .filter((r) => fp.startsWith(r.path))
+      .sort((a, b) => b.path.length - a.path.length)[0];
+    if (owner) void bindStudioResource(owner, true);
+  }
+  if (studioPart.value === 'logic') flowStudioState.activeView = 'flow';
+  if (studioPart.value === 'database') flowStudioState.activeView = 'sql';
+  const existing = tabs.value.find((t) => t.kind === 'studio');
+  if (existing) {
+    activeTabId.value = existing.id;
+    return;
+  }
+  const id = '__resource_studio__';
+  tabs.value.push({
+    id,
+    kind: 'studio',
+    path: id,
+    name: resourceName.value || 'Resource Studio',
+    content: '',
+    savedContent: '',
+    context: 'shared',
+  });
+  activeTabId.value = id;
+}
+
+// Keep the studio tab titled with the resource you're actually editing
+watch(resourceName, (n) => {
+  const t = tabs.value.find((x) => x.kind === 'studio');
+  if (t) t.name = n || 'Resource Studio';
+});
+
+const studioSaving = ref(false);
+
+async function bindStudioResource(r: ResourceInfo, silent = false) {
+  bindExistingResource({ name: r.name, path: r.path, dependencies: r.dependencies });
+  resetStudioParts();
+  // Pull this resource's real blips & zones into the map part — the visual studio edits the same thing as the code
+  let imported: MapFeature[] = [];
+  if (workspaceRoot.value) {
+    try {
+      const files = await backend.listWorkspaceFiles(workspaceRoot.value, 4000);
+      const luaFiles = files
+        .filter((f) => f.path.startsWith(r.path) && f.name.toLowerCase().endsWith('.lua') && f.name.toLowerCase() !== 'fxmanifest.lua')
+        .slice(0, 30);
+      for (const f of luaFiles) {
+        try {
+          const src = await backend.readFile(f.path);
+          imported = imported.concat(parseSpatialFeaturesFromLua(src, f.path, f.name));
+        } catch {
+          // skip unreadable files
+        }
+      }
+    } catch {
+      // ignore listing failures
+    }
+  }
+  mapFeatures.value = imported;
+  if (!silent || imported.length) {
+    showToast(
+      imported.length
+        ? `Editing ${r.name} — loaded ${imported.length} blips/zones from its code`
+        : `Editing ${r.name} — start building its parts`
+    );
+  }
+}
+
+async function saveStudioResource() {
+  if (!workspaceRoot.value) {
+    showToast('Open a workspace folder first — that’s where your resource gets saved');
+    return;
+  }
+  const sep = workspaceRoot.value.includes('\\') ? '\\' : '/';
+  const base = resourcePath.value ?? `${workspaceRoot.value}${sep}${resourceName.value}`;
+  if (!resourcePath.value) {
+    const clash = analysis.value?.resources.find((r) => r.path === base || r.name === resourceName.value);
+    if (clash) {
+      showToast(`A resource named ${resourceName.value} already exists — pick it from the resource menu to edit it`);
+      return;
+    }
+  }
+  studioSaving.value = true;
+  try {
+    const writes = plannedResourceWrites(base, sep);
+    for (const w of writes) await backend.saveFile(w.path, w.content);
+    if (resourceIsExisting.value) {
+      const manifestPath = `${base}${sep}fxmanifest.lua`;
+      try {
+        const existing = await backend.readFile(manifestPath);
+        const patched = scoutManifestPatch(existing);
+        if (patched) await backend.saveFile(manifestPath, patched);
+      } catch {
+        // resource without readable manifest — generated parts are still written
+      }
+    }
+    markResourceSaved(base);
+    await refreshWorkspace();
+    showToast(
+      resourceIsExisting.value
+        ? `Saved ${writes.length} generated files into ${resourceName.value}/scout/ — your own files were not touched`
+        : `Created ${resourceName.value} with ${writes.length} files in your workspace`
+    );
+  } catch (err) {
+    showToast(`Save failed: ${friendlyError(err)}`);
+  } finally {
+    studioSaving.value = false;
+  }
+}
+
+function askScoutAboutPart(part: ResourcePartId) {
+  pendingAgentPrompt.value = buildScoutPartPrompt(part);
+  rightTab.value = 'agent';
+  rightDockOpen.value = true;
+}
+
+function openStudioFiles(files: Array<{ path: string; name: string; content: string; context: string }>) {
+  for (const f of files) openGeneratedFileTab(f);
+  showToast(`Opened ${files.length} compiled files — hand-edit away!`);
+}
+
 function openNuiPreviewTab() {
+  openStudio('interface');
+}
+
+function legacyOpenNuiPreviewTab() {
   const existing = tabs.value.find((t) => t.kind === 'nui-preview');
   if (existing) {
     activeTabId.value = existing.id;
@@ -1232,6 +1416,10 @@ dependencies {
 }
 
 function openWorldMapTab() {
+  openStudio('map');
+}
+
+function legacyOpenWorldMapTab() {
   const existing = tabs.value.find((t) => t.kind === 'map');
   if (existing) {
     activeTabId.value = existing.id;
@@ -1251,6 +1439,10 @@ function openWorldMapTab() {
 }
 
 function openFlowStudioTab() {
+  openStudio('logic');
+}
+
+function legacyOpenFlowStudioTab() {
   const existing = tabs.value.find((t) => t.kind === 'flow');
   if (existing) {
     activeTabId.value = existing.id;
@@ -1515,6 +1707,10 @@ function openGitReleaseTab() {
 }
 
 function openResourceAssemblerTab() {
+  openStudio('overview');
+}
+
+function legacyOpenResourceAssemblerTab() {
   const existing = tabs.value.find((t) => t.kind === 'assembler');
   if (existing) {
     activeTabId.value = existing.id;
@@ -1603,7 +1799,22 @@ async function handleGoToDefinition(payload: { token: string; lineText: string }
     return;
   }
 
-  // 3. Same-file Lua function definition
+  // 3. Same-file local variable / constant definition
+  if (activeTab.value?.kind === 'code') {
+    const ident = token.split(':').pop() || token;
+    const esc = ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const localRe = new RegExp(`^\\s*local\\s+(?:[A-Za-z0-9_]+\\s*,\\s*)*${esc}\\b`);
+    const assignRe = new RegExp(`^\\s*${esc}\\s*=`);
+    const lines = activeTab.value.content.split('\n');
+    const idx = lines.findIndex((ln) => localRe.test(ln) || assignRe.test(ln));
+    if (idx >= 0) {
+      editorRef.value?.jumpToLine(idx + 1);
+      showToast(`Jumped to definition of ${ident} (Ln ${idx + 1})`);
+      return;
+    }
+  }
+
+  // 3b. Same-file Lua function definition
   if (activeTab.value?.kind === 'code') {
     const cleanIdent = token.split(':').pop() || token;
     const fnRe = new RegExp(`\\bfunction\\s+(?:[A-Za-z0-9_.:]*[:.])?${cleanIdent.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
@@ -1754,11 +1965,20 @@ async function sendFxCmd() {
   const cmd = fxCmdInput.value.trim();
   if (!cmd) return;
   fxCmdInput.value = '';
+  hmrLogs.value = [
+    ...hmrLogs.value,
+    { timestamp: new Date().toLocaleTimeString(), level: 'info', source: 'you', message: `> ${cmd}` } as HmrLogLine,
+  ];
   try {
     await backend.sendFxServerCmd(cmd);
     await pollHmrState();
   } catch (err) {
-    showToast(String(err));
+    const msg = friendlyError(err);
+    hmrLogs.value = [
+      ...hmrLogs.value,
+      { timestamp: new Date().toLocaleTimeString(), level: 'warn', source: 'scout', message: msg } as HmrLogLine,
+    ];
+    showToast(msg);
   }
 }
 
@@ -1928,11 +2148,12 @@ function startResize(pane: 'left' | 'right' | 'bottom', ev: PointerEvent) {
 }
 
 function insertSnippet(snippet: string) {
+  const text = snippet.endsWith('\n') ? snippet : `${snippet}\n`;
   if (activeTab.value?.kind !== 'code') {
     openUntitledLuaTab();
-    window.setTimeout(() => editorRef.value?.insertAtCursor(snippet), 40);
+    window.setTimeout(() => editorRef.value?.insertAtCursor(text), 40);
   } else {
-    editorRef.value?.insertAtCursor(snippet);
+    editorRef.value?.insertAtCursor(text);
   }
   showToast('Inserted snippet at cursor');
 }
@@ -2128,7 +2349,12 @@ function onGlobalKeydown(ev: KeyboardEvent) {
 
 function onGlobalClick() {
   if (outlineOpen.value) outlineOpen.value = false;
+  if (wsMenuOpen.value) wsMenuOpen.value = false;
 }
+
+const wsMenuOpen = ref(false);
+const booting = ref(true);
+const bootMessage = ref('Waking up Scout…');
 
 let hmrPollInterval: number | null = null;
 let unlistenRedlookup: UnlistenFn | null = null;
@@ -2203,14 +2429,19 @@ onMounted(async () => {
       // ignore on non-Tauri runtimes
     }
   }
+  const bootStart = performance.now();
+  bootMessage.value = 'Loading RedLookup index…';
   const [st, servers] = await Promise.all([
-    backend.getRedLookupStats(),
-    backend.discoverLocalWorkspaces(),
+    backend.getRedLookupStats().catch(() => null),
+    backend.discoverLocalWorkspaces().catch(() => []),
   ]);
-  stats.value = st;
+  if (st) stats.value = st;
   detectedServers.value = servers;
-  await pollHmrState();
-  hmrPollInterval = window.setInterval(pollHmrState, 2500);
+  bootMessage.value = st ? `${st.total.toLocaleString()} natives & assets ready` : 'Ready';
+  const elapsed = performance.now() - bootStart;
+  window.setTimeout(() => (booting.value = false), Math.max(0, 650 - elapsed));
+  await pollHmrState().catch(() => undefined);
+  hmrPollInterval = window.setInterval(() => pollHmrState().catch(() => undefined), 2500);
 });
 
 onBeforeUnmount(() => {
@@ -2233,131 +2464,179 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Top Saloon Title & HMR Bar -->
-    <header class="topbar">
-      <div class="brand">
-        <Scout
-          v-if="prefs.scoutVisibility !== 'hidden'"
-          :size="28"
-          :mood="prefs.scoutVisibility === 'lively' ? scoutMood : 'idle'"
-        />
-        <span class="wordmark">Scout<span class="accent">IDE</span></span>
-        <span class="byline">by BCC Scripts</span>
+    <!-- Boot Splash (fades out once RedLookup + workspace discovery are ready) -->
+    <Transition name="splash">
+      <div v-if="booting" class="boot-splash" data-tauri-drag-region>
+        <div class="boot-card">
+          <div class="boot-mascot"><Scout :size="64" mood="fetching" /></div>
+          <div class="boot-word">Scout<span>IDE</span></div>
+          <div class="boot-bar"><span></span></div>
+          <div class="boot-sub">{{ bootMessage }}</div>
+        </div>
       </div>
+    </Transition>
 
-      <div class="workspace-strip">
-        <button class="ws-btn" @click="pickWorkspace" title="Open RedM Server or Resource Folder">
-          <FolderOpen :size="14" />
-          <span>{{ workspaceRoot ? workspaceRoot.split(/[\\/]/).pop() : 'Open Folder' }}</span>
-        </button>
+    <!-- Unified Titlebar (single row: brand · workspace · command center · actions · window controls) -->
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="tb-left" data-tauri-drag-region>
+        <span class="tb-mascot" data-tauri-drag-region title="Scout IDE — by BCC Scripts · RedLookup Family">
+          <Scout
+            v-if="prefs.scoutVisibility !== 'hidden'"
+            :size="22"
+            :mood="prefs.scoutVisibility === 'lively' ? scoutMood : 'idle'"
+          />
+        </span>
 
-        <div v-if="analysis?.frameworks.length" class="fw-badges">
+        <div class="ws-anchor" @click.stop>
+          <button
+            class="ws-switch"
+            :class="{ open: wsMenuOpen }"
+            title="Switch workspace"
+            @click="wsMenuOpen = !wsMenuOpen"
+          >
+            <FolderOpen :size="13" />
+            <span class="ws-name">{{ workspaceRoot ? workspaceRoot.split(/[\\/]/).pop() : 'Open a workspace' }}</span>
+            <ChevronDown :size="12" class="ws-chev" />
+          </button>
+          <Transition name="pop">
+            <div v-if="wsMenuOpen" class="ws-menu">
+              <button class="ws-item primary" @click="wsMenuOpen = false; pickWorkspace()">
+                <FolderOpen :size="14" />
+                <span>Open Folder…</span>
+              </button>
+              <button class="ws-item" @click="wsMenuOpen = false; wizardOpen = true">
+                <FolderPlus :size="14" />
+                <span>New RedM Resource…</span>
+              </button>
+              <template v-if="detectedServers.length">
+                <div class="ws-sec">Detected on this PC</div>
+                <button
+                  v-for="srv in detectedServers"
+                  :key="srv.path"
+                  class="ws-item"
+                  :class="{ current: srv.path === workspaceRoot }"
+                  :title="srv.path"
+                  @click="wsMenuOpen = false; openWorkspace(srv.path)"
+                >
+                  <Files :size="14" />
+                  <span class="ws-item-name">{{ srv.label }}</span>
+                  <span v-if="srv.path === workspaceRoot" class="ws-cur">Current</span>
+                </button>
+              </template>
+            </div>
+          </Transition>
+        </div>
+
+        <div v-if="analysis?.frameworks.length" class="fw-badges" data-tauri-drag-region>
           <span
-            v-for="fw in analysis.frameworks"
+            v-for="fw in analysis.frameworks.slice(0, 2)"
             :key="fw.id"
             class="fw-pill"
             :title="fw.resources.join(', ')"
           >
             {{ fw.label }} <span class="fw-count">{{ fw.resources.length }}</span>
           </span>
+          <span
+            v-if="analysis.frameworks.length > 2"
+            class="fw-pill more"
+            :title="analysis.frameworks.slice(2).map((f) => f.label).join(', ')"
+          >+{{ analysis.frameworks.length - 2 }}</span>
         </div>
       </div>
 
-      <button class="search-trigger" @click="paletteOpen = true" title="Search RedLookup (Ctrl+K) · Files (Ctrl+P) · Commands (Ctrl+Shift+P)">
-        <Search :size="14" />
-        <span>Search {{ stats ? stats.total.toLocaleString() : '29,967' }} RedLookup entries…</span>
+      <button
+        class="command-center"
+        title="Search RedLookup (Ctrl+K) · Files (Ctrl+P) · Commands (Ctrl+Shift+P)"
+        @click="paletteOpen = true"
+      >
+        <Search :size="13" />
+        <span class="cc-label">Search natives, assets &amp; files</span>
+        <span class="cc-count">{{ stats ? stats.total.toLocaleString() : '29,967' }}</span>
         <span class="kbd">Ctrl K</span>
       </button>
 
-      <div class="top-actions">
-        <button class="run-btn" :disabled="simulating" @click="runSimulator" title="Simulate active Lua file in Lua 5.4 Cfx VM (F5)">
-          <Play :size="12" />
-          <span>Simulate</span>
+      <div class="tb-right" data-tauri-drag-region>
+        <button
+          class="run-btn"
+          :class="{ busy: simulating }"
+          :disabled="simulating"
+          title="Simulate active Lua file in the Lua 5.4 Cfx VM (F5)"
+          @click="runSimulator"
+        >
+          <RefreshCw v-if="simulating" :size="12" class="spin" />
+          <Play v-else :size="12" />
+          <span class="run-label">{{ simulating ? 'Running' : 'Simulate' }}</span>
         </button>
 
         <button
           class="hmr-pill"
           :class="{ connected: hmrStatus?.companion_connected, off: !autoHmrOnSave }"
-          @click="autoHmrOnSave = !autoHmrOnSave"
           :title="
             hmrStatus?.companion_connected
-              ? 'scout-hmr connected! Click to toggle Auto-HMR on Save'
+              ? 'scout-hmr connected — click to toggle Auto-HMR on Save'
               : 'Auto-HMR on Save (install scout-hmr for zero-relog live reloads)'
           "
+          @click="autoHmrOnSave = !autoHmrOnSave"
         >
-          <Zap :size="11" />
-          <span>{{ hmrStatus?.companion_connected ? 'HMR Live' : autoHmrOnSave ? 'HMR' : 'Paused' }}</span>
+          <span class="hmr-dot"></span>
+          <span>{{ hmrStatus?.companion_connected ? 'Live' : autoHmrOnSave ? 'HMR' : 'Paused' }}</span>
         </button>
 
-        <div class="top-divider"></div>
-
-        <button
-          class="icon-btn"
-          :class="{ active: leftSidebarOpen }"
-          aria-label="Toggle Explorer Sidebar"
-          title="Toggle Left Sidebar (Ctrl+B)"
-          @click="leftSidebarOpen = !leftSidebarOpen"
-        >
-          <PanelLeft :size="15" />
-        </button>
-        <button
-          class="icon-btn"
-          :class="{ active: bottomPanelOpen }"
-          aria-label="Toggle Bottom Console"
-          title="Toggle Bottom Console (Ctrl+J)"
-          @click="bottomPanelOpen = !bottomPanelOpen"
-        >
-          <PanelBottom :size="15" />
-        </button>
-        <button
-          class="icon-btn"
-          :class="{ active: rightDockOpen }"
-          aria-label="Toggle Scout & RedLookup Panel"
-          title="Toggle Right Panel"
-          @click="rightDockOpen = !rightDockOpen"
-        >
-          <PanelRight :size="15" />
-        </button>
-        <button
-          class="icon-btn"
-          :class="{ active: isZenMode }"
-          aria-label="Toggle Zen Focus Mode"
-          title="Zen Focus Mode (Ctrl+Shift+Z)"
-          @click="toggleZenMode"
-        >
-          <Maximize2 :size="14" />
-        </button>
-
-        <div class="top-divider"></div>
+        <div class="seg" role="group" aria-label="Layout">
+          <button
+            :class="{ active: leftSidebarOpen }"
+            aria-label="Toggle Sidebar"
+            title="Toggle Sidebar (Ctrl+B)"
+            @click="leftSidebarOpen = !leftSidebarOpen"
+          >
+            <PanelLeft :size="14" />
+          </button>
+          <button
+            :class="{ active: bottomPanelOpen }"
+            aria-label="Toggle Console"
+            title="Toggle Console (Ctrl+J)"
+            @click="bottomPanelOpen = !bottomPanelOpen"
+          >
+            <PanelBottom :size="14" />
+          </button>
+          <button
+            :class="{ active: rightDockOpen }"
+            aria-label="Toggle Scout Panel"
+            title="Toggle Scout & RedLookup Panel"
+            @click="rightDockOpen = !rightDockOpen"
+          >
+            <PanelRight :size="14" />
+          </button>
+          <span class="seg-div"></span>
+          <button
+            :class="{ active: isZenMode }"
+            aria-label="Zen Focus Mode"
+            title="Zen Focus Mode (Ctrl+Shift+Z)"
+            @click="toggleZenMode"
+          >
+            <Maximize2 :size="13" />
+          </button>
+        </div>
 
         <button
           class="icon-btn"
-          aria-label="Open Command Palette"
-          title="Command Palette (Ctrl+Shift+P)"
-          @click="cmdPaletteMode = 'commands'; cmdPaletteOpen = true"
-        >
-          <CommandIcon :size="15" />
-        </button>
-        <button
-          class="icon-btn"
-          aria-label="Open Settings Tab"
+          aria-label="Settings"
           title="Settings (Ctrl+,)"
           @click="openSettingsTab('ai')"
         >
-          <SlidersHorizontal :size="15" />
+          <SlidersHorizontal :size="14" />
         </button>
+
+        <WindowControls />
       </div>
     </header>
 
     <!-- Main Resizable 3-Pane IDE Body (Always keeps sleek 44px Activity Rail even when Explorer is minimized!) -->
     <div
       class="main-grid"
+      :class="{ resizing: draggingPane !== null }"
       :style="{
-        gridTemplateColumns: [
-          leftSidebarOpen ? `${sidebarWidth}px 4px` : '44px',
-          'minmax(0, 1fr)',
-          rightDockOpen ? `4px ${rightDockWidth}px` : '',
-        ].filter(Boolean).join(' '),
+        gridTemplateColumns: `${leftSidebarOpen ? sidebarWidth : 44}px ${leftSidebarOpen ? 4 : 0}px minmax(0, 1fr) ${rightDockOpen ? 4 : 0}px ${rightDockOpen ? rightDockWidth : 0}px`,
       }"
     >
       <!-- Left Activity Rail + Independently Collapsible Explorer/Side Drawer -->
@@ -2393,25 +2672,12 @@ onBeforeUnmount(() => {
           </button>
           <div class="rail-sep"></div>
           <button
-            :class="{ active: activeTab?.kind === 'nui-preview' }"
-            @click="openNuiPreviewTab"
-            title="Visual NUI Studio (Ctrl+Shift+U)"
+            class="rail-studio"
+            :class="{ active: activeTab?.kind === 'studio' }"
+            @click="openStudio()"
+            title="Resource Studio — build one resource visually, with Scout AI, or as code"
           >
-            <MonitorPlay :size="17" />
-          </button>
-          <button
-            :class="{ active: activeTab?.kind === 'flow' }"
-            @click="openFlowStudioTab"
-            title="Visual Flow & SQL Studio (Ctrl+Shift+L)"
-          >
-            <Workflow :size="17" />
-          </button>
-          <button
-            :class="{ active: activeTab?.kind === 'map' }"
-            @click="openWorldMapTab"
-            title="RDR3 World Map & PolyZone Studio (Ctrl+Shift+M)"
-          >
-            <MapIcon :size="17" />
+            <LayoutGrid :size="17" />
           </button>
           <button
             :class="{ active: activeTab?.kind === 'graph' }"
@@ -2419,13 +2685,6 @@ onBeforeUnmount(() => {
             title="Visual Resource Dependency Graph"
           >
             <Network :size="17" />
-          </button>
-          <button
-            :class="{ active: activeTab?.kind === 'assembler' }"
-            @click="openResourceAssemblerTab"
-            title="1-Click Full Resource Assembler, RDR2 Prompt Builder & Visual Asset Browser"
-          >
-            <Package :size="17" />
           </button>
           <button
             :class="{ active: activeTab?.kind === 'git' }"
@@ -2519,18 +2778,12 @@ onBeforeUnmount(() => {
               <button class="btn-ghost full" @click="wizardOpen = true">
                 <Plus :size="14" /> New RedM Resource
               </button>
-              <button class="btn-ghost full" @click="openStarterManifestTab">
-                <Sparkles :size="14" /> Visual fxmanifest.lua
+              <button class="btn-ghost full" @click="openStudio('overview')">
+                <LayoutGrid :size="14" /> Open Resource Studio
               </button>
-              <button class="btn-ghost full" @click="openNuiPreviewTab">
-                <MonitorPlay :size="14" /> Visual NUI Studio
-              </button>
-              <button class="btn-ghost full" @click="openFlowStudioTab">
-                <Workflow :size="14" /> Visual Flow &amp; SQL
-              </button>
-              <button class="btn-ghost full" @click="openWorldMapTab">
-                <MapIcon :size="14" /> RDR3 World Map
-              </button>
+              <p class="side-hint">
+                Build one resource three ways — visually, with Scout AI, or as code. Map, Logic, Database, Interface &amp; Prompts all compile into the same files.
+              </p>
 
               <div v-if="detectedServers.length" class="detected-list">
                 <div class="sub-head">Detected on this PC</div>
@@ -2547,6 +2800,13 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-else class="tree-scroll">
+              <div v-if="scanning" class="scout-progress"></div>
+              <div v-if="scanning && fileTree.length === 0" class="tree-skeleton" aria-label="Loading workspace">
+                <div v-for="n in 9" :key="n" class="tree-skel-row" :style="{ paddingLeft: `${(n % 3) * 14 + 10}px` }">
+                  <span class="skeleton" style="width: 14px; height: 12px"></span>
+                  <span class="skeleton skeleton-line" :style="{ width: `${40 + ((n * 17) % 45)}%`, margin: 0 }"></span>
+                </div>
+              </div>
               <FileTreeNode
                 v-for="node in fileTree"
                 :key="node.path"
@@ -2718,8 +2978,8 @@ onBeforeUnmount(() => {
 
       <!-- Left Resize Handle -->
       <div
-        v-if="leftSidebarOpen"
-        class="resize-handle-x"
+        v-show="leftSidebarOpen"
+        class="resize-handle-x col-lhandle"
         :class="{ dragging: draggingPane === 'left' }"
         @pointerdown="startResize('left', $event)"
       ></div>
@@ -2727,10 +2987,9 @@ onBeforeUnmount(() => {
       <!-- Center Multi-Kind Tabs + Breadcrumb + Bottom Console -->
       <main
         class="center"
+        :class="{ resizing: draggingPane !== null }"
         :style="{
-          gridTemplateRows: bottomPanelOpen
-            ? `36px 1fr 4px ${bottomHeight}px`
-            : `36px 1fr`,
+          gridTemplateRows: `36px minmax(0, 1fr) ${bottomPanelOpen ? 4 : 0}px ${bottomPanelOpen ? bottomHeight : 0}px`,
         }"
       >
         <!-- Multi-Kind Tab Bar -->
@@ -3008,7 +3267,7 @@ onBeforeUnmount(() => {
                     @change="splitTabId = ($event.target as HTMLSelectElement).value; splitDiffMode = false"
                   >
                     <option
-                      v-for="t in tabs.filter((x) => x.kind !== 'launcher' && x.kind !== 'settings')"
+                      v-for="t in tabs.filter((x) => x.kind === 'code' || x.kind === 'nui-preview' || x.kind === 'image')"
                       :key="t.id"
                       :value="t.id"
                     >
@@ -3090,6 +3349,58 @@ onBeforeUnmount(() => {
             @generate-lua="handleGenerateVisualNuiLua"
             @wire-all="handleWireAllNui"
           />
+
+          <ResourceStudioShell
+            v-else-if="activeTab?.kind === 'studio'"
+            v-model:part="studioPart"
+            v-model:view-mode="studioView"
+            :resources="analysis?.resources ?? []"
+            :workspace-root="workspaceRoot"
+            :saving="studioSaving"
+            @ask-scout="askScoutAboutPart"
+            @open-files="openStudioFiles"
+            @bind="bindStudioResource($event)"
+            @save="saveStudioResource"
+          >
+            <ResourceAssemblerTab
+              v-if="studioPart === 'overview' || studioPart === 'prompts' || studioPart === 'assets'"
+              embedded
+              :mode="studioPart === 'overview' ? 'assembler' : studioPart"
+              :workspace-root="workspaceRoot"
+              @open-generated-file="openGeneratedFileTab"
+              @insert-code="insertSnippet"
+              @simulate-code="simulateCustomSnippet"
+              @workspace-changed="refreshWorkspace"
+              @toast="showToast"
+              @save-resource="saveStudioResource"
+            />
+            <Rdr3WorldMapTab
+              v-else-if="studioPart === 'map'"
+              :active-file-path="lastActiveCodeTab?.path ?? null"
+              :active-file-content="lastActiveCodeTab?.content ?? null"
+              :active-file-name="lastActiveCodeTab?.name ?? null"
+              @insert-code="insertSnippet"
+              @jump-to-code="handleJumpFromMapToCode"
+              @patch-code-feature="handlePatchCodeFromMap"
+              @toast="showToast"
+            />
+            <RedmFlowBuilderTab
+              v-else-if="studioPart === 'logic' || studioPart === 'database'"
+              :resource-name="resourceName || 'scout_resource'"
+              @open-generated-file="openGeneratedFileTab"
+              @wire-manifest="wireManifestAutomatically({ dbDriver: $event.dbDriver, includeNui: $event.includeNui, includeFlow: true })"
+              @toast="showToast"
+            />
+            <NuiPreviewSandbox
+              v-else
+              :resource-name="resourceName || 'scout_resource'"
+              :html-content="liveNuiHtml"
+              :reload-nonce="nuiReloadNonce"
+              @sync-html="handleSyncVisualNuiHtml"
+              @generate-lua="handleGenerateVisualNuiLua"
+              @wire-all="handleWireAllNui"
+            />
+          </ResourceStudioShell>
 
           <RedmFlowBuilderTab
             v-else-if="activeTab?.kind === 'flow'"
@@ -3196,14 +3507,14 @@ onBeforeUnmount(() => {
 
         <!-- Bottom Resize Handle -->
         <div
-          v-if="bottomPanelOpen"
-          class="resize-handle-y"
+          v-show="bottomPanelOpen"
+          class="resize-handle-y row-bhandle"
           :class="{ dragging: draggingPane === 'bottom' }"
           @pointerdown="startResize('bottom', $event)"
         ></div>
 
         <!-- 3-Tab Pro Bottom Panel: Diagnostics | Lua 5.4 Simulator | FXServer & HMR Console -->
-        <section v-if="bottomPanelOpen" class="bottom-panel">
+        <section class="bottom-panel row-bpanel" :class="{ closed: !bottomPanelOpen }" :inert="!bottomPanelOpen">
           <div class="bottom-head">
             <div class="bottom-tabs">
               <button :class="{ active: bottomTab === 'diagnostics' }" @click="bottomTab = 'diagnostics'">
@@ -3321,14 +3632,15 @@ onBeforeUnmount(() => {
 
       <!-- Right Resize Handle -->
       <div
-        v-if="rightDockOpen"
-        class="resize-handle-x"
+        v-show="rightDockOpen"
+        class="resize-handle-x col-rhandle"
         :class="{ dragging: draggingPane === 'right' }"
         @pointerdown="startResize('right', $event)"
       ></div>
 
-      <!-- Right Dock: RedLookup Inspector & Scout Agent Panel -->
-      <aside v-if="rightDockOpen" class="right-dock">
+      <!-- Right Dock: RedLookup Inspector & Scout Agent Panel (kept mounted so chat state survives toggling) -->
+      <aside class="right-dock col-rdock" :class="{ closed: !rightDockOpen }" :inert="!rightDockOpen">
+        <div class="right-dock-inner" :style="{ minWidth: `${rightDockWidth - 1}px` }">
         <div class="dock-tabs">
           <button :class="{ active: rightTab === 'inspector' }" @click="rightTab = 'inspector'">
             <Database :size="13" /> RedLookup
@@ -3339,13 +3651,13 @@ onBeforeUnmount(() => {
         </div>
 
         <RedLookupInspector
-          v-if="rightTab === 'inspector'"
+          v-show="rightTab === 'inspector'"
           :entry="selectedEntry"
           @insert="insertSnippet"
         />
 
         <ScoutAgentPanel
-          v-else
+          v-show="rightTab === 'agent'"
           :workspace-root="workspaceRoot"
           :active-file-path="activeTab?.kind === 'code' ? activeTab.path : null"
           :active-file-content="activeTab?.kind === 'code' ? activeTab.content : null"
@@ -3360,6 +3672,7 @@ onBeforeUnmount(() => {
           @consume-pending="pendingAgentPrompt = null"
           @toast="showToast"
         />
+        </div>
       </aside>
     </div>
 
@@ -3376,8 +3689,8 @@ onBeforeUnmount(() => {
         <span v-if="cursorPos.selectedChars > 0" class="mono acc-sel">
           ({{ cursorPos.selectedLines }} {{ cursorPos.selectedLines === 1 ? 'line' : 'lines' }}, {{ cursorPos.selectedChars }} chars)
         </span>
-        <span class="mono">Ln {{ cursorPos.line }}, Col {{ cursorPos.col }}</span>
-        <span class="mono muted">UTF-8</span>
+        <span v-if="activeTab?.kind === 'code'" class="mono">Ln {{ cursorPos.line }}, Col {{ cursorPos.col }}</span>
+        <span v-if="activeTab?.kind === 'code'" class="mono muted">UTF-8</span>
       </div>
     </footer>
 
@@ -3436,70 +3749,208 @@ onBeforeUnmount(() => {
 <style scoped>
 .workbench {
   display: grid;
-  grid-template-rows: 46px 1fr 24px;
+  grid-template-rows: 38px 1fr 24px;
   height: 100vh;
   width: 100vw;
   background: var(--bg);
   color: var(--text);
+  overflow: hidden;
 }
 
-.topbar {
+/* ---------- Unified Titlebar ---------- */
+.titlebar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 12px;
+  padding: 0 10px;
   background: var(--bar);
   border-bottom: 1px solid var(--line);
+  user-select: none;
+  z-index: 60;
 }
-.brand {
+.tb-left,
+.tb-right {
+  flex: 1 1 0;
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
-}
-.wordmark {
-  font-family: var(--slab);
-  font-size: 16px;
-  letter-spacing: 0.02em;
-  color: var(--text);
-}
-.wordmark .accent {
-  color: var(--acc);
-  margin-left: 4px;
-}
-.byline {
-  font-family: var(--fell);
-  font-style: italic;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.workspace-strip {
-  display: flex;
-  align-items: center;
-  gap: 6px;
   min-width: 0;
+  height: 100%;
 }
-.ws-btn {
+.tb-right { justify-content: flex-end; gap: 6px; }
+.tb-mascot {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 9px;
-  border-radius: 8px;
-  background: var(--subtle);
-  border: 1px solid var(--line2);
+  justify-content: center;
+  width: 26px;
+  flex-shrink: 0;
+}
+.tb-mascot :deep(*) { pointer-events: none; }
+
+.ws-anchor { position: relative; min-width: 0; }
+.ws-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  height: 26px;
+  padding: 0 8px 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ws-switch:hover,
+.ws-switch.open { background: var(--chip); border-color: var(--line2); }
+.ws-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-chev { color: var(--muted); transition: transform 180ms var(--ease); flex-shrink: 0; }
+.ws-switch.open .ws-chev { transform: rotate(180deg); }
+.ws-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 290px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line2);
+  box-shadow: var(--shadow);
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  transform-origin: top left;
+}
+.ws-sec {
+  padding: 8px 9px 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.ws-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.ws-item:hover { background: var(--chip); }
+.ws-item.primary { color: var(--acc); font-weight: 600; }
+.ws-item.current { background: var(--acc-soft); }
+.ws-item-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12px; }
+.ws-cur { font-size: 10px; color: var(--acc); font-weight: 600; }
+
+.command-center {
+  flex: 0 1 420px;
+  min-width: 180px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px 0 10px;
+  border-radius: 8px;
+  background: var(--code);
+  border: 1px solid var(--line2);
+  color: var(--muted);
   font-size: 12px;
   cursor: pointer;
-  white-space: nowrap;
+  transition: border-color 160ms var(--ease), color 160ms var(--ease), box-shadow 200ms var(--ease);
 }
-.ws-btn:hover { border-color: var(--acc-border); }
-.ws-btn.primary-tint {
-  background: var(--acc-soft);
+.command-center:hover {
   border-color: var(--acc-border);
-  color: var(--acc);
-  font-weight: 500;
+  color: var(--text);
+  box-shadow: 0 0 0 3px var(--acc-soft);
 }
+.cc-label { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cc-count { font-family: var(--mono); font-size: 10.5px; color: var(--muted); opacity: 0.8; }
+.command-center .kbd { flex-shrink: 0; }
+
+.seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--code);
+  border: 1px solid var(--line);
+}
+.seg button {
+  width: 26px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.seg button:hover { color: var(--text); background: var(--chip); }
+.seg button.active { color: var(--text); background: var(--chip); box-shadow: inset 0 0 0 1px var(--line2); }
+.seg-div { width: 1px; height: 14px; background: var(--line2); margin: 0 2px; }
+
+.hmr-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.hmr-pill.connected .hmr-dot { animation: pulse-dot 1.8s var(--ease) infinite; }
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@media (max-width: 1260px) {
+  .cc-count, .run-label, .fw-badges { display: none; }
+}
+@media (max-width: 1080px) {
+  .cc-label { display: none; }
+  .command-center { flex: 0 0 auto; min-width: 0; }
+}
+
+/* ---------- Boot Splash ---------- */
+.boot-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 5000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 42%, #2a1817 0%, var(--bg) 62%);
+}
+.boot-card { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.boot-mascot { animation: boot-float 2.4s var(--ease) infinite; }
+.boot-word { font-family: var(--slab); font-size: 26px; letter-spacing: 0.02em; color: var(--text); }
+.boot-word span { color: var(--acc); margin-left: 6px; }
+.boot-bar { width: 180px; height: 3px; border-radius: 999px; background: var(--line2); overflow: hidden; }
+.boot-bar span {
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--acc);
+  animation: boot-indeterminate 1.1s var(--ease) infinite;
+}
+.boot-sub { font-size: 12px; color: var(--muted); }
+@keyframes boot-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+@keyframes boot-indeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(260%); } }
+.splash-leave-active { transition: opacity 380ms var(--ease), transform 380ms var(--ease); }
+.splash-leave-to { opacity: 0; transform: scale(1.03); }
+.pop-enter-active { transition: opacity 140ms var(--ease), transform 180ms var(--spring); }
+.pop-leave-active { transition: opacity 100ms var(--ease), transform 100ms var(--ease); }
+.pop-enter-from,
+.pop-leave-to { opacity: 0; transform: scale(0.96) translateY(-4px); }
+
 .fw-badges {
   display: flex;
   align-items: center;
@@ -3510,40 +3961,24 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
+  padding: 1px 7px;
   border-radius: 999px;
   background: var(--acc-soft);
   border: 1px solid var(--acc-border);
   color: var(--acc);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   white-space: nowrap;
 }
+.fw-pill.more { background: var(--chip); border-color: var(--line2); color: var(--muted); }
 .fw-count { font-family: var(--mono); font-size: 10px; opacity: 0.8; }
 
-.search-trigger {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 240px;
-  padding: 5px 10px;
-  border-radius: 8px;
-  background: var(--code);
-  border: 1px solid var(--line2);
-  color: var(--muted);
-  font-size: 12px;
-  cursor: pointer;
-}
-.search-trigger:hover { border-color: var(--acc-border); color: var(--text); }
-.search-trigger .kbd { margin-left: auto; }
-
-.top-actions { display: flex; align-items: center; gap: 6px; }
 .run-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 10px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: 8px;
   background: var(--acc);
   color: var(--on-acc);
@@ -3551,12 +3986,16 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  transition: filter 140ms var(--ease), transform 120ms var(--ease);
 }
+.run-btn:hover:not(:disabled) { filter: brightness(1.08); }
+.run-btn.busy { opacity: 0.85; cursor: progress; }
 .hmr-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 9px;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
   border-radius: 999px;
   background: var(--ok-bg);
   border: 1px solid var(--ok-line);
@@ -3574,9 +4013,9 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 28px;
+  height: 26px;
+  border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
@@ -3593,7 +4032,24 @@ onBeforeUnmount(() => {
   display: grid;
   min-height: 0;
   overflow: hidden;
+  transition: grid-template-columns 240ms var(--ease);
 }
+.main-grid.resizing,
+.center.resizing { transition: none !important; }
+.main-grid > .sidebar { grid-column: 1; grid-row: 1; }
+.main-grid > .col-lhandle { grid-column: 2; grid-row: 1; }
+.main-grid > .center { grid-column: 3; grid-row: 1; transition: grid-template-rows 240ms var(--ease); }
+.main-grid > .col-rhandle { grid-column: 4; grid-row: 1; }
+.main-grid > .col-rdock { grid-column: 5; grid-row: 1; }
+.center > .row-bhandle { grid-row: 3; }
+.center > .row-bpanel { grid-row: 4; min-height: 0; overflow: hidden; }
+.bottom-panel.closed { border-top-color: transparent !important; }
+.right-dock { min-width: 0; overflow: hidden; }
+.right-dock.closed { border-left-color: transparent !important; }
+.right-dock-inner { width: 100%; height: 100%; display: flex; flex-direction: column; min-height: 0; }
+.right-dock-inner > :not(.dock-tabs) { flex: 1 1 auto; min-height: 0; }
+.center { grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.center > * { min-width: 0; }
 
 .sidebar {
   display: grid;
@@ -4074,7 +4530,10 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 5px;
   min-width: 0;
+  white-space: nowrap;
 }
+.crumb-trail { flex: 1 1 auto; overflow: hidden; }
+.crumb-actions { flex-shrink: 0; }
 .crumb-sep { color: var(--faint); flex-shrink: 0; }
 .crumb-seg {
   color: var(--muted);
@@ -4224,6 +4683,8 @@ onBeforeUnmount(() => {
   color: var(--text2);
   font-size: 11px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: border-color 140ms, background 140ms, color 140ms, transform 100ms;
 }
 .crumb-pill.map-pill {
@@ -4301,8 +4762,12 @@ onBeforeUnmount(() => {
   padding: 4px 10px;
   border-bottom: 1px solid var(--line);
   font-size: 11.5px;
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 0;
 }
-.bottom-tabs { display: flex; gap: 4px; }
+.bottom-tabs { display: flex; gap: 4px; flex-shrink: 0; }
 .bottom-tabs button {
   display: inline-flex;
   align-items: center;
@@ -4503,9 +4968,10 @@ onBeforeUnmount(() => {
 
 .scout-toast {
   position: fixed;
-  top: 52px;
-  left: 50%;
-  transform: translateX(-50%);
+  bottom: 38px;
+  right: 18px;
+  left: auto;
+  transform: none;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -4522,7 +4988,7 @@ onBeforeUnmount(() => {
 .toast-enter-active,
 .toast-leave-active { transition: opacity 180ms var(--ease), transform 220ms var(--spring); }
 .toast-enter-from,
-.toast-leave-to { opacity: 0; transform: translate(-50%, -8px); }
+.toast-leave-to { opacity: 0; transform: translateY(10px) scale(0.98); }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { from { transform: rotate(0); } to { transform: rotate(360deg); } }
 .stack-link {
@@ -4570,4 +5036,21 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--muted);
 }
+.tree-skeleton { padding: 6px 0; }
+.side-hint {
+  margin: 4px 2px 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-align: center;
+}
+.tree-skel-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  padding-right: 12px;
+}
+.rail-studio.active,
+.rail-studio:hover { color: var(--acc) !important; }
 </style>

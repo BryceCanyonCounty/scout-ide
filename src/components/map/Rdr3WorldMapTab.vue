@@ -1332,11 +1332,19 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
   box-shadow: var(--shadow-sm);
   pointer-events: none;
+  white-space: nowrap;
 }
 .edit-tip {
   position: absolute;
   bottom: 12px;
   right: 12px;
+  left: 300px;
+  margin-left: auto;
+  width: max-content;
+  max-width: calc(100% - 312px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   z-index: 600;
   padding: 5px 11px;
   border-radius: 8px;

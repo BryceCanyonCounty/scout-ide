@@ -739,6 +739,13 @@ onMounted(() => {
           },
         },
         {
+          key: 'Shift-Alt-F',
+          run: () => {
+            emit('format');
+            return true;
+          },
+        },
+        {
           key: 'Alt-\\',
           run: () => {
             emit('trigger-fim');

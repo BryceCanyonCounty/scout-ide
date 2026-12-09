@@ -602,6 +602,14 @@ function onKeyUp(ev: KeyboardEvent) {
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
+  // Auto-tidy overlapping default layouts so every port is reachable on first open
+  const overlaps = flowNodes.value.some((a, i) =>
+    flowNodes.value.some((b, j) => j > i && Math.abs(a.x - b.x) < NODE_W + 24 && Math.abs(a.y - b.y) < NODE_H + 16)
+  );
+  if (overlaps) {
+    autoArrangeNodes();
+    undoStack.value = [];
+  }
   nextTick(fitView);
 });
 onBeforeUnmount(() => {

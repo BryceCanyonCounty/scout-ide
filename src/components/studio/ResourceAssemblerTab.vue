@@ -33,10 +33,31 @@ import {
   compileVisualNuiHtml,
   compileVisualNuiLuaBridge,
 } from '@/components/nui/nuiDesignerModel';
+import {
+  resourceName,
+  author,
+  description,
+  framework,
+  includeMap,
+  includeFlowSql,
+  includeNui,
+  includePrompts,
+  dbDriver,
+  RDR3_CONTROLS,
+  promptGroupTitle,
+  promptStyle,
+  promptItems,
+  addPromptRow,
+  updatePromptControl,
+  generatedPromptLua,
+  assembledFiles,
+} from '@/composables/useResourceProject';
 import { backend, type RedLookupEntry } from '@/composables/useBackend';
 
 const props = defineProps<{
   workspaceRoot: string | null;
+  mode?: 'assembler' | 'prompts' | 'assets';
+  embedded?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -45,167 +66,22 @@ const emit = defineEmits<{
   (e: 'simulate-code', payload: { name: string; content: string }): void;
   (e: 'workspace-changed'): void;
   (e: 'toast', msg: string): void;
+  (e: 'save-resource'): void;
 }>();
 
 type StudioMode = 'assembler' | 'prompts' | 'assets';
-const studioMode = ref<StudioMode>('assembler');
+const studioMode = ref<StudioMode>(props.mode ?? 'assembler');
+watch(
+  () => props.mode,
+  (m) => {
+    if (m) studioMode.value = m;
+  }
+);
 
 // ==================== 1. UNIFIED 1-CLICK RESOURCE ASSEMBLER ====================
-const resourceName = ref('scout_frontier_job');
-const author = ref('RedLookup Dev');
-const description = ref('Assembled end-to-end with Scout IDE (Map + Flow/SQL + Visual NUI)');
-const framework = ref<'vorp' | 'feather' | 'bcc' | 'rsg' | 'standalone'>('vorp');
-const includeMap = ref(true);
-const includeFlowSql = ref(true);
-const includeNui = ref(true);
 const previewFileKey = ref<'fxmanifest' | 'config' | 'client' | 'server' | 'sql' | 'html'>('fxmanifest');
 const exporting = ref(false);
 
-const dbDriver = computed(() => flowStudioState.dbDriver);
-
-const assembledFiles = computed(() => {
-  const res = resourceName.value.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'scout_resource';
-  const fwTarget: RedmFrameworkTarget =
-    framework.value === 'feather'
-      ? 'feather'
-      : framework.value === 'bcc'
-        ? 'bcc'
-        : framework.value === 'rsg'
-          ? 'rsg'
-          : 'vorp';
-  const compiledFlow = compileFlowToLua(flowNodes.value, fwTarget, dbDriver.value, res);
-  const fwDep =
-    framework.value === 'vorp'
-      ? "    'vorp_core',"
-      : framework.value === 'feather'
-        ? "    'feather-core',"
-        : framework.value === 'bcc'
-          ? "    'bcc-utils',"
-          : framework.value === 'rsg'
-            ? "    'rsg-core',"
-            : null;
-  const dbDep =
-    includeFlowSql.value
-      ? dbDriver.value === 'feathersql'
-        ? "    'feather-sql',"
-        : "    'oxmysql',"
-      : null;
-
-  const deps = [dbDep, fwDep].filter(Boolean).join('\n');
-
-  const fxmanifest = [
-    "fx_version 'cerulean'",
-    "rdr3_warning 'I acknowledge that this is a prerelease build of RedM, and I am aware my resources *will* become incompatible once RedM ships.'",
-    "game 'rdr3'",
-    "lua54 'yes'",
-    '',
-    `author '${author.value}'`,
-    `description '${description.value}'`,
-    "version '1.0.0'",
-    '',
-    'shared_scripts {',
-    "    'config.lua',",
-    '}',
-    '',
-    'client_scripts {',
-    "    'client/main.lua',",
-    '}',
-    '',
-    'server_scripts {',
-    ...(includeFlowSql.value && dbDriver.value === 'oxmysql' ? ["    '@oxmysql/lib/MySQL.lua',"] : []),
-    "    'server/main.lua',",
-    '}',
-    ...(includeNui.value
-      ? [
-          '',
-          "ui_page 'html/index.html'",
-          'files {',
-          "    'html/index.html',",
-          '}',
-        ]
-      : []),
-    ...(deps ? ['', 'dependencies {', deps, '}'] : []),
-    '',
-  ].join('\n');
-
-  const configLua = [
-    'Config = {}',
-    `Config.ResourceName = '${res}'`,
-    `Config.Framework = '${framework.value}'`,
-    `Config.DatabaseDriver = '${dbDriver.value}'`,
-    'Config.Debug = false',
-    '',
-    `-- Map features synced from RDR3 World Map (${mapFeatures.value.length} items)`,
-    'Config.Locations = {',
-    ...mapFeatures.value.map((f) => {
-      if (f.kind === 'blip') {
-        return `    { type = 'blip', label = '${f.label.replace(/'/g, "\\'")}', sprite = '${f.sprite}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), heading = ${f.heading.toFixed(1)} },`;
-      }
-      if (f.kind === 'circle') {
-        return `    { type = 'circle', name = '${f.name.replace(/'/g, "\\'")}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), radius = ${f.radius.toFixed(1)} },`;
-      }
-      if (f.kind === 'box') {
-        return `    { type = 'box', name = '${f.name.replace(/'/g, "\\'")}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), length = ${f.length.toFixed(1)}, width = ${f.width.toFixed(1)}, heading = ${f.heading.toFixed(1)} },`;
-      }
-      const pts = f.points.map((p) => `vector2(${p.x.toFixed(2)}, ${p.y.toFixed(2)})`).join(', ');
-      return `    { type = 'polyzone', name = '${f.name.replace(/'/g, "\\'")}', points = { ${pts} }, minZ = ${f.minZ}, maxZ = ${f.maxZ} },`;
-    }),
-    '}',
-    '',
-  ].join('\n');
-
-  const clientParts: string[] = [
-    `-- ${res} — Client Runtime (Assembled by Scout IDE)`,
-    '-- Verified Lua 5.4 · Adaptive 0.00ms Resmon · Full onResourceStop Cleanup',
-    '',
-  ];
-  if (includeMap.value && mapFeatures.value.length > 0) {
-    clientParts.push('-- [1/3] World Map Blips & PolyZones');
-    clientParts.push(
-      mapFeatures.value.map((feat) => formatSingleFeatureForCode(feat, 'polyzone')).join('\n\n')
-    );
-    clientParts.push('');
-  }
-  if (includeFlowSql.value) {
-    clientParts.push('-- [2/3] Visual Flow Client Handlers');
-    clientParts.push(compiledFlow.clientLua);
-    clientParts.push('');
-  }
-  if (includeNui.value) {
-    clientParts.push('-- [3/3] Visual NUI Bridge & Callbacks');
-    clientParts.push(compileVisualNuiLuaBridge(nuiDesignWidgets.value, res));
-  }
-  const clientLua = clientParts.join('\n');
-
-  const serverLua = includeFlowSql.value
-    ? `${compiledFlow.serverLua}\n\n-- Database Repository Helpers (${dbDriver.value})\n${compileServerDbLua(sqlTables.value, dbDriver.value)}`
-    : [
-        `-- ${res} — Server Runtime (Assembled by Scout IDE)`,
-        framework.value === 'vorp'
-          ? 'local Core = exports.vorp_core:GetCore()'
-          : framework.value === 'feather'
-            ? "local FeatherCore = exports['feather-core'].initiate()"
-            : framework.value === 'rsg'
-              ? "local RSGCore = exports['rsg-core']:GetCoreObject()"
-              : '-- Standalone RedM Server',
-        '',
-        `RegisterNetEvent('${res}:server:ping', function()`,
-        '    local src = source',
-        `    print(('[${res}] Received ping from player %s'):format(src))`,
-        'end)',
-        '',
-      ].join('\n');
-
-  const sql = includeFlowSql.value
-    ? compileSqlSchema(sqlTables.value)
-    : `-- No SQL tables selected for ${res}\n`;
-
-  const html = includeNui.value
-    ? compileVisualNuiHtml(nuiDesignWidgets.value, res)
-    : `<!-- Visual NUI disabled for ${res} -->\n`;
-
-  return { res, fxmanifest, configLua, clientLua, serverLua, sql, html };
-});
 
 const activePreviewCode = computed(() => {
   const f = assembledFiles.value;
@@ -269,159 +145,6 @@ function openAllAsTabs() {
   }
   emit('toast', `Opened assembled '${f.res}' files in editor tabs!`);
 }
-
-// ==================== 2. VISUAL RDR2 PROMPT GROUP BUILDER ====================
-interface PromptItem {
-  id: string;
-  label: string;
-  keyHint: string;
-  controlName: string;
-  controlHash: string;
-  mode: 'hold' | 'tap';
-  holdMs: number;
-}
-
-const RDR3_CONTROLS = [
-  { key: 'G', name: 'INPUT_INTERACT_OPTION1', hash: '0x760A9C6F' },
-  { key: 'E', name: 'INPUT_INTERACT_ANIMAL', hash: '0xCEFD9220' },
-  { key: 'SPACE', name: 'INPUT_FRONTEND_ACCEPT', hash: '0xD9D0E1C0' },
-  { key: 'R', name: 'INPUT_RELOAD', hash: '0xE30CD707' },
-  { key: 'F', name: 'INPUT_MELEE_ATTACK', hash: '0xB2F377E8' },
-  { key: 'B', name: 'INPUT_OPEN_SATCHEL_MENU', hash: '0x4CC0E2FE' },
-  { key: 'J', name: 'INPUT_OPEN_JOURNAL', hash: '0xF3830D8E' },
-  { key: 'X', name: 'INPUT_DUCK', hash: '0x8CC9CD42' },
-];
-
-const promptGroupTitle = ref('Valentine Bounty Board');
-const promptStyle = ref<'native' | 'bcc' | 'kibook'>('native');
-const promptItems = ref<PromptItem[]>([
-  { id: 'p1', label: 'Inspect Poster', keyHint: 'G', controlName: 'INPUT_INTERACT_OPTION1', controlHash: '0x760A9C6F', mode: 'hold', holdMs: 1200 },
-  { id: 'p2', label: 'Claim Contract', keyHint: 'E', controlName: 'INPUT_INTERACT_ANIMAL', controlHash: '0xCEFD9220', mode: 'tap', holdMs: 0 },
-]);
-
-function addPromptRow() {
-  const pick = RDR3_CONTROLS[promptItems.value.length % RDR3_CONTROLS.length];
-  promptItems.value.push({
-    id: `p-${Date.now()}`,
-    label: 'New Action',
-    keyHint: pick.key,
-    controlName: pick.name,
-    controlHash: pick.hash,
-    mode: 'hold',
-    holdMs: 1000,
-  });
-}
-
-function updatePromptControl(item: PromptItem, hash: string) {
-  const found = RDR3_CONTROLS.find((c) => c.hash === hash);
-  if (found) {
-    item.controlHash = found.hash;
-    item.controlName = found.name;
-    item.keyHint = found.key;
-  }
-}
-
-const generatedPromptLua = computed(() => {
-  const title = promptGroupTitle.value.replace(/'/g, "\\'");
-  if (promptStyle.value === 'bcc') {
-    const lines = [
-      `-- RDR2 Prompt Group: ${promptGroupTitle.value} (bcc-utils)`,
-      "local BccUtils = exports['bcc-utils'].initiate()",
-      `local PromptGroup = BccUtils.Prompts:SetupPromptGroup()`,
-      '',
-    ];
-    promptItems.value.forEach((p, i) => {
-      lines.push(
-        `local prompt_${i + 1} = PromptGroup:RegisterPrompt('${p.label.replace(/'/g, "\\'")}', ${p.controlHash}, 1, 1, true, '${p.mode === 'hold' ? 'hold' : 'click'}', { timedeventhash = 'MEDIUM_TIMED_EVENT' })`
-      );
-    });
-    lines.push(
-      '',
-      'CreateThread(function()',
-      '    while true do',
-      '        Wait(0)',
-      `        PromptGroup:ShowGroup('${title}')`,
-      ...promptItems.value.map(
-        (p, i) =>
-          `        if prompt_${i + 1}:HasCompleted() then\n            TriggerEvent('scout:prompt:${i + 1}', '${p.label.replace(/'/g, "\\'")}')\n        end`
-      ),
-      '    end',
-      'end)',
-      '',
-      "AddEventHandler('onResourceStop', function(res)",
-      '    if res ~= GetCurrentResourceName() then return end',
-      ...promptItems.value.map((_, i) => `    if prompt_${i + 1} then prompt_${i + 1}:DeletePrompt() end`),
-      'end)'
-    );
-    return lines.join('\n');
-  }
-
-  if (promptStyle.value === 'kibook') {
-    return [
-      `-- RDR2 Prompt Group: ${promptGroupTitle.value} (kibook uiprompt)`,
-      `local promptGroup = UipromptGroup:new('${title}')`,
-      ...promptItems.value.map(
-        (p, i) =>
-          `local p${i + 1} = Uiprompt:new(${p.controlHash}, '${p.label.replace(/'/g, "\\'")}', promptGroup)\n${
-            p.mode === 'hold' ? `p${i + 1}:setHoldMode(true)` : `p${i + 1}:setStandardMode(true)`
-          }`
-      ),
-      '',
-      'promptGroup:setOnHoldModeJustCompleted(function(group, prompt)',
-      "    print('Prompt completed:', prompt:getText())",
-      'end)',
-      'UipromptManager:startEventThread()',
-    ].join('\n');
-  }
-
-  // Native RDR3 UiPrompt Lua 5.4
-  const lines = [
-    `-- Native RDR3 Prompt Group: ${promptGroupTitle.value}`,
-    'local PromptGroupId = GetRandomIntInRange(0, 0xffffff)',
-    'local CreatedPrompts = {}',
-    '',
-    'local function RegisterScoutPrompt(label, controlHash, isHold)',
-    '    local p = Citizen.InvokeNative(0x04F97DE45A519419) -- UiPromptRegisterBegin',
-    '    Citizen.InvokeNative(0xB5352B7494A08258, p, controlHash) -- UiPromptSetControlAction',
-    "    local str = CreateVarString(10, 'LITERAL_STRING', label)",
-    '    Citizen.InvokeNative(0x5DD02A8318420DD7, p, str) -- UiPromptSetText',
-    '    Citizen.InvokeNative(0x8A0FB4D03A630D21, p, true) -- UiPromptSetEnabled',
-    '    Citizen.InvokeNative(0x71215ACCFDE075EE, p, true) -- UiPromptSetVisible',
-    '    if isHold then',
-    '        Citizen.InvokeNative(0x94073D5CA3F16B7B, p, 1200) -- UiPromptSetHoldMode',
-    '    else',
-    '        Citizen.InvokeNative(0xCC6656799977741B, p, true) -- UiPromptSetStandardMode',
-    '    end',
-    '    Citizen.InvokeNative(0x2F11D3A254169EA4, p, PromptGroupId, 0) -- UiPromptSetGroup',
-    '    Citizen.InvokeNative(0xF7AA2696A22AD8B9, p) -- UiPromptRegisterEnd',
-    '    CreatedPrompts[#CreatedPrompts + 1] = p',
-    '    return p',
-    'end',
-    '',
-    'CreateThread(function()',
-    ...promptItems.value.map(
-      (p, i) => `    local p${i + 1} = RegisterScoutPrompt('${p.label.replace(/'/g, "\\'")}', ${p.controlHash}, ${p.mode === 'hold'})`
-    ),
-    "    local groupLabel = CreateVarString(10, 'LITERAL_STRING', '" + title + "')",
-    '    while true do',
-    '        Wait(0)',
-    '        Citizen.InvokeNative(0xC65A45D4453C2627, PromptGroupId, groupLabel, 1) -- UiPromptSetActiveGroupThisFrame',
-    ...promptItems.value.map(
-      (_, i) =>
-        `        if Citizen.InvokeNative(0xE0F65F0640EF0617, p${i + 1}) then\n            print('Triggered prompt ${i + 1}')\n        end`
-    ),
-    '    end',
-    'end)',
-    '',
-    "AddEventHandler('onResourceStop', function(res)",
-    '    if res ~= GetCurrentResourceName() then return end',
-    '    for _, p in ipairs(CreatedPrompts) do',
-    '        Citizen.InvokeNative(0x00EDE88D4D13CF59, p) -- UiPromptDelete',
-    '    end',
-    'end)',
-  ];
-  return lines.join('\n');
-});
 
 // ==================== 3. VISUAL PED / VEHICLE / OBJECT / BLIP BROWSER ====================
 const assetKind = ref<'ped' | 'vehicle' | 'object' | 'blip'>('ped');
@@ -516,7 +239,7 @@ async function copyText(txt: string, label: string) {
 <template>
   <div class="ra-shell">
     <!-- Top Mode Switcher -->
-    <header class="ra-header">
+    <header v-if="!embedded" class="ra-header">
       <div class="ra-brand">
         <Package :size="15" class="ra-ico" />
         <span class="ra-title">No-Code RedM Resource Studio</span>
@@ -537,7 +260,7 @@ async function copyText(txt: string, label: string) {
     <!-- MODE 1: UNIFIED 1-CLICK RESOURCE ASSEMBLER -->
     <div v-if="studioMode === 'assembler'" class="ra-assembler">
       <aside class="ra-config">
-        <div class="cfg-sec">
+        <div v-if="!embedded" class="cfg-sec">
           <h3>Resource Identity</h3>
           <label class="cfg-field">
             <span>Resource Folder Name</span>
@@ -560,7 +283,7 @@ async function copyText(txt: string, label: string) {
         </div>
 
         <div class="cfg-sec">
-          <h3>Live Studio Inputs Wired Automatically</h3>
+          <h3>Parts included in {{ resourceName }}</h3>
           <label class="studio-link-card" :class="{ on: includeMap }">
             <input v-model="includeMap" type="checkbox" />
             <MapPin :size="15" class="card-ico map" />
@@ -590,12 +313,26 @@ async function copyText(txt: string, label: string) {
             </div>
             <CheckCircle2 v-if="includeNui" :size="14" class="chk" />
           </label>
+
+          <label class="studio-link-card" :class="{ on: includePrompts }">
+            <input v-model="includePrompts" type="checkbox" />
+            <KeyRound :size="15" class="card-ico flow" />
+            <div>
+              <strong>RDR2 Prompts</strong>
+              <span>{{ promptItems.length }} prompts · {{ promptStyle }} style</span>
+            </div>
+            <CheckCircle2 v-if="includePrompts" :size="14" class="chk" />
+          </label>
         </div>
 
         <div class="cfg-cta">
-          <button class="big-btn primary" :disabled="exporting" @click="exportFullResourceToWorkspace">
+          <button
+            class="big-btn primary"
+            :disabled="exporting"
+            @click="embedded ? emit('save-resource') : exportFullResourceToWorkspace()"
+          >
             <FolderPlus :size="14" />
-            <span>{{ workspaceRoot ? '1-Click Export Complete Resource' : '1-Click Assemble into Tabs' }}</span>
+            <span>{{ embedded ? `Save ${resourceName}` : workspaceRoot ? '1-Click Export Complete Resource' : '1-Click Assemble into Tabs' }}</span>
           </button>
           <div class="cta-row">
             <button class="big-btn" @click="openAllAsTabs">
@@ -713,7 +450,21 @@ async function copyText(txt: string, label: string) {
         </div>
       </div>
 
-      <div class="as-grid">
+      <div v-if="assetLoading && assetResults.length === 0" class="as-grid">
+        <div v-for="n in 8" :key="n" class="as-card">
+          <div class="as-thumb skeleton" style="border-radius: 0"></div>
+          <div class="as-meta">
+            <div class="skeleton skeleton-line w-80"></div>
+            <div class="skeleton skeleton-line w-40"></div>
+          </div>
+        </div>
+      </div>
+      <div v-else-if="assetResults.length === 0" class="as-empty">
+        <Search :size="22" />
+        <strong>No {{ assetKind === 'object' ? 'props' : assetKind + 's' }} found{{ assetQuery ? ` for “${assetQuery}”` : '' }}</strong>
+        <span>Try a shorter name or a 0x hash. Make sure the RedLookup index is synced in Settings → RedLookup Data.</span>
+      </div>
+      <div v-else class="as-grid">
         <div v-for="item in assetResults" :key="item.id" class="as-card">
           <div class="as-thumb">
             <img
@@ -1062,6 +813,19 @@ async function copyText(txt: string, label: string) {
   font-size: 12px;
   outline: none;
 }
+.as-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 40px;
+  color: var(--muted);
+  text-align: center;
+}
+.as-empty strong { color: var(--text); font-size: 14px; }
+.as-empty span { max-width: 380px; font-size: 12px; line-height: 1.5; }
 .as-grid {
   flex: 1;
   overflow-y: auto;

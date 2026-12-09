@@ -15,6 +15,23 @@
   --radius-pill: 999px;
 
   --row-pad: 8px;
+
+  /* Semantic aliases (so every component resolves to the same theme tokens) */
+  --accent: var(--acc);
+  --acc-color: var(--acc);
+  --bg-0: var(--code);
+  --bg-1: var(--bar);
+  --bg-2: var(--subtle);
+  --bg-3: var(--chip);
+  --text-1: var(--text);
+  --text-2: var(--text2);
+  --text-3: var(--muted);
+  --border: var(--line);
+  --border-strong: var(--line2);
+  --elev: var(--surface);
+  --gold: #d4a24c;
+  --font-mono: var(--mono);
+  --font-sans: var(--sans);
 }
 
 /* Dark Theme (Default Saloon Dark — exact RedLookup hexes) */
@@ -384,4 +401,117 @@ select:focus-visible,
 textarea:focus-visible {
   outline: 1.5px solid var(--acc-border);
   outline-offset: 1px;
+}
+
+/* ==========================================================================
+   Scout Motion System — consistent, calm, fast (Apple/Material-inspired)
+   ========================================================================== */
+:root {
+  --dur-fast: 120ms;
+  --dur-med: 200ms;
+  --dur-slow: 320ms;
+}
+
+button,
+[role='button'],
+select,
+input,
+textarea {
+  transition:
+    background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-med) var(--ease),
+    opacity var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
+}
+button:not(:disabled):active {
+  transform: scale(0.97);
+}
+button:disabled {
+  cursor: not-allowed;
+}
+
+/* Every surface swapped into the editor area eases in instead of popping */
+.editor-area > *,
+.side-panel > *,
+.bottom-panel > * {
+  animation: scout-surface-in var(--dur-med) var(--ease) both;
+}
+@keyframes scout-surface-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Popovers, menus & dialogs scale in from their anchor */
+.ctx-menu,
+.context-menu,
+.cmd-palette,
+.palette,
+.palette-card,
+.model-popover,
+.mention-popover {
+  animation: scout-pop-in 170ms var(--spring) both;
+}
+@keyframes scout-pop-in {
+  from { opacity: 0; transform: scale(0.97) translateY(-3px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Shimmer skeleton loader */
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--chip);
+}
+.skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.06), transparent);
+  animation: scout-shimmer 1.25s ease-in-out infinite;
+}
+:root[data-theme='light'] .skeleton::after {
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.7), transparent);
+}
+@keyframes scout-shimmer {
+  100% { transform: translateX(100%); }
+}
+.skeleton-line { height: 10px; margin: 7px 0; }
+.skeleton-line.w-40 { width: 40%; }
+.skeleton-line.w-60 { width: 60%; }
+.skeleton-line.w-80 { width: 80%; }
+
+/* Indeterminate hairline progress (top of panels while loading) */
+.scout-progress {
+  position: relative;
+  height: 2px;
+  overflow: hidden;
+  background: transparent;
+}
+.scout-progress::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 35%;
+  border-radius: 999px;
+  background: var(--acc);
+  animation: scout-progress 1s var(--ease) infinite;
+}
+@keyframes scout-progress {
+  0% { left: -35%; }
+  100% { left: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
 }

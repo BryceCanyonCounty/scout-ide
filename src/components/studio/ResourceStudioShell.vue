@@ -1,0 +1,828 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import {
+  LayoutDashboard,
+  MapPin,
+  Workflow,
+  Database,
+  MonitorPlay,
+  KeyRound,
+  Boxes,
+  Sparkles,
+  FileCode2,
+  Copy,
+  Check,
+  Eye,
+  Columns2,
+  Code2,
+  Package,
+  ChevronDown,
+  ChevronRight,
+  Plus,
+  Save,
+} from 'lucide-vue-next';
+import { flowStudioState } from '@/components/flow/flowModel';
+import type { ResourceInfo } from '@/composables/useBackend';
+import {
+  RESOURCE_PARTS,
+  partCounts,
+  partEnabled,
+  partCode,
+  resourceName,
+  framework,
+  assembledFiles,
+  resourcePath,
+  resourceIsExisting,
+  hasUnsavedChanges,
+  lastSavedAt,
+  startDraftResource,
+  type ResourcePartId,
+} from '@/composables/useResourceProject';
+
+export type StudioViewMode = 'visual' | 'split' | 'code';
+
+const props = defineProps<{
+  part: ResourcePartId;
+  viewMode: StudioViewMode;
+  resources: ResourceInfo[];
+  workspaceRoot: string | null;
+  saving?: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: 'update:part', v: ResourcePartId): void;
+  (e: 'update:viewMode', v: StudioViewMode): void;
+  (e: 'ask-scout', part: ResourcePartId): void;
+  (e: 'open-files', files: Array<{ path: string; name: string; content: string; context: string }>): void;
+  (e: 'bind', resource: ResourceInfo): void;
+  (e: 'save'): void;
+}>();
+
+const menuOpen = ref(false);
+const draftName = ref('');
+
+function createDraft() {
+  const name = draftName.value.trim();
+  if (!name) return;
+  draftName.value = '';
+  menuOpen.value = false;
+  try {
+    startDraftResource(name);
+  } catch (err) {
+    console.error('[Resource Studio] could not start draft', err);
+  }
+}
+
+function renameDraft(ev: Event) {
+  const v = (ev.target as HTMLInputElement).value.replace(/[^a-zA-Z0-9_-]/g, '_');
+  resourceName.value = v;
+}
+
+function shortPath(p: string): string {
+  if (props.workspaceRoot && p.startsWith(props.workspaceRoot)) {
+    const rel = p.slice(props.workspaceRoot.length).replace(/^[\\/]/, '');
+    return `${props.workspaceRoot.split(/[\\/]/).pop()}/${rel.replace(/\\/g, '/')}`;
+  }
+  return p.replace(/\\/g, '/');
+}
+
+const statusLabel = computed(() => {
+  if (!resourcePath.value) return 'Draft';
+  if (!lastSavedAt.value) return resourceIsExisting.value ? 'Linked' : 'Not saved';
+  return hasUnsavedChanges.value ? 'Unsaved changes' : 'Saved';
+});
+const statusTone = computed(() => {
+  if (!resourcePath.value) return 'tone-draft';
+  if (!lastSavedAt.value || hasUnsavedChanges.value) return 'tone-pending';
+  return 'tone-ok';
+});
+const statusTitle = computed(() =>
+  resourcePath.value
+    ? resourceIsExisting.value
+      ? 'Editing an existing resource. Studio parts are saved into its scout/ folder so your hand-written files are never overwritten.'
+      : 'Saved as a full resource folder in your workspace.'
+    : 'This resource only exists in Scout IDE so far. Click "Save to Workspace" to create the folder.'
+);
+const saveTitle = computed(() =>
+  resourcePath.value
+    ? resourceIsExisting.value
+      ? `Write generated parts to ${shortPath(resourcePath.value)}/scout/ (never overwrites your own files)`
+      : `Write files to ${shortPath(resourcePath.value)}`
+    : 'Create this resource folder in your workspace'
+);
+
+function closeMenu() {
+  menuOpen.value = false;
+}
+onMounted(() => window.addEventListener('click', closeMenu));
+onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
+
+const ICONS: Record<ResourcePartId, unknown> = {
+  overview: LayoutDashboard,
+  map: MapPin,
+  logic: Workflow,
+  database: Database,
+  interface: MonitorPlay,
+  prompts: KeyRound,
+  assets: Boxes,
+};
+
+const activeDef = computed(() => RESOURCE_PARTS.find((p) => p.id === props.part) ?? RESOURCE_PARTS[0]);
+// Overview / Prompts / Assets already render their own code previews inline — Split/Code add nothing there.
+const supportsCodeView = computed(() => !['overview', 'prompts', 'assets'].includes(props.part));
+const effectiveView = computed<StudioViewMode>(() => (supportsCodeView.value ? props.viewMode : 'visual'));
+const code = computed(() => partCode(props.part));
+const codeLines = computed(() => code.value.code.split('\n'));
+const copied = ref(false);
+
+const fileCount = computed(() => {
+  const f = assembledFiles.value;
+  return [f.fxmanifest, f.configLua, f.clientLua, f.serverLua, f.sql, f.html].filter((s) => s && !s.startsWith('-- No SQL') && !s.startsWith('<!-- Visual NUI disabled')).length;
+});
+
+async function copyCode() {
+  try {
+    await navigator.clipboard.writeText(code.value.code);
+    copied.value = true;
+    window.setTimeout(() => (copied.value = false), 1200);
+  } catch {
+    // ignore
+  }
+}
+
+function openAsFiles() {
+  const f = assembledFiles.value;
+  emit('open-files', [
+    { path: `${f.res}/fxmanifest.lua`, name: 'fxmanifest.lua', content: f.fxmanifest, context: 'manifest' },
+    { path: `${f.res}/config.lua`, name: 'config.lua', content: f.configLua, context: 'shared' },
+    { path: `${f.res}/client/main.lua`, name: 'main.lua', content: f.clientLua, context: 'client' },
+    { path: `${f.res}/server/main.lua`, name: 'main.lua', content: f.serverLua, context: 'server' },
+  ]);
+}
+</script>
+
+<template>
+  <div class="studio" :class="[`view-${effectiveView}`, { 'parts-compact': effectiveView === 'split' }]">
+    <!-- Resource identity + approach switcher (one resource, three ways to build it) -->
+    <header class="st-head">
+      <div class="st-id">
+        <div class="res-anchor" @click.stop>
+          <button class="res-switch" :class="{ open: menuOpen }" title="Switch which resource you're editing" @click="menuOpen = !menuOpen">
+            <span class="res-ico"><Package :size="16" /></span>
+            <span class="res-text">
+              <strong class="res-name">{{ resourceName || 'untitled_resource' }}</strong>
+              <small class="res-path">{{ resourcePath ? shortPath(resourcePath) : 'Draft — not saved to disk yet' }}</small>
+            </span>
+            <ChevronDown :size="14" class="res-chev" />
+          </button>
+          <Transition name="res-pop">
+            <div v-if="menuOpen" class="res-menu">
+              <div class="res-sec">Edit a resource in this workspace</div>
+              <div v-if="!workspaceRoot" class="res-empty">Open a workspace folder to edit your existing resources.</div>
+              <div v-else-if="!resources.length" class="res-empty">No resources (fxmanifest.lua) found in this workspace yet.</div>
+              <div v-else class="res-list">
+                <button
+                  v-for="r in resources"
+                  :key="r.path"
+                  class="res-item"
+                  :class="{ current: r.path === resourcePath }"
+                  :title="r.path"
+                  @click="menuOpen = false; emit('bind', r)"
+                >
+                  <Package :size="13" />
+                  <span class="res-item-name">{{ r.name }}</span>
+                  <span class="res-item-cat">{{ r.category || 'root' }}</span>
+                  <Check v-if="r.path === resourcePath" :size="13" class="res-check" />
+                </button>
+              </div>
+              <div class="res-sec">Or start something new</div>
+              <form class="res-new" @submit.prevent="createDraft">
+                <input v-model="draftName" placeholder="new_resource_name" spellcheck="false" />
+                <button type="submit" :disabled="!draftName.trim()"><Plus :size="13" /> New</button>
+              </form>
+              <template v-if="!resourceIsExisting">
+                <div class="res-sec">Rename this draft</div>
+                <input
+                  :value="resourceName"
+                  class="res-rename"
+                  spellcheck="false"
+                  aria-label="Resource name"
+                  @input="renameDraft"
+                  @keydown.enter="menuOpen = false"
+                />
+              </template>
+            </div>
+          </Transition>
+        </div>
+
+        <span class="res-status" :class="statusTone" :title="statusTitle">
+          <span class="dot"></span>{{ statusLabel }}
+        </span>
+
+        <select v-model="framework" class="st-select" aria-label="Framework" title="Framework this resource targets">
+          <option value="vorp">VORP</option>
+          <option value="feather">Feather</option>
+          <option value="bcc">BCC</option>
+          <option value="rsg">RSG</option>
+          <option value="standalone">Standalone</option>
+        </select>
+        <select v-model="flowStudioState.dbDriver" class="st-select" aria-label="Database driver" title="Database driver">
+          <option value="oxmysql">oxmysql</option>
+          <option value="feathersql">FeatherSQL</option>
+        </select>
+      </div>
+
+      <div class="st-approach" :class="{ disabled: !supportsCodeView }" role="tablist" aria-label="How do you want to build?">
+        <button :class="{ active: effectiveView === 'visual' }" title="Build visually" @click="emit('update:viewMode', 'visual')">
+          <Eye :size="13" /> Visual
+        </button>
+        <button
+          :class="{ active: effectiveView === 'split' }"
+          :disabled="!supportsCodeView"
+          :title="supportsCodeView ? 'Visual + live code side by side' : 'This part already shows its code inline'"
+          @click="emit('update:viewMode', 'split')"
+        >
+          <Columns2 :size="13" /> Split
+        </button>
+        <button
+          :class="{ active: effectiveView === 'code' }"
+          :disabled="!supportsCodeView"
+          :title="supportsCodeView ? 'See the exact code this part produces' : 'This part already shows its code inline'"
+          @click="emit('update:viewMode', 'code')"
+        >
+          <Code2 :size="13" /> Code
+        </button>
+      </div>
+
+      <div class="st-actions">
+        <button class="st-btn ai" title="Ask Scout AI to work on this part" @click="emit('ask-scout', part)">
+          <Sparkles :size="13" /> Ask Scout
+        </button>
+        <button class="st-btn" title="Open the compiled resource files in the editor to hand-code them" @click="openAsFiles">
+          <FileCode2 :size="13" /> Open as Code
+        </button>
+        <button
+          class="st-btn save"
+          :class="{ pending: hasUnsavedChanges }"
+          :disabled="saving"
+          :title="saveTitle"
+          @click="emit('save')"
+        >
+          <Save :size="13" /> {{ saving ? 'Saving…' : resourcePath ? 'Save' : 'Save to Workspace' }}
+        </button>
+      </div>
+    </header>
+
+    <div class="st-body">
+      <!-- Parts outline -->
+      <nav class="st-parts" aria-label="Resource parts">
+        <div class="st-parts-label">Parts of <span>{{ resourceName || 'this resource' }}</span></div>
+        <button
+          v-for="p in RESOURCE_PARTS"
+          :key="p.id"
+          class="st-part"
+          :class="{ active: part === p.id, dim: !partEnabled[p.id] }"
+          :title="`${p.hint} → ${p.compilesTo}`"
+          @click="emit('update:part', p.id)"
+        >
+          <component :is="ICONS[p.id]" :size="15" class="st-part-ico" />
+          <span class="st-part-text">
+            <strong>{{ p.label }}</strong>
+            <small>{{ p.hint }}</small>
+          </span>
+          <span v-if="partCounts[p.id] !== null" class="st-count">{{ partCounts[p.id] }}</span>
+        </button>
+
+        <div class="st-flow-note">
+          <span class="dot"></span>
+          All parts compile into <strong>{{ fileCount }} files</strong> of one resource. Edit visually, ask Scout, or open as code — it's the same project.
+        </div>
+      </nav>
+
+      <!-- Visual stage (kept mounted in Code view so maps / canvases never reset) -->
+      <section v-show="effectiveView !== 'code'" class="st-stage">
+        <div class="st-crumb">
+          <span class="st-crumb-res"><Package :size="12" /> {{ resourceName }}</span>
+          <ChevronRight :size="12" class="st-crumb-sep" />
+          <span class="st-crumb-part">{{ activeDef.label }}</span>
+          <span class="st-crumb-to">compiles to {{ activeDef.compilesTo }}</span>
+        </div>
+        <div class="st-stage-body">
+          <slot />
+        </div>
+      </section>
+
+      <!-- Live code pane: exactly what this part compiles to -->
+      <aside v-if="effectiveView !== 'visual'" class="st-code">
+        <div class="st-code-head">
+          <FileCode2 :size="13" />
+          <span class="st-code-file">{{ code.file }}</span>
+          <span class="st-live"><span class="dot"></span>Live</span>
+          <button class="st-icon" :title="copied ? 'Copied' : 'Copy'" @click="copyCode">
+            <Check v-if="copied" :size="13" />
+            <Copy v-else :size="13" />
+          </button>
+        </div>
+        <div class="st-code-body">
+          <div class="st-gutter">
+            <span v-for="(_, i) in codeLines" :key="i">{{ i + 1 }}</span>
+          </div>
+          <pre class="st-pre"><code>{{ code.code }}</code></pre>
+        </div>
+        <div class="st-code-foot">
+          {{ activeDef.label }} → {{ activeDef.compilesTo }}
+        </div>
+      </aside>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.studio {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.st-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 12px;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.st-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.st-kicker {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.st-name {
+  min-width: 120px;
+  max-width: 230px;
+  flex: 0 1 200px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
+  transition: border-color 140ms var(--ease), background 140ms var(--ease);
+}
+.st-name:hover { background: var(--chip); }
+.st-name:focus { border-color: var(--acc-border); background: var(--code); }
+.st-select {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 7px;
+  border: 1px solid var(--line2);
+  background: var(--code);
+  color: var(--text2);
+  font-size: 11.5px;
+}
+.st-approach {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 9px;
+  background: var(--code);
+  border: 1px solid var(--line);
+}
+.st-approach button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 160ms var(--ease), color 160ms var(--ease);
+}
+.st-approach button:hover:not(:disabled) { color: var(--text); }
+.st-approach button:disabled { opacity: 0.35; }
+.st-approach button.active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), inset 0 0 0 1px var(--line2);
+}
+.st-actions { display: flex; gap: 6px; flex: 1; justify-content: flex-end; }
+
+/* ---------- Resource switcher: always obvious WHICH resource you're editing ---------- */
+.res-anchor { position: relative; min-width: 0; }
+.res-switch {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 300px;
+  padding: 3px 9px 3px 4px;
+  border-radius: 10px;
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+.res-switch:hover,
+.res-switch.open { border-color: var(--acc-border); box-shadow: 0 0 0 3px var(--acc-soft); }
+.res-ico {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: var(--acc-soft);
+  color: var(--acc);
+  border: 1px solid var(--acc-border);
+}
+.res-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.2; }
+.res-name {
+  font-family: var(--mono);
+  font-size: 13.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.res-path {
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.res-chev { color: var(--muted); flex-shrink: 0; transition: transform 180ms var(--ease); }
+.res-switch.open .res-chev { transform: rotate(180deg); }
+.res-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 90;
+  width: 330px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line2);
+  box-shadow: var(--shadow);
+  transform-origin: top left;
+}
+.res-sec {
+  padding: 8px 8px 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.res-empty { padding: 6px 8px 8px; font-size: 11.5px; color: var(--muted); }
+.res-list { max-height: 240px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+.res-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.res-item:hover { background: var(--chip); }
+.res-item.current { background: var(--acc-soft); }
+.res-item-name { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.res-item-cat { font-size: 10.5px; color: var(--muted); }
+.res-check { color: var(--acc); }
+.res-new { display: flex; gap: 6px; padding: 2px 4px 6px; }
+.res-new input,
+.res-rename {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line2);
+  background: var(--code);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  outline: none;
+}
+.res-rename { width: calc(100% - 8px); margin: 0 4px 6px; }
+.res-new input:focus,
+.res-rename:focus { border-color: var(--acc-border); }
+.res-new button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: none;
+  background: var(--acc);
+  color: var(--on-acc);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.res-pop-enter-active { transition: opacity 140ms var(--ease), transform 180ms var(--spring); }
+.res-pop-leave-active { transition: opacity 100ms var(--ease), transform 100ms var(--ease); }
+.res-pop-enter-from,
+.res-pop-leave-to { opacity: 0; transform: scale(0.97) translateY(-4px); }
+
+.res-status {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--line2);
+  color: var(--muted);
+}
+.res-status .dot { margin-right: 6px; }
+.res-status.tone-draft { color: var(--warn); border-color: var(--warn-line); background: var(--warn-bg); }
+.res-status.tone-draft .dot { background: var(--warn); }
+.res-status.tone-pending { color: var(--warn); border-color: var(--warn-line); background: var(--warn-bg); }
+.res-status.tone-pending .dot { background: var(--warn); animation: res-blink 1.6s var(--ease) infinite; }
+.res-status.tone-ok { color: var(--ok); border-color: var(--ok-line); background: var(--ok-bg); }
+@keyframes res-blink { 50% { opacity: 0.35; } }
+
+.st-btn.save {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: var(--on-acc);
+}
+.st-btn.save:hover:not(:disabled) { filter: brightness(1.08); border-color: var(--acc); }
+.st-btn.save.pending { box-shadow: 0 0 0 3px var(--acc-soft); }
+
+/* ---------- Stage breadcrumb: "you are editing X of Y" ---------- */
+.st-crumb {
+  height: 28px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.st-crumb-res {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-weight: 600;
+  color: var(--acc);
+}
+.st-crumb-sep { color: var(--faint); }
+.st-crumb-part { font-weight: 600; color: var(--text); }
+.st-crumb-to { margin-left: 6px; color: var(--muted); font-family: var(--mono); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; }
+.st-stage-body { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+.st-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line2);
+  background: var(--subtle);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.st-btn:hover { border-color: var(--acc-border); }
+.st-btn.ai {
+  background: var(--acc-soft);
+  border-color: var(--acc-border);
+  color: var(--acc);
+}
+
+.st-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.st-parts {
+  width: 228px;
+  flex-shrink: 0;
+  padding: 10px 8px;
+  border-right: 1px solid var(--line);
+  background: var(--bar);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  transition: width 220ms var(--ease);
+}
+.st-parts-label {
+  padding: 2px 8px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.st-parts-label span { color: var(--acc); text-transform: none; letter-spacing: 0; font-family: var(--mono); }
+.st-part {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  border: none;
+  background: transparent;
+  color: var(--text2);
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.st-part:hover { background: var(--chip); color: var(--text); }
+.st-part.active { background: var(--acc-soft); color: var(--text); }
+.st-part.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--acc);
+}
+.st-part.dim { opacity: 0.5; }
+.st-part-ico { flex-shrink: 0; color: var(--muted); }
+.st-part.active .st-part-ico { color: var(--acc); }
+.st-part-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.st-part-text strong { font-size: 12.5px; font-weight: 600; }
+.st-part-text small {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.st-count {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--code);
+  border: 1px solid var(--line2);
+  font-family: var(--mono);
+  font-size: 10px;
+  text-align: center;
+  color: var(--text2);
+}
+.st-flow-note {
+  margin-top: auto;
+  padding: 10px;
+  border-radius: 9px;
+  background: var(--code);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.st-flow-note strong { color: var(--text); }
+.dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--ok);
+  vertical-align: middle;
+}
+
+.st-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.st-stage-body > :deep(*) { animation: stage-in 220ms var(--ease) both; }
+@keyframes stage-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+.st-code {
+  position: relative;
+  z-index: 5;
+  flex: 0 0 auto;
+  width: 34%;
+  min-width: 300px;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line);
+  background: var(--code);
+  animation: code-in 220ms var(--ease) both;
+}
+.view-code .st-code { width: auto; max-width: none; flex: 1 1 auto; border-left: none; }
+.parts-compact .st-parts { width: 64px; }
+.parts-compact .st-part-text,
+.parts-compact .st-count,
+.parts-compact .st-flow-note,
+.parts-compact .st-parts-label { display: none; }
+.parts-compact .st-part { justify-content: center; }
+@keyframes code-in {
+  from { opacity: 0; transform: translateX(10px); }
+  to { opacity: 1; transform: none; }
+}
+.st-code-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.st-code-file { flex: 1; font-family: var(--mono); color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-live { display: inline-flex; align-items: center; font-size: 10.5px; color: var(--ok); }
+.st-icon {
+  display: inline-flex;
+  padding: 4px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.st-icon:hover { background: var(--chip); color: var(--text); }
+.st-code-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.st-gutter {
+  position: sticky;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding: 10px 10px 10px 12px;
+  color: var(--muted);
+  opacity: 0.55;
+  user-select: none;
+  background: var(--code);
+}
+.st-pre {
+  margin: 0;
+  padding: 10px 14px 10px 4px;
+  color: var(--text);
+  white-space: pre;
+}
+.st-code-foot {
+  padding: 6px 10px;
+  border-top: 1px solid var(--line);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+@media (max-width: 1180px) {
+  .st-parts { width: 64px; }
+  .st-part-text, .st-count, .st-flow-note, .st-parts-label { display: none; }
+  .st-part { justify-content: center; }
+  .st-kicker { display: none; }
+}
+</style>

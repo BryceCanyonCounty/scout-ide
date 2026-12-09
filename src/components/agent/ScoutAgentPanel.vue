@@ -774,7 +774,7 @@ onBeforeUnmount(() => {
           </span>
           <span v-for="(att, idx) in attachedItems" :key="`${att.kind}-${att.label}`" class="ctx-chip mention">
             <span>@{{ att.kind }}: {{ att.label }}</span>
-            <button class="chip-x" title="Remove context" @click="removeAttachment(idx)">
+            <button class="chip-x" title="Remove context" @click.stop="removeAttachment(idx)">
               <X :size="10" />
             </button>
           </span>
@@ -1466,6 +1466,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 6px;
   padding-top: 2px;
+  min-width: 0;
 }
 .bar-left,
 .bar-right {
@@ -1473,6 +1474,8 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 5px;
 }
+.bar-left { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.bar-right { flex-shrink: 0; }
 .pill-ctl {
   display: inline-flex;
   align-items: center;
@@ -1496,11 +1499,15 @@ onBeforeUnmount(() => {
 }
 .model-ctl {
   max-width: 155px;
+  min-width: 0;
+  flex: 0 1 auto;
 }
+.picker-anchor { min-width: 0; display: flex; }
 .model-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 .ctx-pct {
   font-family: var(--mono);
