@@ -148,6 +148,8 @@ const selectedTable = computed(
 const filteredCatalog = computed(() => {
   const q = browserSearch.value.trim().toLowerCase();
   return FLOW_NODE_CATALOG.filter((item) => {
+    // A "Starts when…" step begins a chain, so it can never come after another step.
+    if (chainFromNodeId.value && item.category === 'trigger') return false;
     if (browserCategory.value !== 'all' && item.category !== browserCategory.value) return false;
     if (!q) return true;
     return (
@@ -159,17 +161,174 @@ const filteredCatalog = computed(() => {
   });
 });
 
+// ---------- Words for people who have never programmed ----------
+/** What usually comes next after each kind of step, best first. */
+const NEXT_SUGGESTIONS: Record<FlowNodeKind, FlowNodeKind[]> = {
+  trigger_command: ['act_notify', 'act_nui', 'fw_session', 'act_blip'],
+  trigger_prompt: ['act_nui', 'act_notify', 'fw_session', 'fw_money'],
+  trigger_nui: ['fw_session', 'fw_money', 'fw_item', 'act_notify'],
+  trigger_netevent: ['fw_session', 'fw_money', 'fw_item', 'db_select', 'db_insert'],
+  fw_session: ['fw_money', 'fw_item', 'db_select', 'db_insert'],
+  fw_money: ['fw_item', 'db_insert', 'act_notify'],
+  fw_item: ['act_notify', 'db_insert', 'fw_money'],
+  db_select: ['act_nui', 'act_notify', 'db_update'],
+  db_insert: ['act_notify', 'act_nui'],
+  db_update: ['act_notify', 'act_nui'],
+  act_nui: ['act_notify'],
+  act_notify: ['act_nui', 'act_blip'],
+  act_blip: ['act_notify'],
+};
+
+/** One plain sentence saying what a step does with its current settings. */
+function describeNode(n: FlowNode): string {
+  const c = n.config;
+  switch (n.kind) {
+    case 'trigger_command':
+      return c.command ? `When a player types /${c.command}` : 'When a player types a command';
+    case 'trigger_prompt':
+      return `When a player holds the key for "${c.label || 'Interact'}"`;
+    case 'trigger_nui':
+      return `When the "${c.callbackName || '?'}" button is clicked`;
+    case 'trigger_netevent':
+      return `When the server hears "${c.eventName || '?'}"`;
+    case 'fw_session':
+      return c.requireJob ? `Check the player is a ${c.requireJob}` : 'Find the player’s character';
+    case 'fw_money':
+      return `${c.mode === 'add' ? 'Give' : 'Take'} ${c.currency === 'gold' ? '' : '$'}${c.amount || '?'}${c.currency === 'gold' ? ' gold' : ''}`;
+    case 'fw_item':
+      return `${c.mode === 'remove' ? 'Take' : 'Give'} ${c.count || 1} × ${c.item || '?'}`;
+    case 'db_select':
+      return `Look up saved rows in ${c.table || '?'}`;
+    case 'db_insert':
+      return `Save a new row in ${c.table || '?'}`;
+    case 'db_update':
+      return `Change ${c.setCol || 'a value'} in ${c.table || '?'}`;
+    case 'act_nui':
+      return `Tell the interface to "${c.action || 'open'}"`;
+    case 'act_notify':
+      return c.message ? `Show: "${c.message.slice(0, 48)}"` : c.title ? `Send "${c.title}"` : 'Show a message';
+    case 'act_blip':
+      return `Put "${c.label || 'a marker'}" on the map`;
+    default:
+      return n.subtitle;
+  }
+}
+
+/** Longer help shown at the top of a step's settings. */
+const STEP_HELP: Partial<Record<FlowNodeKind, string>> = {
+  trigger_command: 'Starts this chain when a player types the command in chat. Everything connected after it runs in order.',
+  trigger_prompt: 'Shows a “hold key” prompt when the player stands near a spot. Holding the key starts this chain.',
+  trigger_nui: 'Starts when a button in your interface is clicked. The button’s action name must match the one here.',
+  trigger_netevent: 'Starts on the server when a player’s game sends this message. Use it for anything that must be trusted, like money or items.',
+  fw_session: 'Makes sure the player is logged in with a character before anything else happens.',
+  fw_money: 'Takes money from the player (for a purchase) or gives it (for a reward). Runs on the server so players can’t cheat it.',
+  fw_item: 'Puts an item in the player’s satchel or takes one out.',
+  db_select: 'Reads information you saved earlier, such as a player’s orders.',
+  db_insert: 'Saves new information so it is still there after a restart.',
+  db_update: 'Changes information you already saved.',
+  act_nui: 'Opens, closes or updates your on-screen interface.',
+  act_notify: 'Shows the player a short message.',
+  act_blip: 'Adds a marker to the player’s map.',
+};
+
+function hasIncoming(id: string) {
+  return flowEdges.value.some((e) => e.to === id);
+}
+function hasOutgoing(id: string) {
+  return flowEdges.value.some((e) => e.from === id);
+}
+
+/** A friendly warning when a step will not do what a beginner expects, or null when it is fine. */
+function nodeIssue(n: FlowNode): string | null {
+  const c = n.config;
+  if (n.kind === 'trigger_command' && !c.command) return 'Type the command name in its settings.';
+  if (n.kind === 'trigger_nui' && !c.callbackName) return 'Type the button’s action name in its settings.';
+  if (n.kind === 'trigger_netevent' && !c.eventName) return 'Give this message a name in its settings.';
+  if (n.kind === 'fw_item' && !c.item) return 'Pick which item in its settings.';
+  if (n.category === 'database' && !c.table) return 'Pick a table in its settings.';
+  if (n.category === 'trigger' && !hasOutgoing(n.id)) return 'Nothing happens yet. Drag from + to add what happens next.';
+  if (n.category !== 'trigger' && !hasIncoming(n.id)) return 'This never runs. Connect a “Starts when…” step to it.';
+  return null;
+}
+
+const issueCount = computed(() => flowNodes.value.filter((n) => nodeIssue(n)).length);
+
+// ---------- Drop a wire on empty space to pick the next step there ----------
+const dropMenu = ref<{ left: number; top: number; worldX: number; worldY: number; fromId: string } | null>(null);
+const dropSearch = ref('');
+const dropInputRef = ref<HTMLInputElement | null>(null);
+
+const dropOptions = computed(() => {
+  const menu = dropMenu.value;
+  if (!menu) return { suggested: [], others: [] };
+  const from = flowNodes.value.find((n) => n.id === menu.fromId);
+  const q = dropSearch.value.trim().toLowerCase();
+  const matches = (item: (typeof FLOW_NODE_CATALOG)[number]) =>
+    !q ||
+    item.title.toLowerCase().includes(q) ||
+    item.subtitle.toLowerCase().includes(q) ||
+    (item.keywords ?? '').toLowerCase().includes(q);
+  const usable = FLOW_NODE_CATALOG.filter((i) => i.category !== 'trigger' && matches(i));
+  const order = from ? NEXT_SUGGESTIONS[from.kind] ?? [] : [];
+  const suggested = order
+    .map((k) => usable.find((i) => i.kind === k))
+    .filter((i): i is (typeof FLOW_NODE_CATALOG)[number] => Boolean(i));
+  const others = usable.filter((i) => !order.includes(i.kind));
+  return { suggested, others };
+});
+
+function openDropMenu(clientX: number, clientY: number, fromId: string) {
+  const rect = canvasEl.value?.getBoundingClientRect();
+  if (!rect) return;
+  const world = screenToWorld(clientX, clientY);
+  const menuW = 300;
+  const menuH = 380;
+  dropSearch.value = '';
+  dropMenu.value = {
+    left: Math.min(Math.max(8, clientX - rect.left + 10), rect.width - menuW - 8),
+    top: Math.min(Math.max(8, clientY - rect.top - 20), rect.height - menuH - 8),
+    worldX: world.x,
+    worldY: world.y,
+    fromId,
+  };
+  nextTick(() => dropInputRef.value?.focus());
+}
+
+function pickDropOption(kind: FlowNodeKind) {
+  const menu = dropMenu.value;
+  if (!menu) return;
+  pushHistory();
+  const node = createFlowNode(
+    kind,
+    Math.round(menu.worldX / 16) * 16,
+    Math.round((menu.worldY - NODE_H / 2) / 16) * 16
+  );
+  const from = flowNodes.value.find((n) => n.id === menu.fromId);
+  if (from) node.side = node.side ?? from.side;
+  flowNodes.value = [...flowNodes.value, node];
+  flowEdges.value = [...flowEdges.value, { id: `e_${Date.now()}`, from: menu.fromId, to: node.id }];
+  activeNodeId.value = node.id;
+  selectedNodeIds.value = [node.id];
+  dropMenu.value = null;
+}
+
+function onDropMenuEnter() {
+  const first = dropOptions.value.suggested[0] ?? dropOptions.value.others[0];
+  if (first) pickDropOption(first.kind);
+}
+
 // ---------- Plain words for what the inspector shows ----------
 const CATEGORY_LABELS: Record<FlowNodeCategory, string> = {
-  trigger: 'Trigger',
-  framework: 'Framework',
-  database: 'Database',
-  action: 'Action',
+  trigger: 'Starts when…',
+  framework: 'Player',
+  database: 'Saved data',
+  action: 'Show the player',
 };
 const SIDE_LABELS: Record<FlowNode['side'], string> = {
   client: "Runs in the player's game",
-  server: 'Runs on the server',
+  server: 'Runs on the server (safe from cheaters)',
 };
+const SIDE_SHORT: Record<FlowNode['side'], string> = { client: 'Game', server: 'Server' };
 /** Labels for the settings that have no hand-built control. The key itself is what the generator reads. */
 const CONFIG_LABELS: Record<string, string> = {
   command: 'Command (without the /)',
@@ -422,6 +581,7 @@ function onCanvasPointerDown(ev: PointerEvent) {
         activeNodeId.value = null;
         selectedEdgeId.value = null;
         nodeBrowserOpen.value = false;
+        dropMenu.value = null;
       }
       marquee.value = null;
       window.removeEventListener('pointermove', onMove);
@@ -541,6 +701,17 @@ function startDragWire(ev: PointerEvent, fromNode: FlowNode) {
         pt.y >= n.y - 16 &&
         pt.y <= n.y + NODE_H + 16
     );
+    if (!target) {
+      // Dropped on empty space: offer the steps that could go right there.
+      draftWire.value = null;
+      openDropMenu(e.clientX, e.clientY, fromNode.id);
+      return;
+    }
+    if (target.category === 'trigger') {
+      emit('toast', 'A “Starts when…” step begins its own chain, so nothing can lead into it.');
+      draftWire.value = null;
+      return;
+    }
     if (target) {
       const exists = flowEdges.value.some((ed) => ed.from === fromNode.id && ed.to === target.id);
       if (!exists) {
@@ -950,20 +1121,26 @@ onBeforeUnmount(() => {
               `cat-border-${node.category}`,
               {
                 selected: selectedNodeIds.includes(node.id) || activeNodeId === node.id,
-                'drop-ready': Boolean(draftWire && draftWire.fromId !== node.id),
+                'drop-ready': Boolean(draftWire && draftWire.fromId !== node.id && node.category !== 'trigger'),
+                'has-issue': Boolean(nodeIssue(node)),
               },
             ]"
             :style="{ left: `${node.x}px`, top: `${node.y}px`, width: `${NODE_W}px`, minHeight: `${NODE_H}px` }"
             role="button"
             tabindex="0"
             :aria-pressed="selectedNodeIds.includes(node.id) || activeNodeId === node.id"
-            :aria-label="`${node.title}. ${node.subtitle}. ${CATEGORY_LABELS[node.category]} step. Press Enter to change its settings.`"
+            :aria-label="`${describeNode(node)}. ${CATEGORY_LABELS[node.category]} step. Press Enter to change its settings.`"
             @pointerdown="startDragNode($event, node)"
             @keydown.enter.self.prevent="selectNodeFromKeyboard(node)"
             @keydown.space.self.prevent="selectNodeFromKeyboard(node)"
           >
-            <!-- Left Input Handle -->
-            <span class="port-in" title="Drop a connection here" aria-hidden="true"></span>
+            <!-- Left handle: where the previous step connects in. A “Starts when…” step has none. -->
+            <span
+              v-if="node.category !== 'trigger'"
+              class="port-in"
+              title="The step before connects here"
+              aria-hidden="true"
+            ></span>
 
             <div class="fn-head">
               <span class="fn-ico-box" :class="`bg-${node.category}`" aria-hidden="true">
@@ -972,31 +1149,23 @@ onBeforeUnmount(() => {
                 <Database v-else-if="node.category === 'database'" :size="14" />
                 <Send v-else :size="14" />
               </span>
-              <span class="fn-title">{{ node.title }}</span>
-              <span class="ctx-badge" :class="`ctx-${node.side}`" :title="ctxTitle(node.side)">{{ ctxShort(node.side) }}</span>
-            </div>
-
-            <div class="fn-sub">{{ node.subtitle }}</div>
-
-            <div class="fn-footer">
-              <span class="fn-chip mono">
-                {{
-                  node.config.callbackName ||
-                  node.config.table ||
-                  node.config.item ||
-                  node.config.command ||
-                  (node.config.amount ? `${node.config.mode || 'remove'} $${node.config.amount}` : '') ||
-                  node.config.action ||
-                  flowStudioState.framework
-                }}
+              <span class="fn-kicker" :class="node.category === 'trigger' ? 'k-when' : 'k-then'">
+                {{ node.category === 'trigger' ? 'When' : 'Then' }}
               </span>
+              <span class="fn-title">{{ node.title }}</span>
+              <span class="side-chip" :class="`side-${node.side}`" :title="SIDE_LABELS[node.side]">{{ SIDE_SHORT[node.side] }}</span>
             </div>
+
+            <div class="fn-say">{{ describeNode(node) }}</div>
+
+            <div v-if="nodeIssue(node)" class="fn-issue" role="note">{{ nodeIssue(node) }}</div>
+            <div v-else class="fn-sub">{{ node.subtitle }}</div>
 
             <!-- Right handle: drag to connect to another step, or click / press Enter to add the next step -->
             <button
               type="button"
               class="port-out"
-              title="Drag to another step to connect them, or click to add the next step"
+              title="Then…  Drag to an empty spot to choose what happens next, drag onto a step to connect it, or click"
               :aria-label="`Add the next step after ${node.title}`"
               @pointerdown="startDragWire($event, node)"
               @keydown.enter.prevent.stop="openNodeBrowser(node.id, 'nodes')"
@@ -1039,10 +1208,83 @@ onBeforeUnmount(() => {
           <template v-if="selectedEdgeId">
             Connection selected. Press <span class="kbd">Delete</span> to remove it, or <span class="kbd">Esc</span> to keep it.
           </template>
-          <template v-else>
-            Scroll to zoom. Hold <span class="kbd">Space</span> and drag to move around. Drag from a <strong>+</strong> to connect two steps.
-            To remove a connection, click it, then press <span class="kbd">Delete</span>.
+          <template v-else-if="issueCount">
+            {{ issueCount }} {{ issueCount === 1 ? 'step needs' : 'steps need' }} attention. Look for the yellow notes on the steps.
           </template>
+          <template v-else>
+            Every chain starts with a <strong>When</strong> step. Drag its <strong>+</strong> to an empty spot to choose what happens next.
+            Scroll to zoom, hold <span class="kbd">Space</span> and drag to move.
+          </template>
+        </div>
+
+        <!-- Pick the next step where a connection was dropped -->
+        <div
+          v-if="dropMenu"
+          class="drop-menu"
+          role="dialog"
+          aria-label="What should happen next?"
+          :style="{ left: `${dropMenu.left}px`, top: `${dropMenu.top}px` }"
+          @pointerdown.stop
+          @keydown.esc.stop.prevent="dropMenu = null"
+        >
+          <div class="dm-head">
+            <strong>What should happen next?</strong>
+            <button type="button" class="icon-x" title="Cancel (Esc)" aria-label="Cancel" @click="dropMenu = null"><X :size="14" aria-hidden="true" /></button>
+          </div>
+          <div class="fb-search-wrap">
+            <Search :size="13" class="muted" aria-hidden="true" />
+            <input
+              ref="dropInputRef"
+              v-model="dropSearch"
+              type="text"
+              aria-label="Search steps"
+              placeholder="Type: money, item, message, save…"
+              @keydown.enter.prevent="onDropMenuEnter"
+            />
+          </div>
+          <div class="dm-list">
+            <template v-if="dropOptions.suggested.length">
+              <div class="dm-sec">Usually next</div>
+              <button
+                v-for="item in dropOptions.suggested"
+                :key="item.kind"
+                type="button"
+                class="fb-item"
+                @click="pickDropOption(item.kind)"
+              >
+                <span class="fn-ico-box" :class="`bg-${item.category}`" aria-hidden="true">
+                  <Layers v-if="item.category === 'framework'" :size="13" />
+                  <Database v-else-if="item.category === 'database'" :size="13" />
+                  <Send v-else :size="13" />
+                </span>
+                <div class="fb-item-txt">
+                  <strong>{{ item.title }}</strong>
+                  <span>{{ item.subtitle }}</span>
+                </div>
+              </button>
+            </template>
+            <template v-if="dropOptions.others.length">
+              <div class="dm-sec">{{ dropOptions.suggested.length ? 'Everything else' : 'Steps' }}</div>
+              <button
+                v-for="item in dropOptions.others"
+                :key="item.kind"
+                type="button"
+                class="fb-item"
+                @click="pickDropOption(item.kind)"
+              >
+                <span class="fn-ico-box" :class="`bg-${item.category}`" aria-hidden="true">
+                  <Layers v-if="item.category === 'framework'" :size="13" />
+                  <Database v-else-if="item.category === 'database'" :size="13" />
+                  <Send v-else :size="13" />
+                </span>
+                <div class="fb-item-txt">
+                  <strong>{{ item.title }}</strong>
+                  <span>{{ item.subtitle }}</span>
+                </div>
+              </button>
+            </template>
+            <p v-if="!dropOptions.suggested.length && !dropOptions.others.length" class="fb-empty">No steps match. Try another word.</p>
+          </div>
         </div>
 
         <!-- Step picker (left overlay, only while open) -->
@@ -1077,10 +1319,10 @@ onBeforeUnmount(() => {
 
             <div class="fb-cats" role="group" aria-label="Kind of step">
               <button type="button" :class="{ active: browserCategory === 'all' }" :aria-pressed="browserCategory === 'all'" @click="browserCategory = 'all'">All</button>
-              <button type="button" :class="{ active: browserCategory === 'trigger' }" :aria-pressed="browserCategory === 'trigger'" @click="browserCategory = 'trigger'">Triggers</button>
-              <button type="button" :class="{ active: browserCategory === 'framework' }" :aria-pressed="browserCategory === 'framework'" @click="browserCategory = 'framework'">Framework</button>
-              <button type="button" :class="{ active: browserCategory === 'database' }" :aria-pressed="browserCategory === 'database'" @click="browserCategory = 'database'">Database</button>
-              <button type="button" :class="{ active: browserCategory === 'action' }" :aria-pressed="browserCategory === 'action'" @click="browserCategory = 'action'">Actions</button>
+              <button v-if="!chainFromNodeId" type="button" :class="{ active: browserCategory === 'trigger' }" :aria-pressed="browserCategory === 'trigger'" @click="browserCategory = 'trigger'">Starts when…</button>
+              <button type="button" :class="{ active: browserCategory === 'framework' }" :aria-pressed="browserCategory === 'framework'" @click="browserCategory = 'framework'">Player</button>
+              <button type="button" :class="{ active: browserCategory === 'database' }" :aria-pressed="browserCategory === 'database'" @click="browserCategory = 'database'">Saved data</button>
+              <button type="button" :class="{ active: browserCategory === 'action' }" :aria-pressed="browserCategory === 'action'" @click="browserCategory = 'action'">Show</button>
             </div>
 
             <div class="fb-list">
@@ -1152,6 +1394,11 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="fi-body">
+            <div class="fi-explain">
+              <strong>{{ describeNode(selectedNode) }}</strong>
+              <span v-if="STEP_HELP[selectedNode.kind]">{{ STEP_HELP[selectedNode.kind] }}</span>
+            </div>
+            <div v-if="nodeIssue(selectedNode)" class="fn-issue big" role="note">{{ nodeIssue(selectedNode) }}</div>
             <div
               v-if="(selectedNode as any).source"
               class="fi-source"
@@ -1478,6 +1725,90 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.fn-kicker {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.k-when { background: var(--acc-soft); color: var(--acc); }
+.k-then { background: var(--chip); color: var(--muted); }
+.side-chip {
+  margin-left: auto;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  border: 1px solid var(--line2);
+}
+.side-client { color: var(--info); border-color: var(--info-line); background: var(--info-bg); }
+.side-server { color: var(--ok); border-color: var(--ok-line); background: var(--ok-bg); }
+.fn-say {
+  padding: 6px 10px 2px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+}
+.fn-issue {
+  margin: 6px 8px 8px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-line);
+  color: var(--warn);
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+.fn-issue.big { margin: 0 0 10px; font-size: 11.5px; }
+.flow-node.has-issue { box-shadow: 0 0 0 1px var(--warn-line); }
+.fi-explain {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: var(--subtle);
+  border: 1px solid var(--line2);
+  font-size: 11.5px;
+  color: var(--text2);
+  line-height: 1.45;
+}
+.fi-explain strong { color: var(--text); font-size: 12.5px; }
+.drop-menu {
+  position: absolute;
+  z-index: 40;
+  width: 300px;
+  max-height: 380px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line2);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.dm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 10px 4px;
+  font-size: 12.5px;
+}
+.dm-list { flex: 1; overflow-y: auto; padding: 4px 6px 8px; display: flex; flex-direction: column; gap: 2px; }
+.dm-sec {
+  padding: 8px 6px 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
 .fi-source {
   display: flex;
   align-items: center;
