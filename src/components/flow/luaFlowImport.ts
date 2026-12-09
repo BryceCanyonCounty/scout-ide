@@ -1,7 +1,10 @@
 /**
  * Reads a resource's real Lua and SQL files and turns them into Logic steps and Database tables,
  * so the visual Logic / Database parts show what the script actually does (not a demo template).
- * Every step remembers the file and line it came from so it can be opened in code.
+ *
+ * Every step remembers the file and line it came from, plus "anchors": the exact pieces of source
+ * text each setting was read from. Editing a setting in the visual editor rewrites that piece of
+ * the original file (see `patchLogicSources`), so Visual and Code are two views of the same script.
  */
 import {
   createFlowNode,
@@ -13,10 +16,20 @@ import {
   type SqlTableDef,
 } from './flowModel';
 
+export interface SourceAnchor {
+  /** Exact source text the value sits in, e.g. `RegisterCommand('saloon'`. */
+  raw: string;
+  /** The value as it appears inside `raw`. */
+  value: string;
+  /** Where `raw` started in the file when it was read. */
+  offset: number;
+}
+
 export interface FlowSource {
   filePath: string;
   fileName: string;
   line: number;
+  anchors?: Record<string, SourceAnchor>;
 }
 
 export type SourcedFlowNode = FlowNode & { source?: FlowSource };
@@ -34,10 +47,10 @@ function sideFromPath(filePath: string, src: string): 'client' | 'server' {
   return /MySQL\.|exports\.oxmysql|RegisterServerEvent|GetPlayerName\(/.test(src) ? 'server' : 'client';
 }
 
-/** Finds the body of the function that starts at `from` (first `function(` after it) up to its matching `end`. */
-function functionBody(src: string, from: number): string {
+/** Start and text of the function that begins right after `from`, up to its matching `end`. */
+function functionBody(src: string, from: number): { start: number; text: string } {
   const start = src.indexOf('function', from);
-  if (start === -1 || start - from > 160) return '';
+  if (start === -1 || start - from > 160) return { start: -1, text: '' };
   const re = /\b(function|if|for|while|do|repeat|end|until)\b/g;
   re.lastIndex = start;
   let depth = 0;
@@ -45,17 +58,21 @@ function functionBody(src: string, from: number): string {
   while ((m = re.exec(src)) !== null) {
     const w = m[1];
     if (w === 'function' || w === 'if' || w === 'for' || w === 'while' || w === 'repeat') {
-      // `for ... do` / `while ... do` open one block, so skip the paired `do`.
       depth++;
     } else if (w === 'do') {
       const before = src.slice(Math.max(0, m.index - 200), m.index);
       if (!/\b(for|while)\b[^\n]*$/.test(before)) depth++;
     } else if (w === 'end' || w === 'until') {
       depth--;
-      if (depth === 0) return src.slice(start, m.index + w.length);
+      if (depth === 0) return { start, text: src.slice(start, m.index + w.length) };
     }
   }
-  return src.slice(start);
+  return { start, text: src.slice(start) };
+}
+
+/** An anchor for group `g` of a regex match whose match text starts at absolute `base`. */
+function anchorOf(matchText: string, value: string, base: number): SourceAnchor {
+  return { raw: matchText, value, offset: base };
 }
 
 interface Found {
@@ -63,8 +80,9 @@ interface Found {
   side: 'client' | 'server';
   title: string;
   config: Record<string, string>;
+  anchors: Record<string, SourceAnchor>;
   offset: number;
-  body: string;
+  body: { start: number; text: string };
 }
 
 function scanTriggers(src: string, side: 'client' | 'server'): Found[] {
@@ -78,6 +96,7 @@ function scanTriggers(src: string, side: 'client' | 'server'): Found[] {
       side,
       title: `/${m[1]}`,
       config: { command: m[1], serverEvent: '' },
+      anchors: { command: anchorOf(m[0], m[1], m.index) },
       offset: m.index,
       body: functionBody(src, m.index),
     });
@@ -90,6 +109,7 @@ function scanTriggers(src: string, side: 'client' | 'server'): Found[] {
       side: 'client',
       title: `Interface: ${m[1]}`,
       config: { callbackName: m[1], serverEvent: '' },
+      anchors: { callbackName: anchorOf(m[0], m[1], m.index) },
       offset: m.index,
       body: functionBody(src, m.index),
     });
@@ -100,12 +120,13 @@ function scanTriggers(src: string, side: 'client' | 'server'): Found[] {
     const name = m[1];
     if (/^(onResourceStop|onResourceStart|onClientResourceStart|onClientResourceStop|playerDropped)$/.test(name)) continue;
     const body = functionBody(src, m.index);
-    if (!body) continue; // a bare RegisterNetEvent('x') without a handler
+    if (!body.text) continue; // a bare RegisterNetEvent('x') without a handler
     out.push({
       kind: 'trigger_netevent',
       side,
       title: `Event: ${name}`,
       config: { eventName: name },
+      anchors: { eventName: anchorOf(m[0], name, m.index) },
       offset: m.index,
       body,
     });
@@ -113,80 +134,139 @@ function scanTriggers(src: string, side: 'client' | 'server'): Found[] {
 
   const prompt = /(?:UiPromptRegisterBegin|PromptRegisterBegin|0x04F97DE45A519419)/g;
   if ((m = prompt.exec(src))) {
-    const coords = src.match(/vector3\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/);
-    const label = src.match(/(?:VarString|CreateVarString)\s*\([^,]+,\s*['"]LITERAL_STRING['"]\s*,\s*['"]([^'"]+)['"]/);
+    const anchors: Record<string, SourceAnchor> = {};
+    const config: Record<string, string> = { label: 'Interact', controlHash: '0x760A9C6F', coords: '', distance: '2.5', serverEvent: '' };
+    const coordRe = /vector3\s*\(([^)]*)\)/.exec(src);
+    if (coordRe) {
+      config.coords = coordRe[1].trim();
+      anchors.coords = anchorOf(coordRe[0], coordRe[1].trim(), coordRe.index);
+    }
+    const labelRe = /(?:VarString|CreateVarString)\s*\([^,]+,\s*['"]LITERAL_STRING['"]\s*,\s*['"]([^'"]+)['"]/.exec(src);
+    if (labelRe) {
+      config.label = labelRe[1];
+      anchors.label = anchorOf(labelRe[0], labelRe[1], labelRe.index);
+    }
+    const distRe = /dist\s*<\s*([\d.]+)/.exec(src);
+    if (distRe) {
+      config.distance = distRe[1];
+      anchors.distance = anchorOf(distRe[0], distRe[1], distRe.index);
+    }
+    const keyRe = /(0x[0-9A-Fa-f]{8})\b(?=[^\n]*--\s*INPUT_)/.exec(src);
+    if (keyRe) {
+      config.controlHash = keyRe[1];
+      anchors.controlHash = anchorOf(keyRe[0], keyRe[1], keyRe.index);
+    }
     out.push({
       kind: 'trigger_prompt',
       side: 'client',
-      title: label ? `Prompt: ${label[1]}` : 'Hold Prompt',
-      config: {
-        label: label?.[1] ?? 'Interact',
-        controlHash: src.match(/0x[0-9A-Fa-f]{8}\b(?=[^\n]*--\s*INPUT_)/)?.[0] ?? '0x760A9C6F',
-        coords: coords ? `${coords[1]}, ${coords[2]}, ${coords[3]}` : '',
-        distance: src.match(/dist\s*<\s*([\d.]+)/)?.[1] ?? '2.5',
-        serverEvent: '',
-      },
+      title: `Prompt: ${config.label}`,
+      config,
+      anchors,
       offset: m.index,
-      body: '',
+      body: { start: -1, text: '' },
     });
   }
   return out.sort((a, b) => a.offset - b.offset);
 }
 
+interface Action {
+  kind: FlowNodeKind;
+  title: string;
+  config: Record<string, string>;
+  anchors: Record<string, SourceAnchor>;
+  at: number; // absolute offset in the file
+  emits?: string;
+}
+
 /** Steps a handler performs, in the order they appear in its body. */
-function scanActions(body: string, side: 'client' | 'server'): Array<{ kind: FlowNodeKind; title: string; config: Record<string, string>; at: number }> {
-  const acts: Array<{ kind: FlowNodeKind; title: string; config: Record<string, string>; at: number }> = [];
+function scanActions(src: string, body: { start: number; text: string }): Action[] {
+  const acts: Action[] = [];
+  if (body.start < 0 || !body.text) return acts;
+  const text = body.text;
+  const base = body.start;
   let m: RegExpExecArray | null;
 
-  const sqlCall = /(?:MySQL\.[\w.]+|exports\.oxmysql:\w+|exports\[['"]oxmysql['"]\]:\w+|FeatherCore\.DB\.\w+)\s*\(\s*['"`]([^'"`]+)['"`]/g;
-  while ((m = sqlCall.exec(body))) {
-    const q = m[1].trim();
-    const table = q.match(/\b(?:FROM|INTO|UPDATE)\s+`?(\w+)`?/i)?.[1] ?? 'table';
+  const sqlCall = /(?:MySQL\.[\w.]+|exports\.oxmysql:\w+|exports\[['"]oxmysql['"]\]:\w+|FeatherCore\.DB\.\w+)\s*\(\s*(['"`])([^'"`]+)\1/g;
+  while ((m = sqlCall.exec(text))) {
+    const q = m[2];
+    const qStart = base + m.index + m[0].indexOf(q);
+    const sub = (re: RegExp) => {
+      const r = re.exec(q);
+      return r ? { value: r[1], anchor: anchorOf(r[0], r[1], qStart + r.index) } : null;
+    };
+    const table = sub(/\b(?:FROM|INTO|UPDATE)\s+`?(\w+)`?/i);
+    const where = sub(/WHERE\s+`?(\w+)`?/i);
+    const anchors: Record<string, SourceAnchor> = {};
+    if (table) anchors.table = table.anchor;
+    if (where) anchors.whereCol = where.anchor;
+    const tName = table?.value ?? 'table';
     if (/^\s*SELECT/i.test(q)) {
-      acts.push({ kind: 'db_select', title: `Load ${table}`, config: { table, whereCol: q.match(/WHERE\s+`?(\w+)`?/i)?.[1] ?? '', limit: q.match(/LIMIT\s+(\d+)/i)?.[1] ?? '' }, at: m.index });
+      const lim = sub(/LIMIT\s+(\d+)/i);
+      if (lim) anchors.limit = lim.anchor;
+      acts.push({ kind: 'db_select', title: `Load ${tName}`, config: { table: tName, whereCol: where?.value ?? '', limit: lim?.value ?? '' }, anchors, at: base + m.index });
     } else if (/^\s*INSERT/i.test(q)) {
-      acts.push({ kind: 'db_insert', title: `Save to ${table}`, config: { table, columns: q.match(/\(([^)]+)\)/)?.[1]?.replace(/`/g, '') ?? '' }, at: m.index });
+      const cols = sub(/\(\s*([^)]+?)\s*\)/);
+      if (cols) anchors.columns = cols.anchor;
+      acts.push({ kind: 'db_insert', title: `Save to ${tName}`, config: { table: tName, columns: cols?.value ?? '' }, anchors, at: base + m.index });
     } else if (/^\s*UPDATE/i.test(q)) {
-      acts.push({ kind: 'db_update', title: `Update ${table}`, config: { table, setCol: q.match(/SET\s+`?(\w+)`?/i)?.[1] ?? '', setVal: '', whereCol: q.match(/WHERE\s+`?(\w+)`?/i)?.[1] ?? '' }, at: m.index });
+      const set = sub(/SET\s+`?(\w+)`?/i);
+      if (set) anchors.setCol = set.anchor;
+      acts.push({ kind: 'db_update', title: `Update ${tName}`, config: { table: tName, setCol: set?.value ?? '', setVal: '', whereCol: where?.value ?? '' }, anchors, at: base + m.index });
     }
   }
 
-  const money = /(?:addCurrency|removeCurrency|addMoney|removeMoney|AddMoney|RemoveMoney)\s*\(/g;
-  while ((m = money.exec(body))) {
+  const money = /(?:addCurrency|removeCurrency|addMoney|removeMoney|AddMoney|RemoveMoney)\s*\(([^)]*)\)/g;
+  while ((m = money.exec(text))) {
     const remove = /remove/i.test(m[0]);
-    acts.push({ kind: 'fw_money', title: remove ? 'Take Money' : 'Give Money', config: { mode: remove ? 'remove' : 'add', currency: 'cash', amount: '' }, at: m.index });
+    const amt = /(\d+(?:\.\d+)?)\s*$/.exec(m[1]);
+    const anchors: Record<string, SourceAnchor> = {};
+    if (amt) anchors.amount = anchorOf(m[0], amt[1], base + m.index);
+    acts.push({ kind: 'fw_money', title: remove ? 'Take Money' : 'Give Money', config: { mode: remove ? 'remove' : 'add', currency: 'cash', amount: amt?.[1] ?? '' }, anchors, at: base + m.index });
   }
 
-  const item = /(?:addItem|subItem|removeItem|AddItem|RemoveItem)\s*\([^)]*?['"]([\w-]+)['"]/g;
-  while ((m = item.exec(body))) {
+  const item = /(?:addItem|subItem|removeItem|AddItem|RemoveItem)\s*\([^)]*?(['"])([\w-]+)\1/g;
+  while ((m = item.exec(text))) {
     const remove = /sub|remove/i.test(m[0]);
-    acts.push({ kind: 'fw_item', title: `${remove ? 'Take' : 'Give'} ${m[1]}`, config: { mode: remove ? 'remove' : 'add', item: m[1], count: '1' }, at: m.index });
+    acts.push({ kind: 'fw_item', title: `${remove ? 'Take' : 'Give'} ${m[2]}`, config: { mode: remove ? 'remove' : 'add', item: m[2], count: '1' }, anchors: { item: anchorOf(m[0], m[2], base + m.index) }, at: base + m.index });
   }
 
   const nuiMsg = /SendNUIMessage\s*\(/g;
-  while ((m = nuiMsg.exec(body))) {
-    const action = body.slice(m.index, m.index + 200).match(/(?:type|action)\s*=\s*['"]?([\w-]+)['"]?/)?.[1] ?? 'open';
-    acts.push({ kind: 'act_nui', title: `Interface: ${action}`, config: { action, message: '' }, at: m.index });
+  while ((m = nuiMsg.exec(text))) {
+    const seg = text.slice(m.index, m.index + 240);
+    const a = /(?:type|action)\s*=\s*['"]([\w-]+)['"]/.exec(seg);
+    const anchors: Record<string, SourceAnchor> = {};
+    if (a) anchors.action = anchorOf(a[0], a[1], base + m.index + a.index);
+    acts.push({ kind: 'act_nui', title: `Interface: ${a?.[1] ?? 'open'}`, config: { action: a?.[1] ?? 'open', message: '' }, anchors, at: base + m.index });
   }
 
   const notify = /(?:TriggerClientEvent|TriggerEvent)\s*\(\s*['"]([^'"]*(?:notify|chat:addMessage|Notify|tip)[^'"]*)['"]/g;
-  while ((m = notify.exec(body))) {
-    const msg = body.slice(m.index, m.index + 260).match(/['"]([^'"]{6,120})['"]\s*(?:\)|,|}|:format)/g);
-    const text = msg?.[1]?.replace(/^['"]|['"].*$/g, '') ?? '';
-    acts.push({ kind: 'act_notify', title: 'Notify Player', config: { title: m[1], message: text }, at: m.index });
+  while ((m = notify.exec(text))) {
+    const seg = text.slice(m.index, m.index + 300);
+    const msgRe = /(['"])([^'"\n]{6,160})\1\s*(?=\)|,\s*\w|}|:format)/g;
+    let mm: RegExpExecArray | null;
+    let msg: RegExpExecArray | null = null;
+    while ((mm = msgRe.exec(seg))) {
+      if (mm.index > m[0].length) {
+        msg = mm;
+        break;
+      }
+    }
+    const anchors: Record<string, SourceAnchor> = {};
+    if (msg) anchors.message = anchorOf(msg[0], msg[2], base + m.index + msg.index);
+    acts.push({ kind: 'act_notify', title: 'Notify Player', config: { title: m[1], message: msg?.[2] ?? '' }, anchors, at: base + m.index });
   }
 
   const blip = /(?:BlipAddForCoords|0x554D9D53F696D002|AddBlipForCoord)/g;
-  while ((m = blip.exec(body))) {
-    acts.push({ kind: 'act_blip', title: 'Add Map Blip', config: { label: '', sprite: '', coords: '' }, at: m.index });
+  while ((m = blip.exec(text))) {
+    acts.push({ kind: 'act_blip', title: 'Add Map Blip', config: { label: '', sprite: '', coords: '' }, anchors: {}, at: base + m.index });
   }
 
   const toServer = /TriggerServerEvent\s*\(\s*['"]([^'"]+)['"]/g;
-  while ((m = toServer.exec(body))) {
-    acts.push({ kind: 'trigger_netevent', title: `Send ${m[1]}`, config: { eventName: m[1], __emits: '1' }, at: m.index });
+  while ((m = toServer.exec(text))) {
+    acts.push({ kind: 'act_notify', title: `Send ${m[1]}`, config: { title: m[1], message: '' }, anchors: { title: anchorOf(m[0], m[1], base + m.index) }, at: base + m.index, emits: m[1] });
   }
 
-  void side;
+  void src;
   return acts.sort((a, b) => a.at - b.at);
 }
 
@@ -201,47 +281,33 @@ export function parseFlowFromLua(
   const nodes: SourcedFlowNode[] = [];
   const edges: FlowEdge[] = [];
   const emits: Array<{ nodeId: string; event: string }> = [];
-  const triggers = scanTriggers(src, side);
   let row = rowStart;
 
-  for (const t of triggers) {
+  for (const t of scanTriggers(src, side)) {
     const y = 60 + row * 150;
     const head = createFlowNode(t.kind, 60, y) as SourcedFlowNode;
     head.side = t.side;
     head.title = t.title;
-    head.subtitle = `${fileName} · line ${lineAt(src, t.offset)}`;
+    const ln = lineAt(src, t.offset);
+    head.subtitle = `${fileName} · line ${ln}`;
     head.config = { ...head.config, ...t.config };
-    head.source = { filePath, fileName, line: lineAt(src, t.offset) };
+    head.source = { filePath, fileName, line: ln, anchors: t.anchors };
     nodes.push(head);
 
     let prev = head;
     let x = 60;
-    const bodyStart = src.indexOf(t.body);
-    for (const a of scanActions(t.body, t.side).slice(0, 6)) {
+    for (const a of scanActions(src, t.body).slice(0, 6)) {
       x += 270;
-      if (a.kind === 'trigger_netevent' && a.config.__emits) {
-        // Sending an event is shown as a step, then connected to whichever handler receives it.
-        const send = createFlowNode('act_notify', x, y) as SourcedFlowNode;
-        send.title = a.title;
-        send.subtitle = 'Sends to the server';
-        send.config = { title: a.config.eventName, message: '' };
-        send.side = t.side;
-        send.source = { filePath, fileName, line: lineAt(src, (bodyStart >= 0 ? bodyStart : 0) + a.at) };
-        nodes.push(send);
-        edges.push({ id: nextNodeId('e'), from: prev.id, to: send.id });
-        emits.push({ nodeId: send.id, event: a.config.eventName });
-        prev = send;
-        continue;
-      }
       const n = createFlowNode(a.kind, x, y) as SourcedFlowNode;
       n.side = t.side;
       n.title = a.title;
       n.config = { ...n.config, ...a.config };
-      const ln = lineAt(src, (bodyStart >= 0 ? bodyStart : 0) + a.at);
-      n.subtitle = `${fileName} · line ${ln}`;
-      n.source = { filePath, fileName, line: ln };
+      const aln = lineAt(src, a.at);
+      n.subtitle = a.emits ? `Sends to the server · line ${aln}` : `${fileName} · line ${aln}`;
+      n.source = { filePath, fileName, line: aln, anchors: a.anchors };
       nodes.push(n);
       edges.push({ id: nextNodeId('e'), from: prev.id, to: n.id });
+      if (a.emits) emits.push({ nodeId: n.id, event: a.emits });
       prev = n;
     }
     row++;
@@ -272,7 +338,94 @@ export function buildFlowFromResource(files: Array<{ path: string; name: string;
   return { nodes, edges };
 }
 
-const SQL_TYPES: SqlColumn['type'][] = ['INT', 'VARCHAR(64)', 'VARCHAR(128)', 'DECIMAL(10,2)', 'BOOLEAN', 'TEXT', 'JSON', 'TIMESTAMP'];
+// ---------- Writing visual edits back into the original files ----------
+
+const NAME_KEYS = new Set(['command', 'callbackName', 'eventName', 'action', 'item', 'table', 'whereCol', 'setCol', 'title']);
+const NUMBER_KEYS = new Set(['distance', 'amount', 'limit']);
+
+/** The new value made safe for where it goes in Lua, or null when it cannot be written safely. */
+function safeValue(key: string, value: string): string | null {
+  const v = String(value ?? '').trim();
+  if (!v) return null;
+  if (NAME_KEYS.has(key)) return /^[A-Za-z0-9_:.\-]+$/.test(v) ? v : null;
+  if (NUMBER_KEYS.has(key)) return /^-?\d+(\.\d+)?$/.test(v) ? v : null;
+  if (key === 'controlHash') return /^0x[0-9A-Fa-f]{1,16}$/.test(v) ? v : null;
+  if (key === 'coords') {
+    const parts = v.split(',').map((p) => p.trim());
+    return parts.length === 3 && parts.every((p) => /^-?\d+(\.\d+)?$/.test(p)) ? parts.join(', ') : null;
+  }
+  if (key === 'columns') return /^[A-Za-z0-9_,\s`]+$/.test(v) ? v : null;
+  // Free text inside a quoted Lua string: no quotes, backslashes or line breaks that could end it.
+  return v.replace(/[\\'"\r\n]/g, '').slice(0, 200) || null;
+}
+
+/** Finds `raw` closest to where it was read, tolerating earlier edits that shifted the file. */
+function locate(content: string, raw: string, near: number): number {
+  const from = Math.max(0, near - 400);
+  const idx = content.indexOf(raw, from);
+  if (idx !== -1 && idx - near < 4000) return idx;
+  return content.indexOf(raw);
+}
+
+export interface LogicPatchResult {
+  files: Map<string, string>;
+  changed: number;
+  skipped: string[];
+}
+
+/**
+ * Applies every changed setting of every source-backed step to its original file. `read` returns
+ * the current file text. Renaming a server event also renames the client steps that send it.
+ */
+export async function patchLogicSources(
+  nodes: SourcedFlowNode[],
+  read: (path: string) => Promise<string>
+): Promise<LogicPatchResult> {
+  const files = new Map<string, string>();
+  const skipped: string[] = [];
+  let changed = 0;
+
+  // Keep senders in step with a renamed handler.
+  for (const n of nodes) {
+    const a = n.source?.anchors?.eventName;
+    if (n.kind === 'trigger_netevent' && a && n.config.eventName !== a.value) {
+      for (const s of nodes) {
+        const sa = s.source?.anchors?.title;
+        if (sa && sa.value === a.value && s.config.title === a.value) s.config.title = n.config.eventName;
+      }
+    }
+  }
+
+  for (const n of nodes) {
+    const src = n.source;
+    if (!src?.anchors) continue;
+    for (const [key, anchor] of Object.entries(src.anchors)) {
+      const next = n.config[key];
+      if (next === undefined || next === anchor.value) continue;
+      const safe = safeValue(key, next);
+      if (safe === null) {
+        skipped.push(`${n.title}: ${key}`);
+        continue;
+      }
+      if (!files.has(src.filePath)) files.set(src.filePath, await read(src.filePath));
+      const content = files.get(src.filePath)!;
+      const at = locate(content, anchor.raw, anchor.offset);
+      if (at === -1) {
+        skipped.push(`${n.title}: ${key} (code changed on disk)`);
+        continue;
+      }
+      const newRaw = anchor.raw.replace(anchor.value, () => safe);
+      files.set(src.filePath, content.slice(0, at) + newRaw + content.slice(at + anchor.raw.length));
+      // The step now matches the file again.
+      src.anchors[key] = { raw: newRaw, value: safe, offset: at };
+      n.config[key] = safe;
+      changed++;
+    }
+  }
+  return { files, changed, skipped };
+}
+
+// ---------- Database ----------
 
 function mapSqlType(raw: string): SqlColumn['type'] {
   const t = raw.toUpperCase();
@@ -284,7 +437,7 @@ function mapSqlType(raw: string): SqlColumn['type'] {
   if (/TEXT|LONGTEXT/.test(t)) return 'TEXT';
   const len = Number(t.match(/\((\d+)\)/)?.[1] ?? 0);
   if (/CHAR/.test(t)) return len > 64 ? 'VARCHAR(128)' : 'VARCHAR(64)';
-  return SQL_TYPES[5];
+  return 'TEXT';
 }
 
 /** Reads `CREATE TABLE` statements from .sql files or Lua strings into Database tables. */
@@ -313,7 +466,7 @@ export function parseSqlTables(src: string): SqlTableDef[] {
         defaultVal: line.match(/DEFAULT\s+('?[^'\s,]*'?)/i)?.[1]?.replace(/'/g, ''),
       });
     }
-    if (cols.length) out.push({ id: nextNodeId('t'), name, description: 'From your SQL', columns: cols });
+    if (cols.length) out.push({ id: nextNodeId('t'), name, description: 'From your SQL', columns: cols, fromSource: true });
   }
   return out;
 }

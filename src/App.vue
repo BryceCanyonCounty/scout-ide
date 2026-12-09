@@ -114,7 +114,7 @@ import {
 } from '@/composables/useResourceProject';
 import { type MapFeature } from '@/components/map/mapStudioModel';
 import { flowEdges, flowNodes, flowStudioState, sqlTables } from '@/components/flow/flowModel';
-import { buildFlowFromResource, parseSqlTables } from '@/components/flow/luaFlowImport';
+import { buildFlowFromResource, parseSqlTables, patchLogicSources, type SourcedFlowNode } from '@/components/flow/luaFlowImport';
 import GitReleaseTab, { type GitView } from '@/components/release/GitReleaseTab.vue';
 import Rdr3WorldMapTab from '@/components/map/Rdr3WorldMapTab.vue';
 import {
@@ -564,17 +564,22 @@ async function refreshStudioLogicFromDisk() {
       }
     }
     const logic = buildFlowFromResource(lua);
-    flowNodes.value = logic.nodes;
-    flowEdges.value = logic.edges;
+    const handAdded = flowNodes.value.filter((n) => !(n as SourcedFlowNode).source);
+    const keepIds = new Set(handAdded.map((n) => n.id));
+    flowNodes.value = [...logic.nodes, ...handAdded];
+    flowEdges.value = [...logic.edges, ...flowEdges.value.filter((e) => keepIds.has(e.from) || keepIds.has(e.to))];
     const tables = sqlSrc.flatMap((s) => parseSqlTables(s));
-    if (tables.length) sqlTables.value = tables;
+    if (tables.length) sqlTables.value = [...tables, ...sqlTables.value.filter((t) => !t.fromSource && !tables.some((x) => x.name === t.name))];
   } catch {
     // keep what is on screen
   }
 }
 
+const studioPreferredLine = ref<number | null>(null);
+
 function openFlowSource(payload: { filePath: string; line: number }) {
   studioPreferredFile.value = payload.filePath;
+  studioPreferredLine.value = payload.line;
   studioView.value = 'split';
 }
 
@@ -2084,12 +2089,17 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
   } else {
     mapFeatures.value = imported;
   }
-  if (importedLogic && (!designLoaded || flowNodes.value.length === 0)) {
-    flowNodes.value = importedLogic.nodes;
-    flowEdges.value = importedLogic.edges;
+  if (importedLogic) {
+    // The code is the truth: steps read from it always come fresh; only steps you added by hand are kept.
+    const handAdded = designLoaded ? flowNodes.value.filter((n) => !(n as SourcedFlowNode).source) : [];
+    const keepIds = new Set(handAdded.map((n) => n.id));
+    const handEdges = designLoaded ? flowEdges.value.filter((e) => keepIds.has(e.from) || keepIds.has(e.to)) : [];
+    flowNodes.value = [...importedLogic.nodes, ...handAdded];
+    flowEdges.value = [...importedLogic.edges, ...handEdges];
   }
-  if (importedTables.length && (!designLoaded || sqlTables.value.length === 0)) {
-    sqlTables.value = importedTables;
+  if (importedTables.length) {
+    const handTables = designLoaded ? sqlTables.value.filter((t) => !t.fromSource) : [];
+    sqlTables.value = [...importedTables, ...handTables.filter((t) => !importedTables.some((it) => it.name === t.name))];
   }
   // What was just loaded is the starting point, not unsaved work.
   markStudioClean();
@@ -2147,11 +2157,29 @@ async function saveStudioResource(): Promise<boolean> {
 
     // If this is an existing resource and we only updated real source-backed features on disk,
     // save & HMR immediately without generating extra scout/ files.
+    // 2. Logic steps read from the script write their edited settings straight back into the original Lua.
+    const logicPatch = await patchLogicSources(flowNodes.value as SourcedFlowNode[], async (p) => {
+      const open = tabs.value.find((t) => t.path === p && t.kind === 'code');
+      return open ? open.content : backend.readFile(p);
+    });
+    for (const [fp, content] of logicPatch.files) {
+      await backend.saveFile(fp, content);
+      const open = tabs.value.find((t) => t.path === fp && t.kind === 'code');
+      if (open) {
+        open.content = content;
+        open.savedContent = content;
+      }
+      patchedFiles.set(fp, content);
+    }
+    if (logicPatch.skipped.length) {
+      showToast(`Some settings were not written because they are not valid there: ${logicPatch.skipped.slice(0, 3).join(', ')}`);
+    }
+
     const hasUnsourcedStudioWork =
       !resourceIsExisting.value ||
       mapFeatures.value.some((f) => !f.source) ||
-      flowNodes.value.length > 0 ||
-      sqlTables.value.length > 0;
+      flowNodes.value.some((n) => !(n as SourcedFlowNode).source) ||
+      sqlTables.value.some((t) => !t.fromSource);
 
     if (resourceIsExisting.value && patchedFiles.size > 0 && !hasUnsourcedStudioWork) {
       if (autoHmrOnSave.value) {
@@ -5314,6 +5342,7 @@ onBeforeUnmount(() => {
             :resources="analysis?.resources ?? []"
             :resource-files="studioResourceFiles"
             :preferred-file-path="studioPreferredFile"
+            :preferred-line="studioPreferredLine"
             :all-resources-mode="studioAllResources"
             :disk-revision="studioDiskRevision"
             :workspace-root="workspaceRoot"
@@ -5347,7 +5376,7 @@ onBeforeUnmount(() => {
               :active-file-content="lastActiveCodeTab?.content ?? null"
               :active-file-name="lastActiveCodeTab?.name ?? null"
               @insert-code="insertSnippet"
-              @jump-to-code="handleJumpFromMapToCode"
+              @jump-to-code="openFlowSource"
               @patch-code-feature="handlePatchCodeFromMap"
               @toast="showToast"
             />

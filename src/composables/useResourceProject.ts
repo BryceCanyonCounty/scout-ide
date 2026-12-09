@@ -195,6 +195,9 @@ export const generatedPromptLua = computed(() => {
 // Every approach (visual studios, Scout AI, hand-written code) compiles through this one function.
 export const assembledFiles = computed(() => {
   const res = resourceName.value.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'scout_resource';
+  // Steps and tables read from the resource's own files live in those files; only new ones are generated.
+  const genNodes = flowNodes.value.filter((n) => !(n as { source?: unknown }).source);
+  const genTables = sqlTables.value.filter((t) => !t.fromSource);
   const fwTarget: RedmFrameworkTarget =
     framework.value === 'vorp'
       ? 'vorp'
@@ -203,7 +206,7 @@ export const assembledFiles = computed(() => {
         : framework.value === 'rsg'
           ? 'rsg'
           : 'feather';
-  const compiledFlow = compileFlowToLua(flowNodes.value, fwTarget, dbDriver.value, res);
+  const compiledFlow = compileFlowToLua(genNodes, fwTarget, dbDriver.value, res);
   const fwDep =
     framework.value === 'vorp'
       ? "    'vorp_core',"
@@ -313,7 +316,7 @@ export const assembledFiles = computed(() => {
   const clientLua = clientParts.join('\n');
 
   const serverLua = includeFlowSql.value
-    ? `${compiledFlow.serverLua}\n\n-- Database Repository Helpers (${dbDriver.value})\n${compileServerDbLua(sqlTables.value, dbDriver.value)}`
+    ? `${compiledFlow.serverLua}\n\n-- Database Repository Helpers (${dbDriver.value})\n${compileServerDbLua(genTables, dbDriver.value)}`
     : [
         `-- ${res} — Server Runtime (Assembled by Scout IDE)`,
         framework.value === 'vorp'
@@ -332,7 +335,7 @@ export const assembledFiles = computed(() => {
       ].join('\n');
 
   const sql = includeFlowSql.value
-    ? compileSqlSchema(sqlTables.value)
+    ? compileSqlSchema(genTables)
     : `-- No SQL tables selected for ${res}\n`;
 
   const html = includeNui.value
@@ -410,7 +413,12 @@ export function partCode(part: ResourcePartId): { file: string; code: string } {
   if (part === 'logic') {
     const fwTarget: RedmFrameworkTarget =
       framework.value === 'standalone' ? 'feather' : (framework.value as RedmFrameworkTarget);
-    const c = compileFlowToLua(flowNodes.value, fwTarget, dbDriver.value, f.res);
+    const c = compileFlowToLua(
+      flowNodes.value.filter((n) => !(n as { source?: unknown }).source),
+      fwTarget,
+      dbDriver.value,
+      f.res
+    );
     return {
       file: 'client/main.lua + server/main.lua · logic',
       code: `-- client/main.lua\n${c.clientLua}\n\n-- server/main.lua\n${c.serverLua}`,

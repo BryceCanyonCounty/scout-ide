@@ -56,6 +56,7 @@ const props = defineProps<{
   resources: ResourceInfo[];
   resourceFiles?: Array<{ name: string; path: string; relPath: string; context: string }>;
   preferredFilePath?: string | null;
+  preferredLine?: number | null;
   allResourcesMode?: boolean;
   diskRevision?: number;
   workspaceRoot: string | null;
@@ -248,6 +249,22 @@ const activeDiskSavedContent = ref<string>('');
 const diskDiagnostics = ref<Diagnostic[]>([]);
 const diskSymbols = ref<SymbolResolution[]>([]);
 const diskFileDirty = computed(() => activeDiskContent.value !== activeDiskSavedContent.value);
+const diskEditorRef = ref<InstanceType<typeof CodeMirrorEditor> | null>(null);
+let pendingJumpLine: number | null = null;
+
+function flushPendingJump() {
+  if (!pendingJumpLine) return;
+  const ln = pendingJumpLine;
+  // The editor mounts with the Split pane, so give it a frame to exist and take the new text.
+  void nextTick(() => {
+    window.setTimeout(() => {
+      if (diskEditorRef.value) {
+        diskEditorRef.value.jumpToLine(ln);
+        pendingJumpLine = null;
+      }
+    }, 60);
+  });
+}
 let inspectTimer: number | null = null;
 
 async function inspectActiveDiskFile(path: string, content: string) {
@@ -322,11 +339,16 @@ watch(activeDiskContent, () => {
 });
 
 watch(
-  () => props.preferredFilePath,
-  (next) => {
+  [() => props.preferredFilePath, () => props.preferredLine],
+  ([next, line]) => {
     if (next && props.resourceFiles?.some((f) => f.path === next)) {
-      activeDiskFilePath.value = next;
-      void loadDiskFileIntoPane(next);
+      pendingJumpLine = line ?? null;
+      if (activeDiskFilePath.value === next && !diskFileDirty.value && activeDiskContent.value) {
+        flushPendingJump();
+      } else {
+        activeDiskFilePath.value = next;
+        void loadDiskFileIntoPane(next).then(flushPendingJump);
+      }
     }
   },
   { immediate: true }
@@ -674,6 +696,7 @@ function openAsFiles() {
         </div>
         <div v-if="hasRealDiskFiles" class="st-code-body real-edit">
           <CodeMirrorEditor
+            ref="diskEditorRef"
             v-model="activeDiskContent"
             :file-path="activeDiskFilePath"
             :diagnostics="diskDiagnostics"

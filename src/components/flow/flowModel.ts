@@ -72,6 +72,8 @@ export interface SqlTableDef {
   name: string;
   description: string;
   columns: SqlColumn[];
+  /** Read from the resource's own .sql/.lua, so it already exists there and is not generated again. */
+  fromSource?: boolean;
 }
 
 export interface FlowTemplate {
