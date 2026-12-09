@@ -116,7 +116,7 @@ interface OpenTab {
   settingsSection?: SettingsSection;
 }
 
-const PLAYGROUND_LUA = `-- Welcome to Scout IDE (by RedLookup) — RedM-First Workbench
+const PLAYGROUND_LUA = `-- Welcome to Scout IDE (by BCC Scripts · RedLookup Family) — RedM-First Workbench
 -- Press Ctrl+K to search RedLookup natives, objects, peds, controls, blips & vehicles.
 -- Press F5 (or click Simulate) to run this script in <15ms inside Scout's Lua 5.4 Cfx VM!
 
@@ -2242,7 +2242,7 @@ onBeforeUnmount(() => {
           :mood="prefs.scoutVisibility === 'lively' ? scoutMood : 'idle'"
         />
         <span class="wordmark">Scout<span class="accent">IDE</span></span>
-        <span class="byline">by RedLookup</span>
+        <span class="byline">by BCC Scripts</span>
       </div>
 
       <div class="workspace-strip">

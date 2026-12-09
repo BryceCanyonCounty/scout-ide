@@ -1,4 +1,4 @@
-# Scout IDE *(by RedLookup)*
+# Scout IDE *(by BCC Scripts · RedLookup Family)*
 
 **Production-grade, RedM-first AI & Developer IDE / Visual Studio / Agent Harness** built with **Tauri v2 + Rust + Vue 3 + TypeScript + CodeMirror 6**.
 

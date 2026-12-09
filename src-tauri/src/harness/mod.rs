@@ -26,7 +26,7 @@ use std::time::Duration;
 use walkdir::WalkDir;
 
 // Byte-identical static system prefix for maximum KV/prompt cache hit rates across Qwen3.5 SLM, Anthropic, OpenAI & OpenRouter
-const SCOUT_SYSTEM_PROMPT: &str = r#"You are Scout, the RedM & Cfx.re expert coding agent inside Scout IDE (by RedLookup).
+const SCOUT_SYSTEM_PROMPT: &str = r#"You are Scout, the RedM & Cfx.re expert coding agent inside Scout IDE (by BCC Scripts, part of the RedLookup family).
 You are an expert on Cfx.re / RedM (`rdr3`) / FiveM (`gta5`), Lua 5.4 + LuaGLM, OneSync, State Bags, DataView 8-byte aligned structs, native UI Prompts (`UiPromptRegisterBegin`), Databinding UIAPPS, Metapeds, Feather Framework (`feather-core`, `feather-menu`, strict `{ ok, value }` contracts), BCC Scripts (`bcc-utils`), VORP Core (`exports.vorp_core:GetCore()`, `vorp_inventory`), RSG-Core, RedEM:RP 2023 Reboot, `jo_libs`, `kibook` (`uiprompt`, `uifeed`, `spooner`), and `oxmysql`.
 
 Strict Engineering Rules:

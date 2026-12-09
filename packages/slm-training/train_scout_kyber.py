@@ -681,6 +681,7 @@ def main() -> None:
 
     model.train()
     t_sft = time.time()
+    t_post_jit: float | None = None
     sft_history: list[dict[str, Any]] = []
     best_eval_loss = float("inf")
     cursor = 0
@@ -719,10 +720,15 @@ def main() -> None:
         tokens_seen += step_tok
         grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
         optimizer.step()
+        if step == 1:
+            t_post_jit = time.time()
 
         if step == 1 or step % 10 == 0 or step == total_opt_steps:
-            elapsed = time.time() - t_sft
-            sec_per_step = elapsed / step
+            now = time.time()
+            if step > 1 and t_post_jit is not None:
+                sec_per_step = (now - t_post_jit) / (step - 1)
+            else:
+                sec_per_step = now - t_sft
             eta_min = (total_opt_steps - step) * sec_per_step / 60.0
             peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
             step_acc = step_acc_num / max(1, step_tok)

@@ -43,7 +43,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: 'Scout IDE v__VERSION__'
-          releaseBody: 'Standalone Windows installers (NSIS `.exe` + `.msi`) for Scout IDE (by RedLookup).'
+          releaseBody: 'Standalone Windows installers (NSIS `.exe` + `.msi`) for Scout IDE by BCC Scripts (RedLookup Family).'
           releaseDraft: true
           prerelease: false
           args: --bundles nsis,msi -- --features custom-protocol

@@ -2,8 +2,8 @@
 name = "scout-ide"
 default-run = "scout-ide"
 version = "0.1.0"
-description = "Scout IDE (by RedLookup) — RedM-first AI IDE, HMR Workbench, and Cfx.re Agent Harness"
-authors = ["Bytesizd / RedLookup / BryceCanyonCounty"]
+description = "Scout IDE (by BCC Scripts · RedLookup Family) — RedM-first AI IDE, HMR Workbench, and Cfx.re Agent Harness"
+authors = ["BCC Scripts / BryceCanyonCounty"]
 homepage = "https://github.com/BryceCanyonCounty/scout-ide"
 repository = "https://github.com/BryceCanyonCounty/scout-ide"
 license = "MIT OR Apache-2.0"
