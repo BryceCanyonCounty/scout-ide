@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Hugging Face repository that publishes the built-in model, as "owner/name".
-/// Leave empty until the weights are uploaded: the app then installs the runtime only and
-/// keeps showing the by-hand instructions for the model file.
-pub const SCOUT_MODEL_REPO: &str = "";
+/// Public Hugging Face repository that publishes the built-in model, as "owner/name".
+/// An empty value switches the download off: the app then installs the runtime only and
+/// shows the by-hand instructions for the model file.
+pub const SCOUT_MODEL_REPO: &str = "BCCScripts/scout-1";
 /// File inside that repository (and the name the app looks for on disk).
 pub const SCOUT_MODEL_FILE: &str = "scout-1-q4_k_m.gguf";
 
@@ -423,8 +423,9 @@ mod tests {
     #[test]
     fn refuses_a_download_without_a_checksum() {
         let dl = Download { name: "x.zip".into(), url: "https://example.com/x.zip".into(), size: 1, sha256: String::new() };
-        let err = download_verified("runtime", &dl, &temp_dir("nosum").join("x.zip"), &AtomicBool::new(false), &|_| {})
-            .unwrap_err();
+        let dir = temp_dir("nosum");
+        let err = download_verified("runtime", &dl, &dir.join("x.zip"), &AtomicBool::new(false), &|_| {}).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
         assert!(err.to_string().contains("checksum"));
     }
 
@@ -437,5 +438,31 @@ mod tests {
         assert!(dl.url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
         assert_eq!(dl.sha256.len(), 64);
         assert!(dl.size > 5_000_000);
+    }
+
+    /// Hits the network (Hugging Face's public API, a few kilobytes; nothing is installed).
+    #[test]
+    #[ignore]
+    fn finds_the_published_model() {
+        let dl = resolve_model().expect("model resolves");
+        assert_eq!(dl.name, SCOUT_MODEL_FILE);
+        assert_eq!(dl.url, format!("https://huggingface.co/{SCOUT_MODEL_REPO}/resolve/main/{SCOUT_MODEL_FILE}"));
+        assert_eq!(dl.sha256.len(), 64, "Hugging Face publishes the file's SHA-256");
+        assert!(dl.size > 1_000_000_000);
+    }
+
+    /// Downloads the whole model (several gigabytes) into a temporary folder, through the same
+    /// code the Install button uses, and checks it against the published SHA-256.
+    /// Run by hand after uploading a new model: `cargo test downloads_the_published_model -- --ignored`
+    #[test]
+    #[ignore]
+    fn downloads_the_published_model() {
+        let dl = resolve_model().expect("model resolves");
+        let dir = temp_dir("model");
+        let dest = dir.join(SCOUT_MODEL_FILE);
+        download_verified("model", &dl, &dest, &AtomicBool::new(false), &|_| {}).expect("download verifies");
+        assert_eq!(fs::metadata(&dest).unwrap().len(), dl.size);
+        assert!(!dir.join(format!("{SCOUT_MODEL_FILE}.part")).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

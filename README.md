@@ -24,7 +24,7 @@ Scout is a RedM workbench from [BCC Scripts](https://github.com/BryceCanyonCount
 | **Find the right native** | Search the bundled RedLookup index offline, inspect signatures and hashes, and jump to local event and export definitions. |
 | **Build with visual tools** | Work on a resource's interface, Lua logic, SQL schema, map zones, and in-game prompts in Resource Studio. |
 | **Shorten the test loop** | Run Lua in the offline simulator, preview browser-based game UI (NUI), or use Live Reload with the companion resource on a test server. |
-| **Work with AI** | Ask Scout about workspace code, attach files or native references, and review edits in a diff. Use an optional local model or configure a cloud provider. |
+| **Work with AI** | Ask Scout about workspace code, attach files or native references, and review edits in a diff. Use the built-in [Scout 1](https://huggingface.co/BCCScripts/scout-1) model, which runs on your PC and installs from **Settings → Models**, or a cloud provider with your own API key. |
 | **Package a resource** | Review changes with the Git tools, inspect the package contents, and export a ZIP for distribution. |
 
 ## Get Scout
