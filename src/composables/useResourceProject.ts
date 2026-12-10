@@ -1,5 +1,5 @@
 import { computed, ref, watch } from 'vue';
-import { mapFeatures, escapeLuaString, pointRole, type MapFeature } from '@/components/map/mapStudioModel';
+import { mapFeatures, escapeLuaString, pointRole, blipSpriteName, type MapFeature } from '@/components/map/mapStudioModel';
 import {
   flowStudioState,
   flowNodes,
@@ -305,7 +305,7 @@ export const assembledFiles = computed(() => {
     'Config.Locations = {',
     ...placedFeatures.map((f) => {
       if (f.kind === 'blip') {
-        return `    { type = 'blip', label = '${escapeLuaString(f.label)}', sprite = '${f.sprite}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), heading = ${f.heading.toFixed(1)} },`;
+        return `    { type = 'blip', label = '${escapeLuaString(f.label)}', sprite = '${blipSpriteName(f.sprite)}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), heading = ${f.heading.toFixed(1)} },`;
       }
       if (f.kind === 'circle') {
         return `    { type = 'circle', name = '${escapeLuaString(f.name)}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), radius = ${f.radius.toFixed(1)} },`;

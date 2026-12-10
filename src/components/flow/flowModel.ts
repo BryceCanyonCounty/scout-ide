@@ -1,5 +1,5 @@
 import { reactive, ref } from 'vue';
-import { escapeLuaString } from '@/components/map/mapStudioModel';
+import { blipSpriteName, escapeLuaString } from '@/components/map/mapStudioModel';
 
 /** Text typed into a step, made safe to sit inside a quoted Lua string. */
 const lstr = (v: unknown, fallback = ''): string => escapeLuaString(String(v ?? '').trim() || fallback);
@@ -221,7 +221,7 @@ export const FLOW_NODE_CATALOG: NodeCatalogEntry[] = [
     title: 'Add Map Blip',
     subtitle: 'Put a marker on the map. It is removed when the resource stops.',
     keywords: 'blip map marker icon sprite',
-    defaultConfig: { label: 'Bounty Target', sprite: 'blip_bounty_poster', coords: '-365.4, 791.2, 116.1' },
+    defaultConfig: { label: 'Bounty Target', sprite: 'blip_proc_bounty_poster', coords: '-365.4, 791.2, 116.1' },
   },
 ];
 
@@ -495,7 +495,7 @@ export function compileFlowToLua(
         clientLines.push(`    print('[${lstr(act.config.title, safeRes)}] ' .. (payload.message or '${msg}'))`);
       }
     } else if (act.kind === 'act_blip') {
-      const sprite = ident(act.config.sprite, 'blip_bounty_poster');
+      const sprite = blipSpriteName(act.config.sprite) || 'blip_proc_bounty_poster';
       const coords = coords3(act.config.coords, '-365.4, 791.2, 116.1');
       const label = lstr(act.config.label);
       clientLines.push(

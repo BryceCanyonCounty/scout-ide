@@ -27,6 +27,7 @@ import {
 } from 'lucide-vue-next';
 import {
   BLIP_SPRITES,
+  blipSpriteName,
   computePolyMetrics,
   escapeLuaString,
   estimateRdr3Z,
@@ -879,7 +880,7 @@ function applySelectedBackToCode() {
 
 /** Blip sprite names are plain identifiers. Anything else is dropped before it reaches Lua. */
 function spriteName(sprite: unknown): string {
-  return String(sprite ?? '').replace(/[^A-Za-z0-9_]/g, '');
+  return blipSpriteName(sprite);
 }
 
 // ---------- Full RedM Lua Code Generator ----------

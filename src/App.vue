@@ -121,6 +121,7 @@ import GitReleaseTab, { type GitView } from '@/components/release/GitReleaseTab.
 import Rdr3WorldMapTab from '@/components/map/Rdr3WorldMapTab.vue';
 import {
   countSpatialFeaturesInLua,
+  blipSpriteName,
   findUseSites,
   formatSingleFeatureForCode,
   mapFeatures,
@@ -2158,7 +2159,10 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
   if (designLoaded) {
     // The code is the truth: everything read from it comes fresh, so a saved copy of a blip that
     // has since moved or gone never lingers. Only what was placed in Studio itself is kept.
-    const placed = savedFeatures.filter((f) => !f.source);
+    // Icons saved under names RDR3 does not have are corrected as they load.
+    const placed = savedFeatures
+      .filter((f) => !f.source)
+      .map((f) => (f.kind === 'blip' ? { ...f, sprite: blipSpriteName(f.sprite) } : f));
     const seen = new Set(imported.map(studioFeatureKey));
     mapFeatures.value = [...imported, ...placed.filter((f) => !seen.has(studioFeatureKey(f)))];
   } else {
