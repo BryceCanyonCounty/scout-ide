@@ -252,6 +252,12 @@ fn open_logs_folder_cmd() -> Result<(), String> {
     reveal_in_os_explorer(&target).map_err(|e| format!("{e:#}"))
 }
 
+/// Writes an error the app's page did not handle to the log (see `logging::page_error_line`).
+#[tauri::command]
+fn log_page_error_cmd(message: String, stack: Option<String>, context: Option<String>) {
+    log::error!(target: "page", "{}", logging::page_error_line(&message, stack.as_deref(), context.as_deref()));
+}
+
 /// A folder passed on the command line when Scout IDE was started, if there is one.
 #[tauri::command(async)]
 fn launch_folder_cmd() -> Option<String> {
@@ -1153,6 +1159,7 @@ pub fn run() {
             delete_path_cmd,
             reveal_in_explorer_cmd,
             open_logs_folder_cmd,
+            log_page_error_cmd,
             launch_folder_cmd,
             search_workspace_text,
             replace_workspace_text_cmd,

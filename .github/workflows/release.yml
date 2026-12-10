@@ -40,6 +40,7 @@ jobs:
         run: cargo test
 
       - name: Build Tauri v2 Windows Installers (NSIS + MSI)
+        id: tauri
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -60,3 +61,16 @@ jobs:
           uploadUpdaterJson: true
           updaterJsonPreferNsis: true
           args: --bundles nsis,msi -- --features custom-protocol
+
+      # The installer has no symbol file, so a crash record from an installed copy lists bare
+      # addresses and the program's load address. This file turns them back into function names
+      # and lines. It goes on the draft release beside the installers.
+      - name: Keep the symbol file with the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = '${{ steps.tauri.outputs.appVersion }}'
+          $zip = "scout-ide-$version-symbols.zip"
+          Compress-Archive -Path src-tauri/target/release/scout_ide.pdb -DestinationPath $zip
+          gh release upload "v$version" $zip --clobber

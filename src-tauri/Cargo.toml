@@ -46,6 +46,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
@@ -62,7 +64,11 @@ required-features = ["verifier"]
 [profile.release]
 opt-level = 3
 lto = "thin"
-strip = "symbols"
+# Function names and line numbers go into a separate scout_ide.pdb that is kept with each release
+# (not shipped in the installer), so a crash record from an installed copy can be read. On Windows
+# this leaves the size of the .exe itself unchanged.
+debug = "line-tables-only"
+strip = "none"
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-updater = "2.14.1"

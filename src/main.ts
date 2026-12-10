@@ -5,6 +5,21 @@ import '@fontsource-variable/inter';
 import '@fontsource-variable/jetbrains-mono';
 import './assets/tokens.css';
 import App from './App.vue';
+import { backend, isTauriRuntime } from './composables/useBackend';
+
+/** At most this many page errors go to the log per session, so a loop that keeps failing cannot fill it. */
+const MAX_LOGGED_PAGE_ERRORS = 20;
+const loggedPageErrors = new Set<string>();
+
+/** Writes an error the page did not handle to the log file (once per distinct message). */
+function logPageError(err: unknown, context?: string) {
+  if (!isTauriRuntime() || loggedPageErrors.size >= MAX_LOGGED_PAGE_ERRORS) return;
+  const error = err instanceof Error ? err : null;
+  const message = error ? `${error.name}: ${error.message}` : String(err);
+  if (loggedPageErrors.has(message)) return;
+  loggedPageErrors.add(message);
+  void backend.logPageError(message, error?.stack ?? null, context ?? null).catch(() => undefined);
+}
 
 // Native desktop WebView2 hardening: prevent browser-chrome leaks (Edge right-click menu & accidental Ctrl+R page reload)
 if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
@@ -40,4 +55,13 @@ if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
   );
 }
 
-createApp(App).mount('#app');
+window.addEventListener('error', (ev) => logPageError(ev.error ?? ev.message));
+window.addEventListener('unhandledrejection', (ev) => logPageError(ev.reason, 'a promise nobody waited on'));
+
+const app = createApp(App);
+app.config.errorHandler = (err, _instance, info) => {
+  // Setting a handler stops Vue printing the error itself.
+  console.error(err);
+  logPageError(err, info);
+};
+app.mount('#app');

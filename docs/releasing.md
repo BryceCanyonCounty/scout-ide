@@ -6,7 +6,7 @@ The [release workflow](../.github/workflows/release.yml) builds an x64 NSIS setu
 
 1. Run `npm.cmd run version:set 0.2.0` with the intended version. This updates the npm, Cargo, and Tauri versions together. Run `npm.cmd run version:check` and merge the version change to `main`.
 2. Tag the version commit as `v0.2.0` and push the tag. The release workflow runs the Windows checks and packages the installers.
-3. Review the draft release. Make sure it contains the `.exe`, `.msi`, and `latest.json` updater manifest. Write release notes that explain what changed for RedM developers.
+3. Review the draft release. Make sure it contains the `.exe`, `.msi`, `latest.json` updater manifest, and `scout-ide-<version>-symbols.zip`. Write release notes that explain what changed for RedM developers.
 4. Install a draft artifact on a test machine. Confirm it launches and can open a small RedM resource. Before relying on auto-updates, test an upgrade from the previous installer against the configured update endpoint.
 5. Publish the draft when the artifacts and notes are ready.
 
@@ -26,3 +26,7 @@ npm.cmd run tauri build -- --bundles nsis,msi -- --features custom-protocol
 For normal development, run `.\dev.ps1` without a signing key.
 
 For merge rules and public launch settings, see [GitHub repository settings](repository-settings.md).
+
+## Reading a crash record
+
+When Scout IDE panics it writes the message, the file and line, and a backtrace to `%LOCALAPPDATA%\scout-ide\logs\scout-ide.log`. Installed copies have no symbol file, so each frame is listed as a module and an offset into it, such as `scout-ide.exe+0x1a2b3c`. To read the `scout-ide.exe` frames, unzip `scout_ide.pdb` from that version's `scout-ide-<version>-symbols.zip` release asset, and run `.\scripts\read-crash.ps1 -Pdb .\scout_ide.pdb -Log .\scout-ide.log`. It prints the function, file and line of each frame of the last crash record in the log, using `dbghelp.dll` from Windows. The first few frames are the crash handler itself; the frame after `core::panicking` is where the panic happened.
