@@ -164,6 +164,8 @@ export interface ScaffoldResult {
   resource_dir: string;
   entry_file: string;
   created_files: string[];
+  /** The server.cfg that `ensure <name>` was added to, so the script starts with the server. */
+  added_to_server_cfg?: string | null;
 }
 
 /**

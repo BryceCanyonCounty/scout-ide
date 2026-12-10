@@ -554,20 +554,36 @@ impl RedLookupEngine {
         )?;
         let results: Vec<RedLookupEntry> = rows.filter_map(|r| r.ok()).collect();
 
-        // Fallback LIKE search if FTS returned nothing (e.g. substring inside underscore name)
+        // Nothing from the index: names are indexed as whole words (`NETWORK_CLEAR_CLOCK_TIME_OVERRIDE`
+        // is one word), so "clock override" finds nothing there. Match every typed word anywhere
+        // in the name instead, in any order, shortest names first.
         if results.is_empty() {
-            let like = format!("%{}%", trimmed);
-            let mut fb = conn.prepare(
+            let words: Vec<String> = trimmed
+                .split(|c: char| c.is_whitespace() || c == '_')
+                .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>())
+                .filter(|w| !w.is_empty())
+                .take(6)
+                .collect();
+            let words = if words.is_empty() { vec![trimmed.to_string()] } else { words };
+            let mut sql = String::from(
                 "SELECT id, kind, name, camel_name, namespace, hash_hex, hash_signed, hash_unsigned,
                         key_hint, apiset, build, image, description, params_json, return_type,
                         examples_json, extra_json
                  FROM entries
-                 WHERE (name LIKE ?1 OR camel_name LIKE ?1 OR hash_hex LIKE ?1 OR key_hint LIKE ?1)
-                   AND (?2 IS NULL OR kind = ?2)
-                   AND (?3 IS NULL OR namespace = ?3)
-                 LIMIT ?4",
-            )?;
-            let fb_rows = fb.query_map(params![like, kind_opt, ns_opt, cap], map_entry)?;
+                 WHERE (?1 IS NULL OR kind = ?1)
+                   AND (?2 IS NULL OR namespace = ?2)",
+            );
+            let mut binds: Vec<Option<String>> = vec![kind_opt.map(str::to_string), ns_opt.map(str::to_string)];
+            for w in &words {
+                let n = binds.len() + 1;
+                sql.push_str(&format!(
+                    " AND (name LIKE ?{n} OR camel_name LIKE ?{n} OR hash_hex LIKE ?{n} OR key_hint LIKE ?{n})"
+                ));
+                binds.push(Some(format!("%{}%", w)));
+            }
+            sql.push_str(&format!(" ORDER BY LENGTH(name) ASC, id ASC LIMIT {}", cap));
+            let mut fb = conn.prepare(&sql)?;
+            let fb_rows = fb.query_map(rusqlite::params_from_iter(binds.iter()), map_entry)?;
             return Ok(fb_rows.filter_map(|r| r.ok()).collect());
         }
 
@@ -865,6 +881,30 @@ mod tests {
         let native = engine.lookup_exact("0x4EDE34FBADD967A6").unwrap();
         assert!(native.is_some());
         assert_eq!(native.unwrap().name, "WAIT");
+
+        let _ = fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn plain_words_find_a_native_in_any_order() {
+        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("redlookup-data");
+        if !data.join("natives").is_dir() {
+            return;
+        }
+        let tmp_db = std::env::temp_dir().join(format!("scout_ide_words_{}.db", std::process::id()));
+        let _ = fs::remove_file(&tmp_db);
+        let engine = RedLookupEngine::open(tmp_db.clone()).expect("open db");
+        engine.ingest_from_data_dir(&data).expect("ingest");
+
+        let names = |q: &str| -> Vec<String> {
+            engine.search(q, Some("native"), None, 20).unwrap().into_iter().map(|e| e.name).collect()
+        };
+        for q in ["clock override", "override clock", "clock time override"] {
+            assert!(names(q).iter().any(|n| n.contains("CLOCK_TIME_OVERRIDE")), "{q}: {:?}", names(q));
+        }
+        // What already worked still works.
+        assert!(names("set weather").contains(&"SET_WEATHER_TYPE".to_string()));
+        assert_eq!(names("CREATE_PED").first().map(String::as_str), Some("CREATE_PED"));
 
         let _ = fs::remove_file(&tmp_db);
     }

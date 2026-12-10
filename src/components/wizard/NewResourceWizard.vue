@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { X, Check, FolderPlus } from 'lucide-vue-next';
 import Scout from '@/components/scout/Scout.vue';
 import { backend, friendlyError, type ScaffoldResult } from '@/composables/useBackend';
@@ -7,6 +7,8 @@ import { backend, friendlyError, type ScaffoldResult } from '@/composables/useBa
 const props = defineProps<{
   open: boolean;
   workspaceRoot: string | null;
+  /** A server folder: new scripts go in its resources/[local] folder. */
+  isServer?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -16,6 +18,16 @@ const emit = defineEmits<{
 }>();
 
 const name = ref('my-frontier-script');
+
+/** The folder the new script will be created in, the same rule the backend uses. */
+const targetFolder = computed(() => {
+  const root = props.workspaceRoot;
+  if (!root) return null;
+  const sep = root.includes('\\') ? '\\' : '/';
+  const clean = name.value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-') || 'my-script';
+  const base = root.replace(/[\\/]+$/, '');
+  return props.isServer ? [base, 'resources', '[local]', clean].join(sep) : [base, clean].join(sep);
+});
 const framework = ref('feather');
 const template = ref('interactive');
 const creating = ref(false);
@@ -202,8 +214,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown));
         </div>
 
         <footer class="wiz-foot">
-          <span class="muted target" :title="workspaceRoot ?? undefined">
-            <template v-if="workspaceRoot">Will be created in <span class="mono">{{ workspaceRoot }}</span></template>
+          <span class="muted target" :title="targetFolder ?? undefined">
+            <template v-if="targetFolder">Will be created in <span class="mono">{{ targetFolder }}</span></template>
             <template v-else>No folder open yet. Open your server folder first.</template>
           </span>
           <div class="foot-btns">

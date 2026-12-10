@@ -34,6 +34,7 @@ import {
   MonitorPlay,
   FilePlus,
   FolderPlus,
+  PackagePlus,
   RefreshCw,
   Image as ImageIcon,
   FileCode2,
@@ -2620,8 +2621,10 @@ async function handleResourceCreated(res: ScaffoldResult) {
   await refreshWorkspace();
   await openFileByPath(res.entry_file);
   const made = res.created_files.length;
+  const name = res.resource_dir.split(/[\\/]/).pop() ?? '';
+  const startsWithServer = res.added_to_server_cfg ? ` Added "ensure ${name}" to server.cfg, so it starts with your server.` : '';
   showToast(
-    `Created ${made} ${made === 1 ? 'file' : 'files'}. Press ${getShortcutKeys('simulate')} to try it in the simulator.`
+    `Created ${made} ${made === 1 ? 'file' : 'files'}.${startsWithServer} Press ${getShortcutKeys('simulate')} to try it in the simulator.`
   );
 }
 
@@ -3254,8 +3257,7 @@ async function toggleFxServer() {
 async function launchRedmClient() {
   bottomTab.value = 'hmr';
   try {
-    await backend.launchRedm();
-    showToast('Launched RedM. To join your server, press F8 and run: connect 127.0.0.1:30120');
+    showToast(await backend.launchRedm());
     await pollHmrState();
   } catch (err) {
     showToast(`Could not launch RedM. ${friendlyError(err)}`);
@@ -4470,6 +4472,15 @@ onBeforeUnmount(() => {
             <div class="side-head">
               <span>Project</span>
               <div class="side-head-actions">
+                <button
+                  v-if="workspaceRoot && workspaceKind === 'server'"
+                  class="mini-btn"
+                  title="New resource: a new script from a starter"
+                  aria-label="New resource"
+                  @click="wizardOpen = true"
+                >
+                  <PackagePlus :size="13" />
+                </button>
                 <button
                   v-if="workspaceRoot"
                   class="mini-btn"
@@ -5991,6 +6002,7 @@ onBeforeUnmount(() => {
     <NewResourceWizard
       :open="wizardOpen"
       :workspace-root="workspaceRoot"
+      :is-server="workspaceKind === 'server'"
       @close="wizardOpen = false"
       @created="handleResourceCreated"
       @toast="showToast"
