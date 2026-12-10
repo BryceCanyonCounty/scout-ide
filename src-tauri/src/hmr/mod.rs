@@ -1,3 +1,4 @@
+pub mod game_log;
 pub mod simulator;
 
 use anyhow::{Context, Result};
@@ -82,6 +83,9 @@ pub struct HmrJob {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HmrLogLine {
+    /// Rises by one with every line this app logs, so a reader can ask for "everything after N".
+    #[serde(default)]
+    pub seq: u64,
     pub timestamp: String,
     pub source: String, // "fxserver" | "scout-hmr" | "client" | "server" | "ide"
     pub level: String,  // "info" | "hmr" | "warn" | "error"
@@ -106,6 +110,8 @@ pub struct HmrStatus {
 struct FxProcess {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// The server.cfg it was started with, so RedM can be sent to the right port.
+    server_cfg: Option<PathBuf>,
 }
 
 pub struct HmrManager {
@@ -250,6 +256,16 @@ impl HmrManager {
 
     pub fn recent_logs(&self) -> Vec<HmrLogLine> {
         self.logs.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Console lines logged after line number `seq` (0 for everything still kept).
+    pub fn logs_after(&self, seq: u64) -> Vec<HmrLogLine> {
+        self.logs.lock().unwrap().iter().filter(|l| l.seq > seq).cloned().collect()
+    }
+
+    /// The number of the newest console line, or 0 when none has been logged.
+    pub fn last_log_seq(&self) -> u64 {
+        LOG_SEQ.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn clear_logs(&self) {
@@ -454,7 +470,11 @@ impl HmrManager {
                     if line.trim().is_empty() {
                         return;
                     }
-                    let level = colour_level.unwrap_or_else(|| classify_fx_log_level(&line));
+                    let level = if is_listing_notice(&line) {
+                        "warn"
+                    } else {
+                        colour_level.unwrap_or_else(|| classify_fx_log_level(&line))
+                    };
                     push_log_shared(&logs, "fxserver", level, line);
                 });
             });
@@ -472,7 +492,7 @@ impl HmrManager {
             });
         }
 
-        *self.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin });
+        *self.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin, server_cfg: Some(server_cfg.clone()) });
         self.push_log(
             "ide",
             "hmr",
@@ -507,16 +527,47 @@ impl HmrManager {
             .find(|p| p.is_file())
             .context("Could not find RedM.exe in %LOCALAPPDATA%\\RedM. Install RedM or launch it manually.")?;
 
-        Command::new(&bin)
-            .spawn()
+        // RedM's own processes only: RDR2 story mode or FiveM being open is no reason not to start it.
+        if redm_open() {
+            return Ok("RedM is already open.".into());
+        }
+
+        // With the server running here, RedM joins it as soon as the game has loaded.
+        let address = self.running_server_address();
+        let mut cmd = Command::new(&bin);
+        if let Some(addr) = &address {
+            cmd.args(["+connect", addr]);
+        }
+        cmd.spawn()
             .with_context(|| format!("Failed launching RedM at {:?}", bin))?;
 
-        self.push_log(
-            "ide",
-            "hmr",
-            format!("Launched RedM client ({}). Connect to 127.0.0.1:30120 in F8.", bin.display()),
-        );
-        Ok(format!("Launched RedM ({})", bin.display()))
+        let message = match &address {
+            Some(addr) => format!("Starting RedM. It joins your server ({addr}) as soon as the game has loaded."),
+            None => "Starting RedM. Start your server, then press F8 in game and type: connect 127.0.0.1:30120".to_string(),
+        };
+        self.push_log("ide", "hmr", message.clone());
+        Ok(message)
+    }
+
+    /// Closes every RedM process (the launcher, the game and its helpers) and opens RedM
+    /// again, joining the server this app started. For a RedM that froze while starting.
+    pub fn restart_redm(&self) -> Result<String> {
+        close_redm()?;
+        let started = self.launch_redm()?;
+        let rest = started.strip_prefix("Starting RedM. ").unwrap_or(&started);
+        let message = format!("Closed RedM and started it again. {rest}");
+        self.push_log("ide", "hmr", message.clone());
+        Ok(message)
+    }
+
+    /// `127.0.0.1:<port>` of the server this app started, from its server.cfg.
+    pub fn running_server_address(&self) -> Option<String> {
+        if !self.status().fxserver_running {
+            return None;
+        }
+        let cfg = self.fx_proc.lock().ok()?.as_ref()?.server_cfg.clone()?;
+        let text = std::fs::read_to_string(cfg).ok()?;
+        Some(format!("127.0.0.1:{}", server_port_from_cfg(&text)))
     }
 }
 
@@ -686,6 +737,11 @@ impl HmrManager {
 /// Ensures `ensure <resource_name>` is present (uncommented) in a `server.cfg`.
 /// Returns `Ok(true)` if the directive was appended, `Ok(false)` if already active.
 fn ensure_in_server_cfg(cfg_path: &Path, resource_name: &str) -> Result<bool> {
+    ensure_in_server_cfg_with_note(cfg_path, resource_name, "Scout IDE Live Reload helper (dev only)")
+}
+
+/// Like [`ensure_in_server_cfg`], with the comment line written above the new `ensure` line.
+pub(crate) fn ensure_in_server_cfg_with_note(cfg_path: &Path, resource_name: &str, note: &str) -> Result<bool> {
     let raw = fs::read_to_string(cfg_path)
         .with_context(|| format!("Failed reading {}", cfg_path.display()))?;
 
@@ -711,9 +767,7 @@ fn ensure_in_server_cfg(cfg_path: &Path, resource_name: &str) -> Result<bool> {
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push_str(nl);
     }
-    updated.push_str(&format!(
-        "{nl}# Scout IDE Live Reload helper (dev only){nl}ensure {resource_name}{nl}"
-    ));
+    updated.push_str(&format!("{nl}# {note}{nl}ensure {resource_name}{nl}"));
     fs::write(cfg_path, updated)
         .with_context(|| format!("Failed updating {}", cfg_path.display()))?;
     Ok(true)
@@ -1171,6 +1225,11 @@ fn reload_error_since_request(logs: &Arc<Mutex<VecDeque<HmrLogLine>>>, report: &
     }
     let started = format!("Reloading {}", name);
     let marker = format!("@{}/", name);
+    let environments = format!("creating script environments for {}", name.to_ascii_lowercase());
+    // A file the script lists but the server could not load, such as `@oxmysql/lib/MySQL.lua`
+    // when oxmysql is not installed. Found below the "Creating script environments" line of
+    // this start, which is seen after it when reading back.
+    let mut missing: Option<String> = None;
     let guard = logs.lock().unwrap();
     for line in guard.iter().rev().take(200) {
         let m = &line.message;
@@ -1178,6 +1237,30 @@ fn reload_error_since_request(logs: &Arc<Mutex<VecDeque<HmrLogLine>>>, report: &
             break;
         }
         let lower = m.to_ascii_lowercase();
+        if let Some(at) = lower.find("failed to load script ") {
+            let file = m[at + "failed to load script ".len()..].trim().trim_end_matches('.');
+            missing = Some(file.to_string());
+            continue;
+        }
+        if lower.contains(&environments) {
+            if let Some(file) = missing.take() {
+                let owner = file
+                    .strip_prefix('@')
+                    .and_then(|f| f.split('/').next())
+                    .filter(|o| !o.eq_ignore_ascii_case(&name));
+                return Some(match owner {
+                    Some(owner) => format!(
+                        "Reloaded {}, but it could not load {}. Install and start {} before it, or remove that line from fxmanifest.lua.",
+                        name, file, owner
+                    ),
+                    None => format!(
+                        "Reloaded {}, but it could not load {}. Check that the file exists and is listed correctly in fxmanifest.lua.",
+                        name, file
+                    ),
+                });
+            }
+            continue;
+        }
         let is_error = lower.contains("error parsing script")
             || lower.contains("error loading script")
             || lower.contains("script error");
@@ -1388,7 +1471,101 @@ pub fn find_owning_resource(file_path: &Path) -> Option<String> {
     None
 }
 
-fn find_server_cfg(root: &Path) -> Option<PathBuf> {
+/// Where RedM is: open or not, on a server or not, and how long it has been frozen while
+/// starting, if it has.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RedmState {
+    pub open: bool,
+    pub joined: bool,
+    pub frozen_for_secs: Option<u64>,
+    /// It was on a server and lost it (the server stopped, restarted or dropped the player).
+    pub left_server: bool,
+}
+
+impl RedmState {
+    pub fn left_note(&self) -> Option<&'static str> {
+        self.left_server
+            .then_some("RedM lost the server: it was on it, then the connection dropped (the server stopped or restarted).")
+    }
+
+    /// "RedM looks frozen: nothing new in its log for 6 minutes, and it has not joined a server."
+    pub fn frozen_note(&self) -> Option<String> {
+        self.frozen_for_secs.map(|secs| {
+            format!(
+                "RedM looks frozen while starting: nothing new in its log for {}, and it has not joined a server.",
+                game_log::spoken_duration(secs)
+            )
+        })
+    }
+}
+
+pub fn redm_state() -> RedmState {
+    let open = redm_open();
+    let dir = game_log::redm_logs_dir();
+    let session = if open { dir.as_deref().map(game_log::session).unwrap_or_default() } else { Default::default() };
+    let joined = session.on_server;
+    let frozen_for_secs = if open && !joined {
+        dir.as_deref().and_then(game_log::frozen_while_starting)
+    } else {
+        None
+    };
+    RedmState { open, joined, frozen_for_secs, left_server: session.joined_once && !joined }
+}
+
+/// RedM's processes all start with "RedM": RedM.exe, RedM_b1491_GTAProcess.exe and its helpers.
+fn redm_open() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/NH", "/FI", "IMAGENAME eq RedM*"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Ok(out) = cmd.output() {
+            return String::from_utf8_lossy(&out.stdout).to_ascii_lowercase().contains("redm");
+        }
+    }
+    false
+}
+
+/// Ends every RedM process and waits up to 15 seconds for them to be gone.
+fn close_redm() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/IM", "RedM*"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..30 {
+            if !redm_open() {
+                // Give Windows a moment to free the game's files and ports.
+                thread::sleep(std::time::Duration::from_secs(2));
+                return Ok(());
+            }
+            thread::sleep(std::time::Duration::from_millis(500));
+        }
+        anyhow::bail!("RedM did not close. Close it from Task Manager, then try again.")
+    }
+    #[cfg(not(target_os = "windows"))]
+    anyhow::bail!("Closing RedM is only supported on Windows.")
+}
+
+/// The port players join on: the first `endpoint_add_tcp` line, or the default 30120.
+fn server_port_from_cfg(cfg: &str) -> u16 {
+    cfg.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && !l.starts_with("//"))
+        .find_map(|l| {
+            let rest = l.strip_prefix("endpoint_add_tcp")?;
+            let addr = rest.trim().trim_matches('"');
+            addr.rsplit(':').next()?.trim_matches('"').parse::<u16>().ok()
+        })
+        .unwrap_or(30120)
+}
+
+pub(crate) fn find_server_cfg(root: &Path) -> Option<PathBuf> {
     let direct = root.join("server.cfg");
     if direct.is_file() {
         return Some(direct);
@@ -1479,9 +1656,19 @@ fn clean_fx_line(raw: &str) -> (String, Option<&'static str>) {
     (tidy.trim_end().to_string(), level)
 }
 
+/// FXServer's notes about the public server list and Cfx portal details. They matter for a
+/// public server, but on a test server they are expected, so they are shown as notes, not errors.
+fn is_listing_notice(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("server list query returned an error")
+        || lower.contains("sv_listingipoverride")
+        || lower.contains("server metadata has moved to the cfx portal")
+        || lower.contains("[server notice: portal server metadata]")
+}
+
 fn classify_fx_log_level(line: &str) -> &'static str {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("error") || lower.contains("exception") || lower.contains("script error") {
+    if lower.contains("error") || lower.contains("exception") || lower.contains("failed to load script") {
         "error"
     } else if lower.contains("warn") || lower.contains("hitch") {
         "warn"
@@ -1492,12 +1679,15 @@ fn classify_fx_log_level(line: &str) -> &'static str {
     }
 }
 
+static LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn push_log_shared(logs: &Arc<Mutex<VecDeque<HmrLogLine>>>, source: &str, level: &str, message: String) {
     let mut guard = logs.lock().unwrap();
     if guard.len() >= 400 {
         guard.pop_front();
     }
     guard.push_back(HmrLogLine {
+        seq: LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
         timestamp: Local::now().format("%H:%M:%S").to_string(),
         source: source.to_string(),
         level: level.to_string(),
@@ -1727,7 +1917,7 @@ mod tests {
         let mgr = test_manager();
         let mut child = spawn_echo_process();
         let stdin = child.stdin.take();
-        *mgr.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin });
+        *mgr.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin, server_cfg: None });
 
         let err = mgr.send_fxserver_command("ensure my-folder;quit").unwrap_err();
         assert!(err.to_string().contains("not a valid script name"), "{err}");
@@ -1784,7 +1974,7 @@ mod tests {
         let mut child = spawn_echo_process();
         // No stdin: the server is running but nothing can be written to it.
         drop(child.stdin.take());
-        *mgr.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin: None });
+        *mgr.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin: None, server_cfg: None });
         assert!(mgr.status().fxserver_running);
 
         let job = mgr.queue_reload("bcc-stables".into(), Vec::new());
@@ -2052,6 +2242,48 @@ mod tests {
     }
 
     #[test]
+    fn a_reload_missing_a_file_it_lists_is_reported() {
+        let logs: Arc<Mutex<VecDeque<HmrLogLine>>> = Arc::new(Mutex::new(VecDeque::new()));
+        // Exactly what FXServer printed for a script that lists oxmysql on a server without it.
+        push_log_shared(&logs, "scout-hmr", "hmr", "Reloading wild-west-show in game".into());
+        push_log_shared(&logs, "fxserver", "info", "[resources] Stopping resource wild-west-show".into());
+        push_log_shared(&logs, "fxserver", "info", "[c-scripting-core] Creating script environments for wild-west-show".into());
+        push_log_shared(&logs, "fxserver", "info", "[c-scripting-core] Failed to load script @oxmysql/lib/MySQL.lua.".into());
+        push_log_shared(&logs, "fxserver", "hmr", "[resources] Started resource wild-west-show".into());
+        assert_eq!(
+            reload_error_since_request(&logs, "Reloaded wild-west-show").as_deref(),
+            Some("Reloaded wild-west-show, but it could not load @oxmysql/lib/MySQL.lua. Install and start oxmysql before it, or remove that line from fxmanifest.lua.")
+        );
+
+        // A file of its own that is missing.
+        push_log_shared(&logs, "scout-hmr", "hmr", "Reloading wild-west-show in game".into());
+        push_log_shared(&logs, "fxserver", "info", "[c-scripting-core] Creating script environments for wild-west-show".into());
+        push_log_shared(&logs, "fxserver", "info", "[c-scripting-core] Failed to load script @wild-west-show/client/gone.lua.".into());
+        assert!(reload_error_since_request(&logs, "Reloaded wild-west-show").unwrap().contains("Check that the file exists"));
+
+        // A clean start after that reports nothing.
+        push_log_shared(&logs, "scout-hmr", "hmr", "Reloading wild-west-show in game".into());
+        push_log_shared(&logs, "fxserver", "info", "[c-scripting-core] Creating script environments for wild-west-show".into());
+        push_log_shared(&logs, "fxserver", "hmr", "[resources] Started resource wild-west-show".into());
+        assert_eq!(reload_error_since_request(&logs, "Reloaded wild-west-show"), None);
+    }
+
+    #[test]
+    fn public_server_list_notes_are_not_errors() {
+        assert!(is_listing_notice("[citizen-server-impl] Server list query returned an error: Cfx failed to reach the server at 1.2.3.4:30120"));
+        assert!(is_listing_notice("[citizen-server-impl] -- [server notice: Portal Server Metadata]"));
+        assert!(!is_listing_notice("[script:saloon] SCRIPT ERROR: @saloon/server/main.lua:4: attempt to call a nil value"));
+    }
+
+    #[test]
+    fn redm_joins_the_port_the_server_listens_on() {
+        assert_eq!(server_port_from_cfg("endpoint_add_tcp \"0.0.0.0:30120\"\nendpoint_add_udp \"0.0.0.0:30120\""), 30120);
+        assert_eq!(server_port_from_cfg("# endpoint_add_tcp \"0.0.0.0:1\"\nendpoint_add_tcp \"0.0.0.0:30125\""), 30125);
+        assert_eq!(server_port_from_cfg("sv_hostname test"), 30120);
+        assert_eq!(server_port_from_cfg("endpoint_add_tcp \"[::]:40120\""), 40120);
+    }
+
+    #[test]
     fn refresh_permission_is_added_once_before_the_ensure_line() {
         let dir = temp_dir("ace_cfg");
         let cfg = dir.join("server.cfg");
@@ -2185,7 +2417,7 @@ mod tests {
         let mgr = test_manager();
         let mut child = spawn_echo_process();
         let stdin = child.stdin.take();
-        *mgr.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin });
+        *mgr.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin, server_cfg: None });
         assert!(mgr.status().fxserver_running);
 
         // Internal two-line sequence still works.

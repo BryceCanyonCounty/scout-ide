@@ -19,6 +19,14 @@ export interface SourceRef {
   rawSnippet: string;
 }
 
+/**
+ * What a single point is in game. A point placed with the Blip tool is a blip; a point read from
+ * code is whatever the code does with it: puts a blip on the in-game map, spawns a ped, a prop or
+ * a vehicle there, or only uses the position (a teleport spot, a distance check).
+ */
+export type PointRole = 'blip' | 'ped' | 'prop' | 'vehicle' | 'location';
+
+/** A single point on the map. Despite the name, only `role: 'blip'` (or no role) is an in-game blip. */
 export interface BlipItem {
   id: string;
   kind: 'blip';
@@ -29,7 +37,35 @@ export interface BlipItem {
   y: number;
   z: number;
   heading: number;
+  /** Missing on blips placed in Studio and saved before roles existed: those are blips. */
+  role?: PointRole;
+  /** The ped, prop or vehicle model the code spawns here, when it names one. */
+  model?: string;
   source?: SourceRef;
+}
+
+export function pointRole(f: BlipItem): PointRole {
+  return f.role ?? 'blip';
+}
+
+/** Everything the map can show, as the filter names it. */
+export type MapLayer = PointRole | 'zone';
+
+export function mapLayerOf(f: MapFeature): MapLayer {
+  return f.kind === 'blip' ? pointRole(f) : 'zone';
+}
+
+export const MAP_LAYERS: ReadonlyArray<{ id: MapLayer; label: string; one: string; color: string }> = [
+  { id: 'blip', label: 'Blips', one: 'Blip', color: '#9fd8ae' },
+  { id: 'ped', label: 'Peds', one: 'Ped', color: '#f0a868' },
+  { id: 'prop', label: 'Props', one: 'Prop', color: '#c3a6ff' },
+  { id: 'vehicle', label: 'Vehicles', one: 'Vehicle', color: '#7fc8f8' },
+  { id: 'zone', label: 'Zones', one: 'Zone', color: '#6fb98a' },
+  { id: 'location', label: 'Locations', one: 'Location', color: '#b9b4a8' },
+];
+
+export function mapLayerInfo(layer: MapLayer) {
+  return MAP_LAYERS.find((l) => l.id === layer) ?? MAP_LAYERS[0];
 }
 
 export interface CircleZoneItem {
@@ -103,18 +139,41 @@ export const RDR3_LANDMARKS: Landmark[] = [
   { name: 'Sisika', region: 'Lemoyne', x: 3328.4, y: -664.2, z: 45.2 },
 ];
 
+/**
+ * Map icons Studio offers. Each id is a real RDR3 blip texture name (from the game's blip
+ * textures): the game hashes it, and a name it does not know shows no icon.
+ */
 export const BLIP_SPRITES = [
   { id: 'blip_saloon', label: 'Saloon', color: '#e76b6b' },
   { id: 'blip_shop_store', label: 'General Store', color: '#e0a44a' },
   { id: 'blip_shop_horse', label: 'Stable / Horses', color: '#9fd8ae' },
-  { id: 'blip_sheriff', label: 'Sheriff / Law', color: '#8ec1f2' },
-  { id: 'blip_bounty_poster', label: 'Bounty Board', color: '#f0bc68' },
+  { id: 'blip_ambient_sheriff', label: 'Sheriff / Law', color: '#8ec1f2' },
+  { id: 'blip_proc_bounty_poster', label: 'Bounty Board', color: '#f0bc68' },
   { id: 'blip_camp', label: 'Camp / Outpost', color: '#6fb98a' },
-  { id: 'blip_bank', label: 'Bank', color: '#e0a44a' },
-  { id: 'blip_doctor', label: 'Doctor', color: '#f08a8a' },
-  { id: 'blip_gunsmith', label: 'Gunsmith', color: '#b48ce8' },
-  { id: 'blip_train', label: 'Train Station', color: '#8ec1f2' },
+  { id: 'blip_proc_bank', label: 'Bank', color: '#e0a44a' },
+  { id: 'blip_shop_doctor', label: 'Doctor', color: '#f08a8a' },
+  { id: 'blip_shop_gunsmith', label: 'Gunsmith', color: '#b48ce8' },
+  { id: 'blip_shop_train', label: 'Train Station', color: '#8ec1f2' },
+  { id: 'blip_post_office', label: 'Post Office', color: '#d8c9a3' },
+  { id: 'blip_hotel_bed', label: 'Hotel', color: '#c3a6ff' },
 ];
+
+/** Names earlier versions of Studio saved, which RDR3 does not have. */
+const OLD_BLIP_SPRITE_NAMES: Record<string, string> = {
+  blip_sheriff: 'blip_ambient_sheriff',
+  blip_bounty_poster: 'blip_proc_bounty_poster',
+  blip_bounty_hunter: 'blip_ambient_bounty_hunter',
+  blip_bank: 'blip_proc_bank',
+  blip_doctor: 'blip_shop_doctor',
+  blip_gunsmith: 'blip_shop_gunsmith',
+  blip_train: 'blip_shop_train',
+};
+
+/** The RDR3 name for a saved icon: old Studio names are corrected, anything unsafe is dropped. */
+export function blipSpriteName(sprite: unknown): string {
+  const name = String(sprite ?? '').replace(/[^A-Za-z0-9_]/g, '');
+  return OLD_BLIP_SPRITE_NAMES[name.toLowerCase()] ?? name;
+}
 
 export function estimateRdr3Z(x: number, y: number): number {
   let nearest = RDR3_LANDMARKS[0];
@@ -199,6 +258,8 @@ export function escapeLuaString(raw: unknown): string {
     .replace(/"/g, '\\"')
     .replace(/\r/g, '\\r')
     .replace(/\n/g, '\\n')
+    // Control characters are exactly what this escapes, so the pattern has to name them.
+    // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f]/g, (ch) => `\\${String(ch.charCodeAt(0)).padStart(3, '0')}`);
 }
 
@@ -233,12 +294,10 @@ export function lineNumberAtOffset(src: string, idx: number): number {
 
 /** Count how many spatial coordinates / zones exist in a Lua file (used for the Breadcrumb badge!) */
 export function countSpatialFeaturesInLua(src: string): number {
-  if (!src) return 0;
-  const polys = (src.match(/(?:PolyZone:Create|lib\.zones\.poly)\s*\(/g) ?? []).length;
-  const boxes = (src.match(/(?:BoxZone:Create|lib\.zones\.box)\s*\(/g) ?? []).length;
-  const circles = (src.match(/(?:CircleZone:Create|lib\.zones\.sphere)\s*\(/g) ?? []).length;
-  const v3s = (src.match(/vec(?:tor)?[34]\s*\(\s*-?\d/g) ?? []).length;
-  return polys + boxes + circles + v3s;
+  // Nothing that could place an item: skip the full reading (this runs as the user types).
+  if (!src || !/vec|zone|create|spawn|blip|0x/i.test(src)) return 0;
+  // The same reading the map does, so the count never promises items that will not show.
+  return parseSpatialFeaturesFromLua(src, '', '').length;
 }
 
 /**
@@ -255,9 +314,16 @@ function zoneNameFromMatch(m: RegExpMatchArray | null): string | undefined {
 export function parseSpatialFeaturesFromLua(
   src: string,
   filePath: string,
-  fileName: string
+  fileName: string,
+  opts: { useSites?: UseSite[] } = {}
 ): MapFeature[] {
   const out: MapFeature[] = [];
+  // Studio writes these from its own saved state; reading them back would copy every item again.
+  if (isStudioOutputLua(src)) return out;
+  // Commented-out code is not on the map. Blanking keeps every offset and line number.
+  src = blankLuaComments(src);
+  const lineAt = lineIndex(src);
+  const tableKeyAt = tableKeyIndex(src);
   const consumedRanges: Array<[number, number]> = [];
 
   const isConsumed = (start: number, end: number) =>
@@ -285,7 +351,7 @@ export function parseSpatialFeaturesFromLua(
       const dbgM = opts.match(/debugPoly\s*=\s*(true|false)/);
       idx++;
       out.push({
-        id: `src_poly_${Date.now()}_${idx}`,
+        id: nextSourceId('poly'),
         kind: 'polyzone',
         name: sanitizeMapName(zoneNameFromMatch(nameM), `zone_${idx}`),
         color: '#6fb98a',
@@ -296,8 +362,8 @@ export function parseSpatialFeaturesFromLua(
         source: {
           filePath,
           fileName,
-          startLine: lineNumberAtOffset(src, start),
-          endLine: lineNumberAtOffset(src, end),
+          startLine: lineAt(start),
+          endLine: lineAt(end),
           rawSnippet: m[0],
         },
       });
@@ -313,7 +379,7 @@ export function parseSpatialFeaturesFromLua(
     const nameM = m[5].match(ZONE_NAME_RE);
     idx++;
     out.push({
-      id: `src_cir_${Date.now()}_${idx}`,
+      id: nextSourceId('cir'),
       kind: 'circle',
       name: sanitizeMapName(zoneNameFromMatch(nameM), `circle_${idx}`),
       color: '#e0a44a',
@@ -325,8 +391,8 @@ export function parseSpatialFeaturesFromLua(
       source: {
         filePath,
         fileName,
-        startLine: lineNumberAtOffset(src, start),
-        endLine: lineNumberAtOffset(src, end),
+        startLine: lineAt(start),
+        endLine: lineAt(end),
         rawSnippet: m[0],
       },
     });
@@ -346,7 +412,7 @@ export function parseSpatialFeaturesFromLua(
     idx++;
     const z = parseFloat(m[3]);
     out.push({
-      id: `src_box_${Date.now()}_${idx}`,
+      id: nextSourceId('box'),
       kind: 'box',
       name: sanitizeMapName(zoneNameFromMatch(nameM), `box_${idx}`),
       color: '#8ec1f2',
@@ -362,72 +428,431 @@ export function parseSpatialFeaturesFromLua(
       source: {
         filePath,
         fileName,
-        startLine: lineNumberAtOffset(src, start),
-        endLine: lineNumberAtOffset(src, end),
+        startLine: lineAt(start),
+        endLine: lineAt(end),
         rawSnippet: m[0],
       },
     });
   }
 
-  // 4. Standalone vector3 / vector4 literals (not already inside a zone block)
-  // Prefer real in-game blip labels (SetBlipName / 0x9CB1A1623062F402) or Lua variable names on the same line.
+  // 4. Points: coordinates handed straight to a spawn or blip call as plain numbers, then
+  //    vector3 / vector4 literals. Each is classed by what the code does with it.
+  const sites = opts.useSites ?? findUseSites(src);
+  const pointLabel = (role: PointRole, varLabel: string, model: string | undefined, lineNum: number) =>
+    varLabel || (role !== 'location' && role !== 'blip' && model) || `${sanitizeMapName(fileName, 'file')} (Ln ${lineNum})`;
+  let blipCount = 0;
+  const pushPoint = (
+    start: number,
+    raw: string,
+    x: number,
+    y: number,
+    z: number,
+    heading: number,
+    role: PointRole,
+    model: string | undefined,
+    varLabel: string
+  ) => {
+    // vector3(0, 0, 0) is a placeholder (spawn somewhere, then move it), not a place.
+    if (x === 0 && y === 0) return;
+    const lineNum = lineAt(start);
+    const isBlip = role === 'blip';
+    if (isBlip) blipCount++;
+    const label = (isBlip && blipCount === 1 && fileBlipLabel) || pointLabel(role, varLabel, model, lineNum);
+    out.push({
+      id: nextSourceId('pt'),
+      kind: 'blip',
+      label,
+      role,
+      ...(model ? { model } : {}),
+      sprite: isBlip ? detectedSprite : '',
+      color: mapLayerInfo(role).color,
+      x,
+      y,
+      z,
+      heading,
+      source: { filePath, fileName, startLine: lineNum, endLine: lineNum, rawSnippet: raw },
+    });
+  };
+
   const blipNameMatch = src.match(
     /(?:SetBlipName|Citizen\.InvokeNative\s*\(\s*0x9CB1A1623062F402)\s*,\s*[^,\n]+,\s*['"]([^'"]{2,64})['"]/i
   );
   const fileBlipLabel = blipNameMatch ? sanitizeMapName(blipNameMatch[1], '') : '';
-  const detectedSprite =
-    /blip_saloon|1879260108/i.test(src)
+  // The icon the file names, when it is one Studio can show; else the closest kind.
+  const namedSprite = blipSpriteName(src.match(/\bblip_[a-z0-9_]+/i)?.[0]).toLowerCase();
+  const detectedSprite = BLIP_SPRITES.some((s) => s.id === namedSprite)
+    ? namedSprite
+    : /blip_saloon|1879260108/i.test(src)
       ? 'blip_saloon'
       : /blip_shop_horse|blip_stable/i.test(src)
-        ? 'blip_stable'
-        : /blip_sheriff|blip_bounty/i.test(src)
-          ? 'blip_bounty_hunter'
-          : 'blip_camp';
+        ? 'blip_shop_horse'
+        : /blip_\w*(?:sheriff|law)/i.test(src)
+          ? 'blip_ambient_sheriff'
+          : /blip_\w*bounty/i.test(src)
+            ? 'blip_proc_bounty_poster'
+            : 'blip_camp';
 
+  // 4a. CreatePed(model, -258.8, 845.5, 118.4, ...) and friends: the first three numbers in a
+  //     row that can be map coordinates (a model hash or a blip style is far too large).
+  for (const call of spawnCalls(src)) {
+    if (isConsumed(call.start, call.end)) continue;
+    const triple = call.args.match(/(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/g);
+    const fit = triple?.find((t) => t.split(',').every((n) => Math.abs(parseFloat(n)) < MAX_MAP_COORD));
+    if (!fit) continue;
+    const at = call.start + call.text.indexOf(fit);
+    const [x, y, z] = fit.split(',').map((n) => parseFloat(n));
+    consumedRanges.push([call.start, call.end]);
+    pushPoint(at, fit, x, y, z, 0, call.role, call.role === 'blip' ? undefined : modelIn(call.text, true), '');
+  }
+
+  // 4b. vector3 / vector4 literals (not inside a zone or a call read above)
   const v3Re = /vec(?:tor)?([34])\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?\s*\)/g;
-  let vIdx = 0;
   while ((m = v3Re.exec(src)) !== null) {
     const start = m.index;
     const end = start + m[0].length;
     if (isConsumed(start, end)) continue;
-    vIdx++;
-    const lineNum = lineNumberAtOffset(src, start);
     const lineStart = src.lastIndexOf('\n', start) + 1;
     const lineEnd = src.indexOf('\n', end);
     const lineText = src.slice(lineStart, lineEnd === -1 ? src.length : lineEnd);
     const varMatch = lineText.match(/(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*vec(?:tor)?[34]/);
-    const prettyVar = varMatch
-      ? varMatch[1]
+    const varName = varMatch?.[1] ?? '';
+    const prettyVar = varName && !GENERIC_COORD_NAMES.has(varName.toLowerCase())
+      ? varName
           .replace(/_?(?:COORDS?|POS|LOC|LOCATION)$/i, '')
+          .replace(/([a-z])([A-Z])/g, '$1 $2')
           .replace(/_/g, ' ')
           .trim()
+          .toLowerCase()
           .replace(/\b\w/g, (c) => c.toUpperCase())
       : '';
-    const label =
-      (vIdx === 1 && fileBlipLabel) ||
-      prettyVar ||
-      `${sanitizeMapName(fileName, 'file')} (Ln ${lineNum})`;
-    out.push({
-      id: `src_v3_${Date.now()}_${vIdx}`,
-      kind: 'blip',
-      label,
-      sprite: detectedSprite,
-      color: '#9fd8ae',
-      x: parseFloat(m[2]),
-      y: parseFloat(m[3]),
-      z: parseFloat(m[4]),
-      heading: m[5] ? parseFloat(m[5]) : 0,
-      source: {
-        filePath,
-        fileName,
-        startLine: lineNumberAtOffset(src, start),
-        endLine: lineNumberAtOffset(src, end),
-        rawSnippet: m[0],
-      },
-    });
+    const parentKey = varName ? tableKeyAt(start) : '';
+    // A config entry often spreads over several lines: { name = ..., model = ..., coords = ... }.
+    // Its model is the entry's own position only for a generic field: in npc = { model, hintBox },
+    // the hint box is not where the npc model stands.
+    const entry = varName ? entryFields(src, start) : { label: '', model: undefined };
+    const entryModel = GENERIC_COORD_NAMES.has(varName.toLowerCase()) ? entry.model : undefined;
+    const { role, model } = classifyPoint(lineText, varName, modelIn(lineText) ?? entryModel, sites, parentKey);
+    pushPoint(
+      start,
+      m[0],
+      parseFloat(m[2]),
+      parseFloat(m[3]),
+      parseFloat(m[4]),
+      m[5] ? parseFloat(m[5]) : 0,
+      role,
+      model,
+      prettyVar || labelFromTableLine(lineText) || entry.label
+    );
   }
 
   return out;
+}
+
+// ---------- What code does with a point ----------
+
+/** Lines Resource Studio writes at the top of the files it generates. */
+const STUDIO_OUTPUT_MARKERS = ['(Assembled by Scout IDE)', 'Map features synced from RDR3 World Map', 'Created by Scout IDE from the'];
+
+/** True for a file Resource Studio generated from its saved state (scout/client.lua and friends). */
+export function isStudioOutputLua(src: string): boolean {
+  const head = src.slice(0, 800);
+  return STUDIO_OUTPUT_MARKERS.some((marker) => head.includes(marker));
+}
+
+let sourceIdCount = 0;
+
+/** An id no other item on the map has, even when several files are read in the same instant. */
+function nextSourceId(kind: string): string {
+  sourceIdCount += 1;
+  return `src_${kind}_${Date.now().toString(36)}_${sourceIdCount}`;
+}
+
+/** RDR3's map spans about ±7,000 units; anything bigger is a hash or a style, not a position. */
+const MAX_MAP_COORD = 10000;
+
+/** Calls that put something at a position, by what they put there. Blips first: a point that has a blip is shown as one. */
+const ROLE_CALLS: ReadonlyArray<readonly [Exclude<PointRole, 'location'>, RegExp]> = [
+  ['blip', /\bBlipAddForCoords\b|\bAddBlipForCoord\b|0x554D9D53F696D002|\bBlips?\s*[:.]\s*(?:SetBlip|Create)\b|\bCreateBlip\b/i],
+  ['ped', /\bCreatePed\b|0xD49F9B0955C367DE|\bSpawnPed\b|\bPeds?\s*[:.]\s*Create\b|\bCreateNpc\b/i],
+  ['vehicle', /\bCreateVehicle\b|0xAF35D0D2583051B0|\bSpawnVehicle\b/i],
+  ['prop', /\bCreateObject(?:NoOffset)?\b|0x509D5878EB39E842|0x9A294B2138ABB884|\bSpawnObject\b|\bObjects?\s*[:.]\s*Create\b|\bCreateProp\b/i],
+];
+
+/** One place in the code that creates something, and the text of that one call. */
+export interface UseSite {
+  role: Exclude<PointRole, 'location'>;
+  text: string;
+  /** The model the call spawns, when it names one. */
+  model?: string;
+}
+
+/** From `at` to the bracket that closes the first one opened, across at most a few lines. */
+function callText(text: string, at: number): string {
+  let depth = 0;
+  for (let i = at; i < text.length && i < at + 600; i++) {
+    const ch = text[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) return text.slice(at, i + 1);
+  }
+  return text.slice(at, text.indexOf('\n', at) === -1 ? undefined : text.indexOf('\n', at));
+}
+
+/** Every blip, ped, prop and vehicle call in a file, each with just its own arguments. */
+export function findUseSites(src: string): UseSite[] {
+  if (!src || isStudioOutputLua(src)) return [];
+  const lines = blankLuaComments(src).split('\n');
+  const sites: UseSite[] = [];
+  lines.forEach((line, i) => {
+    for (const [role, re] of ROLE_CALLS) {
+      const hit = re.exec(line);
+      if (!hit) continue;
+      const text = callText(lines.slice(i, i + 5).join('\n'), hit.index);
+      sites.push({ role, text, model: role === 'blip' ? undefined : modelIn(text, true) });
+    }
+  });
+  return sites;
+}
+
+/** Spawn and blip calls with their argument text, for coordinates written as plain numbers. */
+function spawnCalls(src: string): Array<{ role: UseSite['role']; start: number; end: number; text: string; args: string }> {
+  const out: Array<{ role: UseSite['role']; start: number; end: number; text: string; args: string }> = [];
+  const callRe =
+    /\b(?:BlipAddForCoords|AddBlipForCoord|CreatePed|CreateVehicle|CreateObjectNoOffset|CreateObject|Citizen\.InvokeNative)\s*\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = callRe.exec(src)) !== null) {
+    const role = ROLE_CALLS.find(([, re]) => re.test(m![0]))?.[0];
+    if (!role) continue;
+    out.push({ role, start: m.index, end: m.index + m[0].length, text: m[0], args: m[1] });
+  }
+  return out;
+}
+
+/** Names that say nothing about what sits at a point, so they are not used as its label. */
+const GENERIC_COORD_NAMES = new Set(['coords', 'coord', 'pos', 'position', 'loc', 'location', 'v', 'vec', 'xyz', 'point', 'spawn']);
+
+const PED_MODEL = /^(?:a_c_|a_m_|a_f_|u_m_|u_f_|s_m_|s_f_|cs_|g_m_|g_f_|re_|mp_|amsp_|msp_|casp_)/i;
+const PROP_MODEL = /^(?:p_|s_|mp\d|new_|des_)/i;
+
+/** A model named on the line: model = 'a_c_horse_arabian_white', `p_chair05x`, GetHashKey("...") */
+function modelIn(text: string, inSpawnCall = false): string | undefined {
+  const named = text.match(/\b(?:model|hash|ped|prop|object|vehicle)\s*=\s*[`'"]([A-Za-z0-9_]{3,64})[`'"]/i);
+  const quoted = named ?? text.match(/(?:GetHashKey|joaat)\s*\(\s*[`'"]([A-Za-z0-9_]{3,64})[`'"]|`([A-Za-z0-9_]{3,64})`/);
+  const model = quoted ? (quoted[1] ?? quoted[2]) : undefined;
+  // Inside CreatePed / CreateVehicle the quoted name is the model, whatever it looks like.
+  return model && (inSpawnCall || named || PED_MODEL.test(model) || PROP_MODEL.test(model)) ? model.toLowerCase() : undefined;
+}
+
+/** `{ name = 'Doc Office', coords = vector3(...) }` -> "Doc Office" */
+function labelFromTableLine(line: string): string {
+  const m = line.match(/\b(?:name|label|title)\s*=\s*['"]([^'"<>`\\\r\n]{2,48})['"]/i);
+  return m ? sanitizeMapName(m[1], '') : '';
+}
+
+/** How far around a point to look for the rest of its table entry. */
+const ENTRY_REACH = 1500;
+
+/**
+ * The name and model of the table entry a point sits in, read from its sibling fields:
+ * `{ name = 'Flora', number = 'Card #1', model = 's_inv_card', coords = vector3(...) }` gives
+ * "Flora · Card #1". Nested tables are skipped, so a child's name is not taken for the entry's.
+ */
+function entryFields(src: string, offset: number): { label: string; model?: string } {
+  let open = -1;
+  for (let i = offset - 1, depth = 0; i >= Math.max(0, offset - ENTRY_REACH); i--) {
+    if (src[i] === '}') depth++;
+    else if (src[i] === '{') {
+      if (depth === 0) {
+        open = i;
+        break;
+      }
+      depth--;
+    }
+  }
+  if (open === -1) return { label: '' };
+  let close = -1;
+  for (let i = offset, depth = 0; i < Math.min(src.length, offset + ENTRY_REACH); i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') {
+      if (depth === 0) {
+        close = i;
+        break;
+      }
+      depth--;
+    }
+  }
+  if (close === -1) return { label: '' };
+  let body = src.slice(open + 1, close);
+  for (let prev = ''; prev !== body; ) {
+    prev = body;
+    body = body.replace(/\{[^{}]*\}/g, ' ');
+  }
+  const field = (names: string) =>
+    body.match(new RegExp(`\\b(?:${names})\\s*=\\s*['"]([^'"<>\`\\\\\\r\\n]{1,48})['"]`, 'i'))?.[1] ?? '';
+  const name = sanitizeMapName(field('name|label|title'), '');
+  const number = sanitizeMapName(field('number|id'), '');
+  const model = body.match(/\bmodel\s*=\s*['"`]([A-Za-z0-9_]{3,64})['"`]/)?.[1]?.toLowerCase();
+  const label = name && number && !name.includes(number) ? `${name} · ${number}` : name || number;
+  return { label, model };
+}
+
+/** Line number (from 1) of an offset, after one pass over the source. */
+function lineIndex(src: string): (offset: number) => number {
+  const starts = [0];
+  for (let i = src.indexOf('\n'); i !== -1; i = src.indexOf('\n', i + 1)) starts.push(i + 1);
+  return (offset) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+}
+
+/**
+ * The key of the table a field sits in: `npc` for the coords in `npc = { coords = ... }`,
+ * '' for a list entry or a top-level value. Asked in order through the file, it reads each
+ * character once.
+ */
+function tableKeyIndex(src: string): (offset: number) => string {
+  const stack: string[] = [];
+  let pos = 0;
+  return (offset) => {
+    if (offset < pos) {
+      stack.length = 0;
+      pos = 0;
+    }
+    for (; pos < offset && pos < src.length; pos++) {
+      const ch = src[pos];
+      if (ch === '{') {
+        const before = src.slice(Math.max(0, pos - 80), pos);
+        const m = before.match(/(?:([A-Za-z_]\w*)|\[\s*["']([A-Za-z_]\w*)["']\s*\])\s*=\s*$/);
+        stack.push(m ? (m[1] ?? m[2] ?? '') : '');
+      } else if (ch === '}') {
+        stack.pop();
+      }
+    }
+    return stack.length ? stack[stack.length - 1] : '';
+  };
+}
+
+/**
+ * The source with every Lua comment (`-- ...` and `--[[ ... ]]`) replaced by spaces. Strings
+ * are left alone and line breaks are kept, so offsets and line numbers do not move.
+ */
+export function blankLuaComments(src: string): string {
+  if (!src.includes('--')) return src;
+  // `[[`, `[=[`, ... opens a long bracket; returns its level, or -1.
+  const longOpen = (at: number) => {
+    const m = /^\[(=*)\[/.exec(src.slice(at, at + 12));
+    return m ? m[1].length : -1;
+  };
+  const parts: string[] = [];
+  let kept = 0;
+  const next = /["'`[]|--/g;
+  let m: RegExpExecArray | null;
+  while ((m = next.exec(src)) !== null) {
+    const i = m.index;
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== ch && src[j] !== '\n') j += src[j] === '\\' ? 2 : 1;
+      next.lastIndex = j + 1;
+    } else if (ch === '[') {
+      const level = longOpen(i);
+      if (level < 0) continue;
+      const close = `]${'='.repeat(level)}]`;
+      const end = src.indexOf(close, i + 2);
+      next.lastIndex = end === -1 ? src.length : end + close.length;
+    } else {
+      const level = longOpen(i + 2);
+      let end: number;
+      if (level >= 0) {
+        const close = `]${'='.repeat(level)}]`;
+        const found = src.indexOf(close, i + 4);
+        end = found === -1 ? src.length : found + close.length;
+      } else {
+        const nl = src.indexOf('\n', i);
+        end = nl === -1 ? src.length : nl;
+      }
+      parts.push(src.slice(kept, i), src.slice(i, end).replace(/[^\r\n]/g, ' '));
+      kept = end;
+      next.lastIndex = end;
+    }
+  }
+  parts.push(src.slice(kept));
+  return parts.join('');
+}
+
+/** The line up to a `--` comment that is not inside a string. */
+function withoutLuaComment(line: string): string {
+  let quote = '';
+  for (let i = 0; i < line.length - 1; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+    } else if (ch === '-' && line[i + 1] === '-') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * What the code does with one point: the call on its own line, else a call that uses its
+ * variable, else what its model or name says. Only blips appear on the in-game map.
+ */
+export function classifyPoint(
+  line: string,
+  varName: string,
+  model: string | undefined,
+  sites: UseSite[],
+  parentKey = ''
+): { role: PointRole; model?: string } {
+  // Comments describe intent loosely ("-- camera to view the boat"); only the code decides.
+  const code = withoutLuaComment(line);
+  for (const [role, re] of ROLE_CALLS) {
+    if (re.test(code)) return { role, model: model ?? (role === 'blip' ? undefined : modelIn(code, true)) };
+  }
+  if (varName) {
+    const generic = GENERIC_COORD_NAMES.has(varName.toLowerCase());
+    // A specific name (SALOON_COORDS) anywhere. A generic one (coords) only as a field: as
+    // npc.coords when it sits in an `npc = { ... }` table, else as any v.coords.
+    const field = parentKey
+      ? `\\b${escapeRegExp(parentKey)}\\s*\\.\\s*${escapeRegExp(varName)}\\b`
+      : `\\.${escapeRegExp(varName)}\\b`;
+    const used = new RegExp(generic ? field : `\\b${escapeRegExp(varName)}\\b`);
+    for (const [role] of ROLE_CALLS) {
+      const site = sites.find((s) => s.role === role && used.test(s.text));
+      if (site) return { role, model: model ?? site.model };
+    }
+  }
+  // Words of the name and the code on the line: supplyWagonSpawn -> "supply wagon spawn".
+  // The table's name speaks for a generic field (npc = { coords }), not a named one (npc = { hintBox }).
+  const owner = !varName || GENERIC_COORD_NAMES.has(varName.toLowerCase()) ? parentKey : '';
+  const hints = `${owner} ${varName} ${code}`.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').toLowerCase();
+  const as = (role: PointRole) => ({ role, model });
+  if (model && PED_MODEL.test(model)) return as('ped');
+  // A camera spot is where the view sits, not a thing in the world.
+  if (/\bcam(?:era)?\b/.test(`${varName}`.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').toLowerCase())) {
+    return as('location');
+  }
+  if (/\bblip/.test(hints)) return as('blip');
+  if (/\b(?:npc|ped|vendor|shopkeeper|bartender|guard)/.test(hints)) return as('ped');
+  // Not "train": names like trainCoords are usually a stop, not where a train is spawned.
+  if (/\b(?:wagon|vehicle|coach|cart|boat)/.test(hints)) return as('vehicle');
+  if (model && PROP_MODEL.test(model)) return as('prop');
+  if (/\b(?:prop|object|obj)\b/.test(hints)) return as('prop');
+  return as('location');
 }
 
 function safeFix(val: unknown, digits = 2): string {
@@ -461,6 +886,10 @@ export function formatSingleFeatureForCode(
   opts: { keepSourcePrefix?: boolean } = {}
 ): string {
   if (feat.kind === 'blip') {
+    // Written as plain numbers inside a call: keep them plain, so the call still works.
+    if (feat.source && /^-?\d/.test(feat.source.rawSnippet)) {
+      return `${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}`;
+    }
     if (feat.source?.rawSnippet.startsWith('vector4') || feat.source?.rawSnippet.startsWith('vec4')) {
       return `vector4(${safeFix(feat.x)}, ${safeFix(feat.y)}, ${safeFix(feat.z)}, ${safeFix(feat.heading, 1)})`;
     }

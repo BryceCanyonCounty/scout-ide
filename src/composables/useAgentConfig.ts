@@ -124,8 +124,69 @@ function loadConfig(): PersistedConfig {
 
 export const agentConfig = reactive<PersistedConfig & { apiKey: string }>({
   ...loadConfig(),
-  apiKey: '', // Strictly session memory only — never persisted to localStorage or disk!
+  // A key typed in this session. Never put in localStorage: it is saved in Windows Credential
+  // Manager instead, and after a restart the backend reads it from there, so it stays out of the page.
+  apiKey: '',
 });
+
+/** Providers with a saved key (Windows Credential Manager, or a DPAPI-sealed file when it is full). Only the names come back, never the keys. */
+export const savedKeyProviders = ref<Set<ByokProvider>>(new Set());
+/** Why the last key could not be saved, or ''. */
+export const keySaveError = ref('');
+
+async function loadSavedKeyProviders() {
+  if (!isTauriRuntime()) return;
+  try {
+    savedKeyProviders.value = new Set((await backend.savedApiKeys()) as ByokProvider[]);
+  } catch {
+    // Nothing saved can be read: keys typed this session still work.
+  }
+}
+void loadSavedKeyProviders();
+
+let keySaveTimer: ReturnType<typeof setTimeout> | undefined;
+/** Bumped by Remove Key, so a save that was already on its way cannot bring the key back. */
+let keySaveGeneration = 0;
+let keySaveInFlight: Promise<void> | null = null;
+
+// Save a typed key once typing stops. Provider and key are read together, so a key is only
+// ever saved under the provider it was typed for.
+watch(
+  () => [agentConfig.byokProvider, agentConfig.apiKey.trim()] as const,
+  ([provider, key]) => {
+    clearTimeout(keySaveTimer);
+    if (!key || !isTauriRuntime()) return;
+    keySaveTimer = setTimeout(() => {
+      const generation = keySaveGeneration;
+      keySaveInFlight = (async () => {
+        try {
+          await backend.saveApiKey(provider, key);
+          // Removed while this save was on its way: the removal wins.
+          if (generation !== keySaveGeneration) return;
+          savedKeyProviders.value = new Set([...savedKeyProviders.value, provider]);
+          keySaveError.value = '';
+        } catch (err) {
+          if (generation === keySaveGeneration) keySaveError.value = `Could not save the key. ${friendlyError(err)}`;
+        }
+      })();
+    }, 800);
+  }
+);
+
+/** Remove a provider's saved key, and the copy typed this session. */
+export async function forgetSavedKey(provider: ByokProvider) {
+  clearTimeout(keySaveTimer);
+  keySaveGeneration += 1;
+  // Let a save already sent finish first, so the removal is the last word on the key.
+  await keySaveInFlight?.catch(() => undefined);
+  await backend.forgetApiKey(provider);
+  const next = new Set(savedKeyProviders.value);
+  next.delete(provider);
+  savedKeyProviders.value = next;
+  sessionKeys[provider] = '';
+  if (agentConfig.byokProvider === provider) agentConfig.apiKey = '';
+  keySaveError.value = '';
+}
 
 // Each provider's key, for this session only. `agentConfig.apiKey` is always the key of
 // the provider that is selected, so a key is only ever sent to the provider it belongs to.
@@ -133,7 +194,7 @@ const sessionKeys = reactive<Partial<Record<ByokProvider, string>>>({});
 
 export function providerHasKey(id: ByokProvider): boolean {
   const key = id === agentConfig.byokProvider ? agentConfig.apiKey : sessionKeys[id];
-  return Boolean(key && key.trim());
+  return Boolean(key && key.trim()) || savedKeyProviders.value.has(id);
 }
 
 /** Switch cloud provider, putting away this provider's key and model and bringing back the other's. */
@@ -201,6 +262,7 @@ export const cloudConfigured = computed(
   () =>
     agentConfig.byokModel.trim().length > 0 &&
     (agentConfig.apiKey.trim().length > 0 ||
+      savedKeyProviders.value.has(agentConfig.byokProvider) ||
       (agentConfig.byokProvider === 'custom' && agentConfig.customBaseUrl.trim().length > 0))
 );
 
@@ -239,7 +301,7 @@ export const canListCloudModels = computed(() => {
   const p = agentConfig.byokProvider;
   if (p === 'openrouter') return true;
   if (p === 'custom') return agentConfig.customBaseUrl.trim().length > 0;
-  return agentConfig.apiKey.trim().length > 0;
+  return agentConfig.apiKey.trim().length > 0 || savedKeyProviders.value.has(p);
 });
 
 let cloudModelsRequest = 0;
@@ -322,7 +384,13 @@ export const cloudModelMissing = computed(() => {
 // Reload when the provider, key or endpoint changes. Debounced so typing a key
 // does not fire a request per keystroke; skipped while the built-in model is in use.
 watch(
-  () => [agentConfig.mode, agentConfig.byokProvider, agentConfig.apiKey, agentConfig.customBaseUrl],
+  () => [
+    agentConfig.mode,
+    agentConfig.byokProvider,
+    agentConfig.apiKey,
+    agentConfig.customBaseUrl,
+    savedKeyProviders.value.has(agentConfig.byokProvider),
+  ],
   () => {
     const wasQueued = cloudModelsTimer !== undefined;
     clearTimeout(cloudModelsTimer);

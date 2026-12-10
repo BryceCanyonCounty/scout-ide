@@ -27,6 +27,7 @@ import {
 } from 'lucide-vue-next';
 import {
   BLIP_SPRITES,
+  blipSpriteName,
   computePolyMetrics,
   escapeLuaString,
   estimateRdr3Z,
@@ -34,7 +35,12 @@ import {
   getBoxCorners,
   luaIdentifier,
   luaTableKey,
+  MAP_LAYERS,
   mapFeatures,
+  mapLayerInfo,
+  mapLayerOf,
+  pointRole,
+  type MapLayer,
   mapRedoStack,
   mapStudioState,
   mapUndoStack,
@@ -144,6 +150,68 @@ const draftPolyPoints = ref<Array<{ x: number; y: number }>>([]);
 const selectedFeature = computed(
   () => mapFeatures.value.find((f) => f.id === mapStudioState.selectedId) ?? null
 );
+
+// ---------- Filter: which kinds of thing the list and the map show ----------
+/** One kind, or everything. Only kinds that are on the map get a chip. */
+const activeLayer = ref<MapLayer | 'all'>('all');
+const listQuery = ref('');
+
+const layerCounts = computed(() => {
+  const counts = new Map<MapLayer, number>();
+  for (const f of mapFeatures.value) counts.set(mapLayerOf(f), (counts.get(mapLayerOf(f)) ?? 0) + 1);
+  return counts;
+});
+const presentLayers = computed(() => MAP_LAYERS.filter((l) => (layerCounts.value.get(l.id) ?? 0) > 0));
+
+function isShown(f: MapFeature): boolean {
+  return activeLayer.value === 'all' || mapLayerOf(f) === activeLayer.value;
+}
+
+/** Whether an item matches the search box (name or model). Empty search matches everything. */
+function matchesQuery(f: MapFeature): boolean {
+  const q = listQuery.value.trim().toLowerCase();
+  return !q || featureTitle(f).toLowerCase().includes(q) || (f.kind === 'blip' && (f.model ?? '').toLowerCase().includes(q));
+}
+
+/** What the list and the map show: the chosen kind, narrowed by the search box. */
+const listedFeatures = computed(() => mapFeatures.value.filter((f) => isShown(f) && matchesQuery(f)));
+
+/** Past this many markers, labels show only for the selected one and on hover, so they stay readable. */
+const QUIET_LABELS_OVER = 24;
+const labelsQuiet = computed(() => listedFeatures.value.length > QUIET_LABELS_OVER);
+
+function chooseLayer(layer: MapLayer | 'all') {
+  // Choosing the kind already shown goes back to everything.
+  activeLayer.value = activeLayer.value === layer ? 'all' : layer;
+}
+
+// A kind that is no longer on the map cannot stay chosen.
+watch(presentLayers, (layers) => {
+  if (activeLayer.value !== 'all' && !layers.some((l) => l.id === activeLayer.value)) activeLayer.value = 'all';
+});
+
+/** "Ped · a_c_horse_arabian_white" for points read from code; plain kind for the rest. */
+function featureKindLabel(f: MapFeature): string {
+  if (f.kind !== 'blip') return FEATURE_KIND_LABEL[f.kind];
+  return mapLayerInfo(pointRole(f)).one;
+}
+
+/** What a selected point is in game, in a sentence. Blips need none. */
+function pointNote(f: BlipItem): string {
+  const from = f.source ? ` in ${f.source.fileName}` : '';
+  switch (pointRole(f)) {
+    case 'ped':
+      return `Your code${from} spawns a ped here. It is not a blip on the in-game map.`;
+    case 'prop':
+      return `Your code${from} places a prop here. It is not a blip on the in-game map.`;
+    case 'vehicle':
+      return `Your code${from} spawns a vehicle here. It is not a blip on the in-game map.`;
+    case 'location':
+      return `Your code${from} uses this position (to teleport, check distance or similar). Nothing appears here on the in-game map.`;
+    default:
+      return '';
+  }
+}
 
 const selectedPolyMetrics = computed(() => {
   const f = selectedFeature.value;
@@ -284,9 +352,10 @@ function safeBlipImageUrl(sprite?: string): string | null {
   return `${REDLOOKUP_BLIP_IMG_BASE}/${sprite.toLowerCase()}.png`;
 }
 
-function makePinIcon(color: string, label: string, selected: boolean, sprite?: string) {
+function makePinIcon(color: string, label: string, selected: boolean, sprite?: string, layer: MapLayer = 'blip') {
   const pin = document.createElement('div');
-  pin.className = selected ? 'scout-pin sel' : 'scout-pin';
+  // The layer gives peds, props, vehicles and plain locations their own marker shape.
+  pin.className = `scout-pin layer-${layer}${selected ? ' sel' : ''}`;
   pin.style.setProperty('--pin', safeColor(color));
 
   const imgUrl = safeBlipImageUrl(sprite);
@@ -316,6 +385,8 @@ function makePinIcon(color: string, label: string, selected: boolean, sprite?: s
   lbl.className = 'lbl';
   lbl.textContent = label;
   pin.appendChild(lbl);
+  // Read out even when a crowded map hides the visible label.
+  pin.setAttribute('aria-label', label);
   return L.divIcon({
     className: 'scout-map-pin-wrap',
     html: pin,
@@ -366,13 +437,14 @@ function renderOverlays() {
   overlayGroup.clearLayers();
 
   for (const feat of mapFeatures.value) {
+    if (!isShown(feat) || !matchesQuery(feat)) continue;
     const isSel = feat.id === mapStudioState.selectedId;
 
     // 1. BLIP MARKER (60fps Draggable with real RedLookup RDR3 blip sprite!)
     if (feat.kind === 'blip') {
       const marker = L.marker(gameToLatLng(feat.x, feat.y), {
         draggable: true,
-        icon: makePinIcon(feat.color, feat.label, isSel, feat.sprite),
+        icon: makePinIcon(feat.color, feat.label, isSel, feat.sprite, pointRole(feat)),
       });
       marker.on('click', (ev) => {
         L.DomEvent.stopPropagation(ev);
@@ -813,14 +885,15 @@ function applySelectedBackToCode() {
 
 /** Blip sprite names are plain identifiers. Anything else is dropped before it reaches Lua. */
 function spriteName(sprite: unknown): string {
-  return String(sprite ?? '').replace(/[^A-Za-z0-9_]/g, '');
+  return blipSpriteName(sprite);
 }
 
 // ---------- Full RedM Lua Code Generator ----------
 // Every name, label and number below goes through escapeLuaString / luaIdentifier / fmtNum, so
 // text from a file or the inspector cannot end a string or add code.
 const generatedLua = computed(() => {
-  const blips = mapFeatures.value.filter((f): f is BlipItem => f.kind === 'blip');
+  // Only real blips: peds, props and plain positions read from code are not blips.
+  const blips = mapFeatures.value.filter((f): f is BlipItem => f.kind === 'blip' && pointRole(f) === 'blip');
   const circles = mapFeatures.value.filter((f): f is CircleZoneItem => f.kind === 'circle');
   const boxes = mapFeatures.value.filter((f): f is BoxZoneItem => f.kind === 'box');
   const polys = mapFeatures.value.filter((f): f is PolyZoneItem => f.kind === 'polyzone');
@@ -900,7 +973,7 @@ async function copyLua() {
 }
 
 watch(() => mapStudioState.tileTheme, (t) => applyTileLayer(t));
-watch([mapFeatures, () => mapStudioState.selectedId], () => renderOverlays(), { deep: true });
+watch([mapFeatures, () => mapStudioState.selectedId, activeLayer, listQuery], () => renderOverlays(), { deep: true });
 watch(draftPolyPoints, () => renderDraftPoly(), { deep: true });
 watch(
   () => mapStudioState.focusRequestId,
@@ -1157,13 +1230,49 @@ onBeforeUnmount(() => {
         <!-- Left Rail: Layers + Quick Town Jump -->
         <aside class="map-rail">
           <div class="rail-sec">
-            <div class="sec-head"><Layers :size="13" /> Zones &amp; Blips ({{ mapFeatures.length }})</div>
+            <div class="sec-head"><span class="sec-title"><Layers :size="13" /> On the map ({{ listedFeatures.length === mapFeatures.length ? mapFeatures.length : `${listedFeatures.length} of ${mapFeatures.length}` }})</span></div>
             <p v-if="mapFeatures.length === 0" class="rail-empty">
               Nothing on the map yet. Pick a tool above, then click the map.
             </p>
-            <ul v-else class="marker-list">
+            <template v-else>
+              <!-- One chip per kind that is on the map; choose one to show only that kind. -->
+              <div v-if="presentLayers.length > 1" class="layer-chips" role="group" aria-label="Show on the map">
+                <button
+                  type="button"
+                  class="layer-chip"
+                  :class="{ on: activeLayer === 'all' }"
+                  :aria-pressed="activeLayer === 'all'"
+                  @click="activeLayer = 'all'"
+                >
+                  All
+                </button>
+                <button
+                  v-for="l in presentLayers"
+                  :key="l.id"
+                  type="button"
+                  class="layer-chip"
+                  :class="{ on: activeLayer === l.id }"
+                  :aria-pressed="activeLayer === l.id"
+                  :title="activeLayer === l.id ? 'Show everything again' : `Show only ${l.label.toLowerCase()}`"
+                  @click="chooseLayer(l.id)"
+                >
+                  <span class="pin-dot" :class="`layer-${l.id}`" :style="{ '--pin': l.color }"></span>
+                  {{ l.label }} <span class="chip-count">{{ layerCounts.get(l.id) }}</span>
+                </button>
+              </div>
+              <input
+                v-if="mapFeatures.length > 6 || listQuery"
+                v-model="listQuery"
+                class="list-search"
+                type="search"
+                placeholder="Find by name or model…"
+                aria-label="Find on the map by name or model"
+              />
+              <p v-if="listedFeatures.length === 0" class="rail-empty">Nothing matches “{{ listQuery.trim() }}”.</p>
+            </template>
+            <ul v-if="listedFeatures.length" class="marker-list">
               <li
-                v-for="f in mapFeatures"
+                v-for="f in listedFeatures"
                 :key="f.id"
                 class="marker-row"
                 :class="{ active: mapStudioState.selectedId === f.id }"
@@ -1175,7 +1284,7 @@ onBeforeUnmount(() => {
                   :title="`Show ${featureTitle(f)} on the map`"
                   @click="flyToFeature(f)"
                 >
-                  <span class="pin-dot" :style="{ background: safeColor(f.color) }"></span>
+                  <span class="pin-dot" :class="`layer-${mapLayerOf(f)}`" :style="{ '--pin': safeColor(f.color) }"></span>
                   <span class="m-meta">
                     <strong>{{ featureTitle(f) }}</strong>
                     <span class="mono muted">
@@ -1186,7 +1295,7 @@ onBeforeUnmount(() => {
                             ? `Box · ${fmtNum(f.width)} × ${fmtNum(f.length)} m`
                             : f.kind === 'circle'
                               ? `Circle · ${fmtNum(f.radius)} m`
-                              : `${fmtNum(f.x)}, ${fmtNum(f.y)}`
+                              : `${featureKindLabel(f)}${f.model && f.model !== f.label ? ` · ${f.model}` : ''} · ${fmtNum(f.x)}, ${fmtNum(f.y)}`
                       }}
                       <template v-if="f.source"> · line {{ f.source.startLine }}</template>
                     </span>
@@ -1234,7 +1343,7 @@ onBeforeUnmount(() => {
 
         <!-- Center Real Leaflet RDR2 Map Stage -->
         <div class="map-stage" :class="`tool-${mapStudioState.activeTool}`">
-          <div ref="mapHostEl" class="leaflet-host"></div>
+          <div ref="mapHostEl" class="leaflet-host" :class="{ 'labels-quiet': labelsQuiet }"></div>
 
           <!-- Live Calibrated Coordinate HUD -->
           <div class="coord-float mono">
@@ -1274,7 +1383,7 @@ onBeforeUnmount(() => {
         <!-- Right Feature Inspector (Compact, High-Utility, 2-Way Code Linked!) -->
         <aside class="map-insp">
           <div v-if="!selectedFeature" class="insp-empty">
-            Nothing selected. Click a blip or zone on the map to edit it.
+            Nothing selected. Click anything on the map or in the list to edit it.
           </div>
 
           <div v-else class="insp-scroll">
@@ -1306,7 +1415,7 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="sec-head">
-              <span>{{ FEATURE_KIND_LABEL[selectedFeature.kind] }}</span>
+              <span>{{ featureKindLabel(selectedFeature) }}</span>
               <input
                 v-model="selectedFeature.color"
                 type="color"
@@ -1322,7 +1431,12 @@ onBeforeUnmount(() => {
                 <span>Label</span>
                 <input v-model="selectedFeature.label" />
               </label>
-              <label class="fld">
+              <p v-if="pointNote(selectedFeature)" class="point-note">{{ pointNote(selectedFeature) }}</p>
+              <label v-if="selectedFeature.model" class="fld">
+                <span>Model</span>
+                <input :value="selectedFeature.model" class="mono" readonly />
+              </label>
+              <label v-if="pointRole(selectedFeature) === 'blip'" class="fld">
                 <span>Map Icon</span>
                 <select :value="selectedFeature.sprite" @change="updateBlipSprite(($event.target as HTMLSelectElement).value)">
                   <option v-for="sp in BLIP_SPRITES" :key="sp.id" :value="sp.id">
@@ -1622,10 +1736,46 @@ onBeforeUnmount(() => {
   text-align: left;
   cursor: pointer;
 }
-.pin-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+.pin-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: var(--pin, #e76b6b); }
+/* Each kind has its own shape, so it reads without relying on colour alone. */
+.pin-dot.layer-prop { border-radius: 2px; }
+.pin-dot.layer-vehicle { border-radius: 2px; transform: rotate(45deg) scale(0.85); }
+.pin-dot.layer-ped { border-radius: 50% 50% 2px 2px; }
+.pin-dot.layer-zone { border-radius: 3px; background: transparent; border: 2px solid var(--pin); width: 10px; height: 10px; }
+.pin-dot.layer-location { background: transparent; border: 2px solid var(--pin); }
+
+.sec-title { display: inline-flex; align-items: center; gap: 6px; }
+.layer-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.layer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.layer-chip:hover { color: var(--text); }
+.layer-chip.on { border-color: var(--acc-border); background: var(--surface); color: var(--text); }
+.chip-count { font-variant-numeric: tabular-nums; opacity: 0.75; }
+.list-search {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--subtle);
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+}
+.point-note { margin: 0 0 6px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 .m-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .m-meta strong { font-size: 11.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.m-meta span { font-size: 10px; }
+.m-meta span { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .del-btn { border: none; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; padding: 3px; }
 .del-btn:hover { color: var(--err); }
 .rail-empty { margin: 0; padding: 2px 2px 4px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
@@ -1988,6 +2138,14 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 :deep(.scout-pin.sel .dot) { box-shadow: 0 0 0 3px #ffffff, 0 2px 10px rgba(0, 0, 0, 0.85); }
+:deep(.scout-pin.layer-prop .dot) { border-radius: 3px; }
+:deep(.scout-pin.layer-vehicle .dot) { border-radius: 3px; transform: rotate(45deg) scale(0.85); }
+:deep(.scout-pin.layer-ped .dot) { border-radius: 50% 50% 3px 3px; }
+:deep(.scout-pin.layer-location .dot) { width: 11px; height: 11px; background: #121110; border: 3px solid var(--pin); }
+/* A crowded map shows the selected label and the one under the pointer; the rest stay hidden. */
+.labels-quiet :deep(.scout-pin:not(.sel) .lbl) { display: none; }
+.labels-quiet :deep(.scout-map-pin-wrap:hover) { z-index: 1000 !important; }
+.labels-quiet :deep(.scout-map-pin-wrap:hover .lbl) { display: inline-block; }
 :deep(.scout-pin .lbl) {
   padding: 2px 7px;
   border-radius: 5px;

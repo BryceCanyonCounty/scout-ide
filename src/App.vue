@@ -14,7 +14,6 @@ import {
   X,
   Check,
   Save,
-  Zap,
   Sparkles,
   PanelRight,
   PanelLeft,
@@ -34,6 +33,7 @@ import {
   MonitorPlay,
   FilePlus,
   FolderPlus,
+  PackagePlus,
   RefreshCw,
   Image as ImageIcon,
   FileCode2,
@@ -41,7 +41,6 @@ import {
   WrapText,
   Download,
   Send,
-  Command as CommandIcon,
   Map as MapIcon,
   Workflow,
   Replace,
@@ -50,7 +49,6 @@ import {
   Package,
   Blocks,
   Radio,
-  Braces,
   Settings as SettingsIcon,
   Diff as DiffIcon,
   Lightbulb,
@@ -120,11 +118,14 @@ import GitReleaseTab, { type GitView } from '@/components/release/GitReleaseTab.
 import Rdr3WorldMapTab from '@/components/map/Rdr3WorldMapTab.vue';
 import {
   countSpatialFeaturesInLua,
+  blipSpriteName,
+  findUseSites,
   formatSingleFeatureForCode,
   mapFeatures,
   mapStudioState,
   parseSpatialFeaturesFromLua,
   snapshotMapHistory,
+  type UseSite,
 } from '@/components/map/mapStudioModel';
 import RedmFlowBuilderTab from '@/components/flow/RedmFlowBuilderTab.vue';
 import SimProfilerPanel from '@/components/simulator/SimProfilerPanel.vue';
@@ -436,6 +437,21 @@ const isActiveNuiFile = computed(() => {
   return activeTab.value?.kind === 'code' && /\.(html?|css|scss|js|ts|vue)$/.test(n);
 });
 
+/**
+ * Blip, ped, prop and vehicle calls in each Lua file of the resource open in Studio. A position
+ * set in config.lua and spawned in client.lua is then shown for what it is, not as a plain spot.
+ */
+const studioUseSites = new Map<string, UseSite[]>();
+
+function useSitesKey(path: string): string {
+  return path.replace(/\\/g, '/').toLowerCase();
+}
+
+function parseStudioLua(src: string, path: string, name: string) {
+  studioUseSites.set(useSitesKey(path), findUseSites(src));
+  return parseSpatialFeaturesFromLua(src, path, name, { useSites: [...studioUseSites.values()].flat() });
+}
+
 const activeLuaSpatialCount = computed(() => {
   const tab = activeTab.value;
   if (!tab || tab.kind !== 'code' || !tab.path.toLowerCase().endsWith('.lua')) return 0;
@@ -605,7 +621,7 @@ async function handleSaveStudioDiskFile(payload: { path: string; content: string
         (f) => f.source?.filePath.replace(/\\/g, '/').toLowerCase() !== tNorm
       );
       const fileName = payload.path.split(/[\\/]/).pop() || payload.path;
-      const fresh = parseSpatialFeaturesFromLua(payload.content, payload.path, fileName);
+      const fresh = parseStudioLua(payload.content, payload.path, fileName);
       mapFeatures.value = [...kept, ...fresh];
       void refreshStudioLogicFromDisk();
       markStudioClean();
@@ -1973,17 +1989,21 @@ async function loadAllServerMapFeatures() {
           return p.startsWith(rPrefix) && p.endsWith('.lua') && !p.endsWith('/fxmanifest.lua');
         })
         .slice(0, 15);
+      const sources: Array<{ path: string; name: string; src: string }> = [];
       for (const f of luaFiles) {
         try {
-          const src = await backend.readFile(f.path);
-          const parsed = parseSpatialFeaturesFromLua(src, f.path, f.name).map((feat) => {
-            if (feat.kind === 'blip') return { ...feat, label: `${feat.label} (${r.name})` };
-            return { ...feat, name: `${feat.name} (${r.name})` };
-          });
-          all = all.concat(parsed);
+          sources.push({ path: f.path, name: f.name, src: await backend.readFile(f.path) });
         } catch {
           // skip unreadable
         }
+      }
+      const useSites = sources.flatMap((s) => findUseSites(s.src));
+      for (const s of sources) {
+        const parsed = parseSpatialFeaturesFromLua(s.src, s.path, s.name, { useSites }).map((feat) => {
+          if (feat.kind === 'blip') return { ...feat, label: `${feat.label} (${r.name})` };
+          return { ...feat, name: `${feat.name} (${r.name})` };
+        });
+        all = all.concat(parsed);
       }
     }
     mapFeatures.value = all;
@@ -2091,12 +2111,17 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
       const luaContents: Array<{ path: string; name: string; content: string }> = [];
       for (const f of luaFiles) {
         try {
-          const src = await backend.readFile(f.path);
-          luaContents.push({ path: f.path, name: f.name, content: src });
-          imported = imported.concat(parseSpatialFeaturesFromLua(src, f.path, f.name));
+          luaContents.push({ path: f.path, name: f.name, content: await backend.readFile(f.path) });
         } catch {
           // skip unreadable files
         }
+      }
+      // Every file's calls first, so each position is read knowing how the whole resource uses it.
+      studioUseSites.clear();
+      for (const l of luaContents) studioUseSites.set(useSitesKey(l.path), findUseSites(l.content));
+      const useSites = [...studioUseSites.values()].flat();
+      for (const l of luaContents) {
+        imported = imported.concat(parseSpatialFeaturesFromLua(l.content, l.path, l.name, { useSites }));
       }
       // Logic & Database come straight from the script's real code, so every part is live-linked.
       const sqlSources = [...luaContents.map((l) => l.content)];
@@ -2129,10 +2154,14 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
     }
   }
   if (designLoaded) {
-    // The saved design is the base; anything new in the hand-written code is added to it.
-    const seen = new Set(savedFeatures.map(studioFeatureKey));
-    const fresh = imported.filter((f) => !seen.has(studioFeatureKey(f)));
-    mapFeatures.value = [...savedFeatures, ...fresh];
+    // The code is the truth: everything read from it comes fresh, so a saved copy of a blip that
+    // has since moved or gone never lingers. Only what was placed in Studio itself is kept.
+    // Icons saved under names RDR3 does not have are corrected as they load.
+    const placed = savedFeatures
+      .filter((f) => !f.source)
+      .map((f) => (f.kind === 'blip' ? { ...f, sprite: blipSpriteName(f.sprite) } : f));
+    const seen = new Set(imported.map(studioFeatureKey));
+    mapFeatures.value = [...imported, ...placed.filter((f) => !seen.has(studioFeatureKey(f)))];
   } else {
     mapFeatures.value = imported;
   }
@@ -2620,8 +2649,10 @@ async function handleResourceCreated(res: ScaffoldResult) {
   await refreshWorkspace();
   await openFileByPath(res.entry_file);
   const made = res.created_files.length;
+  const name = res.resource_dir.split(/[\\/]/).pop() ?? '';
+  const startsWithServer = res.added_to_server_cfg ? ` Added "ensure ${name}" to server.cfg, so it starts with your server.` : '';
   showToast(
-    `Created ${made} ${made === 1 ? 'file' : 'files'}. Press ${getShortcutKeys('simulate')} to try it in the simulator.`
+    `Created ${made} ${made === 1 ? 'file' : 'files'}.${startsWithServer} Press ${getShortcutKeys('simulate')} to try it in the simulator.`
   );
 }
 
@@ -2870,7 +2901,7 @@ async function saveTab(tab: OpenTab | null | undefined, opts: { quiet?: boolean 
           const kept = mapFeatures.value.filter(
             (f) => f.source?.filePath.replace(/\\/g, '/').toLowerCase() !== tNorm
           );
-          const fresh = parseSpatialFeaturesFromLua(text, tab.path, tab.name);
+          const fresh = parseStudioLua(text, tab.path, tab.name);
           mapFeatures.value = [...kept, ...fresh];
           void refreshStudioLogicFromDisk();
           markStudioClean();
@@ -2977,10 +3008,6 @@ function openGitReleaseTab() {
     context: 'shared',
   });
   activeTabId.value = id;
-}
-
-function openResourceAssemblerTab() {
-  openStudio('overview');
 }
 
 async function simulateCustomSnippet(payload: { name: string; content: string }) {
@@ -3254,8 +3281,29 @@ async function toggleFxServer() {
 async function launchRedmClient() {
   bottomTab.value = 'hmr';
   try {
-    await backend.launchRedm();
-    showToast('Launched RedM. To join your server, press F8 and run: connect 127.0.0.1:30120');
+    // RedM can stop for good on an early loading step, or sit at a menu after the server it
+    // was on stopped. Offer a fresh start instead of saying "already open" about either.
+    const redm = await backend.redmState();
+    const frozen = redm.open && redm.frozen_for_secs != null;
+    const lost = redm.open && !frozen && redm.left_server && hmrStatus.value?.fxserver_running;
+    if (frozen || lost) {
+      const minutes = Math.max(1, Math.floor((redm.frozen_for_secs ?? 0) / 60));
+      const answer = await askUser({
+        title: frozen ? 'RedM looks frozen' : 'RedM lost your server',
+        message: frozen
+          ? `RedM has not loaded anything for ${minutes} ${minutes === 1 ? 'minute' : 'minutes'} and has not joined a server. Restart it? Scout IDE closes RedM and opens it again on your server.`
+          : 'RedM was on your server, then the connection dropped. Restart it? Scout IDE closes RedM and opens it again, and it joins your server once loaded.',
+        buttons: [
+          { id: 'restart', label: 'Restart RedM', kind: 'primary' },
+          { id: 'cancel', label: frozen ? 'Keep Waiting' : 'Not Now', kind: 'plain' },
+        ],
+      });
+      if (answer !== 'restart') return;
+      showToast('Restarting RedM…');
+      showToast(await backend.restartRedm());
+    } else {
+      showToast(await backend.launchRedm());
+    }
     await pollHmrState();
   } catch (err) {
     showToast(`Could not launch RedM. ${friendlyError(err)}`);
@@ -4470,6 +4518,15 @@ onBeforeUnmount(() => {
             <div class="side-head">
               <span>Project</span>
               <div class="side-head-actions">
+                <button
+                  v-if="workspaceRoot && workspaceKind === 'server'"
+                  class="mini-btn"
+                  title="New resource: a new script from a starter"
+                  aria-label="New resource"
+                  @click="wizardOpen = true"
+                >
+                  <PackagePlus :size="13" />
+                </button>
                 <button
                   v-if="workspaceRoot"
                   class="mini-btn"
@@ -5878,6 +5935,7 @@ onBeforeUnmount(() => {
         <ScoutAgentPanel
           v-show="rightTab === 'agent'"
           :workspace-root="workspaceRoot"
+          :server-root="effectiveServerRoot"
           :active-file-path="activeTab?.kind === 'code' ? activeTab.path : null"
           :active-file-content="activeTab?.kind === 'code' ? activeTab.content : null"
           :selected-text="cursorPos.selectedText"
@@ -5991,6 +6049,7 @@ onBeforeUnmount(() => {
     <NewResourceWizard
       :open="wizardOpen"
       :workspace-root="workspaceRoot"
+      :is-server="workspaceKind === 'server'"
       @close="wizardOpen = false"
       @created="handleResourceCreated"
       @toast="showToast"

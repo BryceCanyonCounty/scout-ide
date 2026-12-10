@@ -1154,7 +1154,7 @@ onBeforeUnmount(() => {
                 <input
                   class="field-in mono"
                   :value="selectedWidget.callbackPayload || ''"
-                  placeholder='{"index":1}'
+                  placeholder="{&quot;index&quot;:1}"
                   @input="patchSelected({ callbackPayload: ($event.target as HTMLInputElement).value })"
                 />
               </label>

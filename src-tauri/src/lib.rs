@@ -5,6 +5,7 @@ pub mod hmr;
 pub mod preview;
 pub mod redlookup;
 pub mod release;
+pub mod secrets;
 pub mod slm;
 pub mod workspace;
 
@@ -479,6 +480,18 @@ fn launch_redm_cmd(state: State<'_, AppState>) -> Result<String, String> {
     state.hmr.launch_redm().map_err(|e| format!("{e:#}"))
 }
 
+/// Whether RedM is open, on a server, or frozen while starting.
+#[tauri::command(async)]
+fn redm_state_cmd() -> hmr::RedmState {
+    hmr::redm_state()
+}
+
+/// Closes RedM and opens it again on the running test server.
+#[tauri::command(async)]
+fn restart_redm_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    state.hmr.restart_redm().map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command(async)]
 fn send_fxserver_cmd(state: State<'_, AppState>, command: String) -> Result<(), String> {
     state
@@ -526,6 +539,24 @@ fn check_ai_providers_cmd(mcp_url: Option<String>) -> ProviderHealth {
     check_providers_health(mcp_url.as_deref())
 }
 
+/// Save a cloud model API key in Windows Credential Manager (encrypted to this Windows account).
+#[tauri::command]
+fn save_api_key_cmd(provider: String, key: String) -> Result<(), String> {
+    secrets::save(&provider, &key).map_err(|e| format!("{e:#}"))
+}
+
+/// Remove a saved cloud model API key.
+#[tauri::command]
+fn forget_api_key_cmd(provider: String) -> Result<(), String> {
+    secrets::forget(&provider).map_err(|e| format!("{e:#}"))
+}
+
+/// Which providers have a saved key. The keys themselves never go back to the page.
+#[tauri::command]
+fn saved_api_keys_cmd() -> Vec<String> {
+    secrets::saved_providers()
+}
+
 /// Ask the chosen cloud provider which models this key can use (network call).
 #[tauri::command]
 async fn list_cloud_models_cmd(
@@ -534,6 +565,7 @@ async fn list_cloud_models_cmd(
     base_url: Option<String>,
 ) -> Result<Vec<harness::models::CloudModel>, String> {
     tokio::task::spawn_blocking(move || {
+        let api_key = secrets::key_for(&provider, api_key);
         harness::models::list_cloud_models(&provider, api_key.as_deref(), base_url.as_deref())
     })
     .await
@@ -545,8 +577,12 @@ async fn list_cloud_models_cmd(
 async fn run_scout_agent_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
-    request: AgentTurnRequest,
+    mut request: AgentTurnRequest,
 ) -> Result<AgentTurnResponse, String> {
+    // A cloud model with no key sent uses the key saved in Windows Credential Manager.
+    if request.provider != "slm" {
+        request.api_key = secrets::key_for(&request.provider, request.api_key.take());
+    }
     // Only the chat panel can show Allow / Deny, and only one panel run goes at a time.
     let from_panel = request.origin.as_deref() == Some("panel");
     let (run_id, cancel) = state.agent_runs.start(request.run_id.as_deref(), from_panel)?;
@@ -1027,6 +1063,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            save_api_key_cmd,
+            forget_api_key_cmd,
+            saved_api_keys_cmd,
             get_redlookup_stats,
             sync_redlookup_data,
             search_redlookup,
@@ -1057,6 +1096,8 @@ pub fn run() {
             start_fxserver_cmd,
             stop_fxserver_cmd,
             launch_redm_cmd,
+            redm_state_cmd,
+            restart_redm_cmd,
             send_fxserver_cmd,
             trigger_hmr_for_file,
             simulate_lua_cmd,

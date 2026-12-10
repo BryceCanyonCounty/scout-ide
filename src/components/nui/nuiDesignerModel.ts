@@ -679,7 +679,7 @@ ${elementsHtml}
         rootEl.style.opacity = '0.18';
       }
     });
-  <\/script>
+  </script>
 </body>
 </html>
 `;
