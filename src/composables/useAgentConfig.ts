@@ -257,7 +257,7 @@ export const localModelInstalled = computed(() =>
 /** Name of the local model that is actually installed (the backend detects the tier from the file). */
 export const localModelName = computed(() => slmStatus.value?.model_tier || 'Scout 1.0');
 
-/** The selected cloud provider has what it needs to answer: a key in session memory, or a custom endpoint. */
+/** The selected cloud provider has what it needs to answer: a key typed in, a saved key, or a custom endpoint. */
 export const cloudConfigured = computed(
   () =>
     agentConfig.byokModel.trim().length > 0 &&
