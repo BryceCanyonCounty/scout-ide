@@ -93,8 +93,9 @@ mod store {
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
-    /// Mixed into every sealed file, so another program running as this user cannot open it
-    /// with a plain DPAPI call.
+    /// Mixed into every sealed file, so a plain DPAPI call without it cannot open the file. It is
+    /// not a secret (it is in the app itself), so a program that runs as this user and knows it
+    /// still could: DPAPI keeps the key from other Windows accounts and other computers.
     const ENTROPY: &[u8] = b"Scout IDE saved API key v1";
 
     fn wide(s: &str) -> Vec<u16> {

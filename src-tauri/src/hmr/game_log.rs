@@ -3,7 +3,7 @@
 //! in game, the same way a person would read the F8 console.
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -163,22 +163,37 @@ pub fn joined_server(dir: &Path) -> bool {
     session(dir).on_server
 }
 
-/// Reads the latest game log for joins and drops.
+/// How RedM's own log lines start when it loses or gives up on a server. Matched at the start
+/// of a line only, so a script that prints "player Bob disconnected" is not taken for one.
+const LEFT_SERVER_LINES: [&str; 5] = [
+    // Every drop, whatever the reason, ends with RedM tearing the connection down.
+    "killing network",
+    "client -> server connection timed out",
+    "disconnected by server",
+    "connection failed",
+    "connectfailed",
+];
+
+/// Reads the latest game log for joins and drops. The whole file is read, not just its end:
+/// on a long session the line where it joined is far behind, and the player is still on.
 pub fn session(dir: &Path) -> Session {
-    let read = read(dir, None, 4000);
     let mut s = Session::default();
-    for line in &read.lines {
-        let lower = line.to_ascii_lowercase();
+    let Some(file) = newest_log(dir).and_then(|p| File::open(p).ok()) else {
+        return s;
+    };
+    let mut reader = BufReader::new(file);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let lower = clean_line(&String::from_utf8_lossy(&raw)).to_ascii_lowercase();
         if lower.contains("received connectok") {
             s.joined_once = true;
             s.on_server = true;
-        } else if lower.contains("disconnected")
-            || lower.contains("connection failed")
-            || lower.contains("connectfailed")
-            // RedM's own words when the server stops answering or drops the player.
-            || lower.contains("killing network")
-            || lower.contains("connection timed out")
-        {
+        } else if LEFT_SERVER_LINES.iter().any(|start| lower.starts_with(start)) {
             s.on_server = false;
         }
     }
@@ -262,6 +277,24 @@ mod tests {
         )
         .unwrap();
         assert!(!joined_server(&dir));
+
+        // A script that talks about other players leaving is not RedM leaving.
+        fs::write(
+            &log,
+            "[1] [x] Render/ ^2Received connectOK: ServerID 1\n[2] [x] MainThrd/ [mychat] player Bob disconnected\n[3] [x] MainThrd/ [db] connection failed, retrying\n",
+        )
+        .unwrap();
+        assert!(joined_server(&dir));
+
+        // A long session: the join is far behind a lot of script output, and still counts.
+        let mut long = String::from("[1] [x] Render/ ^2Received connectOK: ServerID 1\n");
+        while long.len() < 3 * MAX_READ_BYTES as usize {
+            long.push_str("[2] [x] MainThrd/ [busy_script] tick tick tick tick tick tick tick tick\n");
+        }
+        fs::write(&log, &long).unwrap();
+        assert!(joined_server(&dir));
+        age(&log, 400);
+        assert_eq!(frozen_while_starting(&dir), None, "quiet while playing is not frozen");
         let _ = fs::remove_dir_all(&dir);
     }
 

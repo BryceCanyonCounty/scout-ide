@@ -855,12 +855,24 @@ fn post_anthropic(
         http = http.set("anthropic-beta", "server-side-fallback-2026-07-01");
     }
     match http.send_json(payload) {
-        Ok(resp) => resp.into_json::<Value>().map_err(|e| ProviderHttpError {
-            status: 0,
-            message: format!("Could not read Anthropic's reply: {}", e),
-        }),
+        Ok(resp) => {
+            let status = resp.status();
+            resp.into_json::<Value>()
+                .map_err(|e| {
+                    let message = format!("Could not read Anthropic's reply: {}", e);
+                    unreadable_reply(status, e, message)
+                })
+        }
         Err(e) => Err(provider_http_error("Anthropic", endpoint, e)),
     }
+}
+
+/// A reply that came back but could not be read. A connection that dropped part-way through
+/// counts as no answer (status 0), so it is tried again; a whole reply that is not valid JSON
+/// would fail the same way every time, and was already paid for, so it keeps its own status.
+fn unreadable_reply(status: u16, err: std::io::Error, message: String) -> ProviderHttpError {
+    let malformed = err.kind() == std::io::ErrorKind::InvalidData;
+    ProviderHttpError { status: if malformed { status } else { 0 }, message }
 }
 
 /// When a fallback model took over mid-reply, the response carries a `fallback` block.
@@ -1203,9 +1215,11 @@ fn post_openai_compat(
     let resp = http_req
         .send_json(payload)
         .map_err(|e| provider_http_error(provider, endpoint, e))?;
-    resp.into_json::<Value>().map_err(|e| ProviderHttpError {
-        status: 0,
-        message: format!("{} sent a reply Scout could not read: {}", provider, e),
+    let status = resp.status();
+    resp.into_json::<Value>()
+        .map_err(|e| {
+        let message = format!("{} sent a reply Scout could not read: {}", provider, e);
+        unreadable_reply(status, e, message)
     })
 }
 
@@ -1563,9 +1577,6 @@ fn render_file_view(text: &str, start: Option<usize>, end: Option<usize>, cap: u
 
 // ---------- edit_file ----------
 
-/// Replace the one place `target` appears in `existing` with `replacement`.
-///
-/// What Scout says when a turn used every step it is allowed without finishing.
 /// Rounds with the model one turn may take. Building and testing a script in game takes about
 /// 15 to 20 (set up, write, reload, run, read the logs, fix, run again), so Build mode gets room
 /// for that; the repeat guard still stops a run that goes in circles. Planning only reads.
@@ -1579,6 +1590,7 @@ fn step_budget(is_subagent: bool, execution_mode: Option<&str>) -> usize {
     }
 }
 
+/// What Scout says when a turn used every step it is allowed without finishing.
 fn step_limit_reply(max_steps: usize, files_changed: usize) -> String {
     let changed = match files_changed {
         0 => "No files were changed.".to_string(),
@@ -2976,7 +2988,7 @@ fn execute_agent_tool(
             let restart = args.get("restart").and_then(|v| v.as_bool()).unwrap_or(false);
             let redm = redm_state();
             let frozen = redm.frozen_note();
-            if crate::slm::SlmManager::detect_rdr2_or_redm_running() && !(restart && redm.open) {
+            if redm.open && !restart {
                 let message = match (redm.joined, frozen, services.hmr.running_server_address()) {
                     (true, _, _) => "RedM is already open and on the server.".to_string(),
                     (false, Some(frozen), _) => format!("{frozen} {FROZEN_REDM_NEXT}"),

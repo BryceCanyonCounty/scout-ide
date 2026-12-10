@@ -60,6 +60,15 @@ const STUDIO_BLIPS_LUA = [
   '    end',
   'end)',
 ].join('\n');
+
+/**
+ * Zones drawn in Studio are written to Config.Locations as data. What happens inside a zone is
+ * the script's own logic, so no zone library is required and nothing is created that does nothing.
+ */
+const ZONES_NOTE_LUA = [
+  '-- Zones drawn in Resource Studio are in Config.Locations (type circle, box or polyzone).',
+  '-- Read them where your script needs them, for example with PolyZone or lib.zones from ox_lib.',
+].join('\n');
 export const includeFlowSql = ref(true);
 export const includeNui = ref(true);
 export const includePrompts = ref(true);
@@ -293,6 +302,7 @@ export const assembledFiles = computed(() => {
   // created by that code; listing it here too would put a second copy in the game.
   const placedFeatures = mapFeatures.value.filter((f) => !f.source);
   const placedBlips = placedFeatures.filter((f) => f.kind === 'blip' && pointRole(f) === 'blip');
+  const placedZones = placedFeatures.filter((f) => f.kind !== 'blip');
 
   const configLua = [
     'Config = {}',
@@ -328,6 +338,10 @@ export const assembledFiles = computed(() => {
   if (includeMap.value && placedBlips.length > 0) {
     clientParts.push('-- [1/4] World Map Blips');
     clientParts.push(STUDIO_BLIPS_LUA);
+    clientParts.push('');
+  }
+  if (includeMap.value && placedZones.length > 0) {
+    clientParts.push(ZONES_NOTE_LUA);
     clientParts.push('');
   }
   if (includeFlowSql.value) {
@@ -435,11 +449,13 @@ export function partCode(part: ResourcePartId): { file: string; code: string } {
   const f = assembledFiles.value;
   if (part === 'map') {
     const placed = mapFeatures.value.filter((feat) => !feat.source);
+    const hasBlips = placed.some((feat) => feat.kind === 'blip' && pointRole(feat) === 'blip');
+    const hasZones = placed.some((feat) => feat.kind !== 'blip');
     const locations = f.configLua.slice(f.configLua.indexOf('Config.Locations')).trim();
     return {
-      file: 'config.lua · Config.Locations, and the blip code in client/main.lua',
+      file: hasBlips ? 'config.lua · Config.Locations, and the blip code in client/main.lua' : 'config.lua · Config.Locations',
       code: placed.length
-        ? `${locations}\n\n${STUDIO_BLIPS_LUA}`
+        ? [locations, hasBlips ? STUDIO_BLIPS_LUA : '', hasZones ? ZONES_NOTE_LUA : ''].filter(Boolean).join('\n\n')
         : mapFeatures.value.length
           ? '-- Everything on the map comes from your own code and is edited in place there.\n-- Place a blip or draw a zone here to have Studio write code for it.'
           : '-- No map features yet. Place a blip or draw a zone on the map.',

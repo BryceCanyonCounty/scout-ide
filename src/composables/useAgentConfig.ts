@@ -145,6 +145,10 @@ async function loadSavedKeyProviders() {
 void loadSavedKeyProviders();
 
 let keySaveTimer: ReturnType<typeof setTimeout> | undefined;
+/** Bumped by Remove Key, so a save that was already on its way cannot bring the key back. */
+let keySaveGeneration = 0;
+let keySaveInFlight: Promise<void> | null = null;
+
 // Save a typed key once typing stops. Provider and key are read together, so a key is only
 // ever saved under the provider it was typed for.
 watch(
@@ -152,14 +156,19 @@ watch(
   ([provider, key]) => {
     clearTimeout(keySaveTimer);
     if (!key || !isTauriRuntime()) return;
-    keySaveTimer = setTimeout(async () => {
-      try {
-        await backend.saveApiKey(provider, key);
-        savedKeyProviders.value = new Set([...savedKeyProviders.value, provider]);
-        keySaveError.value = '';
-      } catch (err) {
-        keySaveError.value = `Could not save the key. ${friendlyError(err)}`;
-      }
+    keySaveTimer = setTimeout(() => {
+      const generation = keySaveGeneration;
+      keySaveInFlight = (async () => {
+        try {
+          await backend.saveApiKey(provider, key);
+          // Removed while this save was on its way: the removal wins.
+          if (generation !== keySaveGeneration) return;
+          savedKeyProviders.value = new Set([...savedKeyProviders.value, provider]);
+          keySaveError.value = '';
+        } catch (err) {
+          if (generation === keySaveGeneration) keySaveError.value = `Could not save the key. ${friendlyError(err)}`;
+        }
+      })();
     }, 800);
   }
 );
@@ -167,6 +176,9 @@ watch(
 /** Remove a provider's saved key, and the copy typed this session. */
 export async function forgetSavedKey(provider: ByokProvider) {
   clearTimeout(keySaveTimer);
+  keySaveGeneration += 1;
+  // Let a save already sent finish first, so the removal is the last word on the key.
+  await keySaveInFlight?.catch(() => undefined);
   await backend.forgetApiKey(provider);
   const next = new Set(savedKeyProviders.value);
   next.delete(provider);

@@ -527,7 +527,8 @@ impl HmrManager {
             .find(|p| p.is_file())
             .context("Could not find RedM.exe in %LOCALAPPDATA%\\RedM. Install RedM or launch it manually.")?;
 
-        if crate::slm::SlmManager::detect_rdr2_or_redm_running() {
+        // RedM's own processes only: RDR2 story mode or FiveM being open is no reason not to start it.
+        if redm_open() {
             return Ok("RedM is already open.".into());
         }
 

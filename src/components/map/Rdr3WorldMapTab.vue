@@ -170,7 +170,7 @@ function isShown(f: MapFeature): boolean {
 /** Whether an item matches the search box (name or model). Empty search matches everything. */
 function matchesQuery(f: MapFeature): boolean {
   const q = listQuery.value.trim().toLowerCase();
-  return !q || featureTitle(f).toLowerCase().includes(q) || (f.kind === 'blip' && (f.model ?? '').includes(q));
+  return !q || featureTitle(f).toLowerCase().includes(q) || (f.kind === 'blip' && (f.model ?? '').toLowerCase().includes(q));
 }
 
 /** What the list and the map show: the chosen kind, narrowed by the search box. */
@@ -1261,7 +1261,7 @@ onBeforeUnmount(() => {
                 </button>
               </div>
               <input
-                v-if="mapFeatures.length > 6"
+                v-if="mapFeatures.length > 6 || listQuery"
                 v-model="listQuery"
                 class="list-search"
                 type="search"
