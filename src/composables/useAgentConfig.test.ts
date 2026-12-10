@@ -168,6 +168,125 @@ describe('saved API keys', () => {
     expect(mod.savedKeyProviders.value.has('anthropic')).toBe(true);
   });
 
+  it('saves the key just typed when the provider is switched before typing stopped', async () => {
+    const mod = await load();
+    await typeKey(mod, 'sk-ant');
+    await vi.advanceTimersByTimeAsync(300);
+    mod.selectByokProvider('openai');
+    await nextTick();
+    await flush();
+    // Saved at once, under the provider it was typed for.
+    expect(saves()).toEqual([{ provider: 'anthropic', key: 'sk-ant' }]);
+    expect(mod.savedKeyProviders.value.has('anthropic')).toBe(true);
+    expect(mod.savedKeyProviders.value.has('openai')).toBe(false);
+
+    // Coming back brings the same key into the field; it is not saved a second time.
+    mod.selectByokProvider('anthropic');
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(5000);
+    await flush();
+    expect(saves()).toHaveLength(1);
+  });
+
+  it('names the provider when a key left behind could not be saved', async () => {
+    const mod = await load();
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'save_api_key_cmd') throw new Error('Credential Manager is full');
+    });
+    await typeKey(mod, 'sk-ant');
+    mod.selectByokProvider('openai');
+    await nextTick();
+    await flush();
+    expect(mod.keySaveError.value).toBe('Could not save the Claude key. Credential Manager is full');
+  });
+
+  it('never shows a key as saved, even briefly, once Remove was pressed', async () => {
+    const mod = await load();
+    const save = deferred();
+    const removal = deferred();
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === 'save_api_key_cmd' ? save.promise : cmd === 'forget_api_key_cmd' ? removal.promise : undefined
+    );
+    await typeKey(mod, 'sk-a');
+    await vi.advanceTimersByTimeAsync(800);
+    const forgetting = mod.forgetSavedKey('anthropic');
+    // The field empties as soon as Remove is pressed.
+    expect(mod.agentConfig.apiKey).toBe('');
+
+    save.resolve();
+    await flush();
+    // The save has finished and the removal has not: the key must not show as saved in between.
+    expect(commands()).toContain('forget_api_key_cmd');
+    expect(mod.savedKeyProviders.value.has('anthropic')).toBe(false);
+    expect(mod.keySaveError.value).toBe('');
+
+    removal.resolve();
+    expect(await forgetting).toBe(true);
+    expect(mod.savedKeyProviders.value.has('anthropic')).toBe(false);
+  });
+
+  it('shows no save error, even briefly, once Remove was pressed', async () => {
+    const mod = await load();
+    const save = deferred();
+    const removal = deferred();
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === 'save_api_key_cmd' ? save.promise : cmd === 'forget_api_key_cmd' ? removal.promise : undefined
+    );
+    await typeKey(mod, 'sk-a');
+    await vi.advanceTimersByTimeAsync(800);
+    const forgetting = mod.forgetSavedKey('anthropic');
+    save.reject(new Error('Credential Manager is full'));
+    await flush();
+    expect(mod.keySaveError.value).toBe('');
+    removal.resolve();
+    await forgetting;
+    expect(mod.keySaveError.value).toBe('');
+  });
+
+  it('does not let Remove for one provider undo a save for another', async () => {
+    const mod = await load();
+    const save = deferred();
+    invoke.mockImplementation(async (cmd: string) => (cmd === 'save_api_key_cmd' ? save.promise : undefined));
+    await typeKey(mod, 'sk-ant');
+    mod.selectByokProvider('openai');
+    await nextTick();
+    const forgetting = mod.forgetSavedKey('openai');
+    save.resolve();
+    await forgetting;
+    expect(commands().filter((c) => c !== 'saved_api_keys_cmd')).toEqual(['save_api_key_cmd', 'forget_api_key_cmd']);
+    expect(mod.savedKeyProviders.value.has('anthropic')).toBe(true);
+  });
+
+  it('saves a key typed while a removal is on its way after the removal', async () => {
+    const mod = await load({ saved: ['anthropic'] });
+    const removal = deferred();
+    invoke.mockImplementation(async (cmd: string) => (cmd === 'forget_api_key_cmd' ? removal.promise : undefined));
+    const forgetting = mod.forgetSavedKey('anthropic');
+    await typeKey(mod, 'sk-new');
+    await vi.advanceTimersByTimeAsync(800);
+    await flush();
+    // Waiting its turn: sent now, the removal could land after it and delete the new key.
+    expect(saves()).toEqual([]);
+
+    removal.resolve();
+    await forgetting;
+    await flush();
+    expect(commands().filter((c) => c !== 'saved_api_keys_cmd')).toEqual(['forget_api_key_cmd', 'save_api_key_cmd']);
+    expect(mod.agentConfig.apiKey).toBe('sk-new');
+    expect(mod.savedKeyProviders.value.has('anthropic')).toBe(true);
+  });
+
+  it('says why a key could not be removed and keeps showing it as saved', async () => {
+    const mod = await load({ saved: ['anthropic'] });
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'forget_api_key_cmd') throw new Error('Access is denied');
+      return cmd === 'saved_api_keys_cmd' ? ['anthropic'] : undefined;
+    });
+    expect(await mod.forgetSavedKey('anthropic')).toBe(false);
+    expect(mod.keySaveError.value).toBe('Could not remove the key. Access is denied');
+    expect(mod.savedKeyProviders.value.has('anthropic')).toBe(true);
+  });
+
   it('saves nothing outside the desktop app', async () => {
     const mod = await load({ desktop: false });
     await typeKey(mod, 'sk-a');
@@ -201,5 +320,168 @@ describe('switching provider', () => {
     localStorage.setItem('scout-ide:agent-cfg:v1', JSON.stringify({ byokProvider: 'openai', byokModel: 'gpt-4.1' }));
     const mod = await load();
     expect(mod.agentConfig.byokModel).toBe('gpt-6.2-sol');
+  });
+});
+
+describe('saved settings', () => {
+  const store = (value: unknown) => localStorage.setItem('scout-ide:agent-cfg:v1', JSON.stringify(value));
+
+  it('goes back to defaults for values this version cannot use', async () => {
+    store({ mode: 'turbo', byokProvider: 'mistral', byokModel: 'mistral-large', disabledSkills: 'all', byokModels: [], mcpUrl: 7 });
+    const mod = await load();
+    expect(mod.agentConfig).toMatchObject({
+      mode: 'slm',
+      byokProvider: 'anthropic',
+      byokModel: 'claude-opus-5-5',
+      disabledSkills: [],
+      byokModels: {},
+      mcpUrl: 'http://localhost:3001/mcp',
+    });
+    // Everything the settings page reads still works.
+    expect(mod.cloudModelOptions.value.length).toBeGreaterThan(0);
+    expect(mod.enabledSkillNames.value).toEqual([]);
+    expect(mod.activeModelDisplayName.value).toBe('Scout 1.0');
+  });
+
+  it.each(['"text"', '[1, 2]', 'null', '{broken'])('ignores a saved value of %s', async (raw) => {
+    localStorage.setItem('scout-ide:agent-cfg:v1', raw);
+    const mod = await load();
+    expect(mod.agentConfig.byokProvider).toBe('anthropic');
+    expect(mod.agentConfig.mode).toBe('slm');
+  });
+
+  it('keeps good values', async () => {
+    store({ mode: 'byok', byokProvider: 'gemini', byokModel: 'gemini-4-neon', disabledSkills: ['a'], thinkingMode: 'deep' });
+    const mod = await load();
+    expect(mod.agentConfig).toMatchObject({ mode: 'byok', byokProvider: 'gemini', byokModel: 'gemini-4-neon', disabledSkills: ['a'], thinkingMode: 'deep' });
+    expect(mod.activeProviderId.value).toBe('gemini');
+    expect(mod.activeModelId.value).toBe('gemini-4-neon');
+  });
+});
+
+describe('cloud model list', () => {
+  const models = (...ids: string[]) => ids.map((id) => ({ id, label: id, context: null }));
+  const lists = () => invoke.mock.calls.filter(([cmd]) => cmd === 'list_cloud_models_cmd').map(([, args]) => args);
+
+  /** Start in cloud mode on `provider`, with nothing loading. */
+  async function cloud(provider: string, extra: Record<string, unknown> = {}) {
+    localStorage.setItem('scout-ide:agent-cfg:v1', JSON.stringify({ mode: 'byok', byokProvider: provider, ...extra }));
+    return load();
+  }
+
+  it('does not ask a provider that needs a key before there is one', async () => {
+    const mod = await cloud('anthropic');
+    await vi.advanceTimersByTimeAsync(700);
+    expect(lists()).toEqual([]);
+    expect(mod.cloudModels.status).toBe('idle');
+    // Until the live list loads, the short built-in list is offered.
+    expect(mod.cloudModelOptions.value.map((m) => m.id)).toContain('claude-opus-5-5');
+  });
+
+  it('asks once typing stops, and offers what the provider answers', async () => {
+    const mod = await cloud('anthropic');
+    invoke.mockImplementation(async (cmd: string) => (cmd === 'list_cloud_models_cmd' ? models('claude-opus-5-5', 'claude-new') : undefined));
+    await typeKey(mod, 'sk-a');
+    await typeKey(mod, 'sk-ab');
+    await vi.advanceTimersByTimeAsync(699);
+    expect(lists()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    await flush();
+    expect(lists()).toEqual([{ provider: 'anthropic', apiKey: 'sk-ab', baseUrl: null }]);
+    expect(mod.cloudModels.status).toBe('ready');
+    expect(mod.cloudModelOptions.value.map((m) => m.id)).toEqual(['claude-opus-5-5', 'claude-new']);
+    expect(mod.cloudModelMissing.value).toBe(false);
+    mod.agentConfig.byokModel = 'claude-retired';
+    expect(mod.cloudModelMissing.value).toBe(true);
+  });
+
+  it('lists OpenRouter without a key, and a custom endpoint only once it has an address', async () => {
+    const mod = await cloud('openrouter');
+    await vi.advanceTimersByTimeAsync(700);
+    expect(lists()).toEqual([{ provider: 'openrouter', apiKey: null, baseUrl: null }]);
+
+    mod.selectByokProvider('custom');
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(700);
+    expect(lists()).toHaveLength(1);
+    mod.agentConfig.customBaseUrl = ' https://llm.example/v1 ';
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(700);
+    expect(lists()[1]).toEqual({ provider: 'custom', apiKey: null, baseUrl: 'https://llm.example/v1' });
+  });
+
+  it('picks the suggested model when none is chosen, but never for a custom endpoint', async () => {
+    const mod = await cloud('openai', { byokModel: '' });
+    invoke.mockImplementation(async (cmd: string) => (cmd === 'list_cloud_models_cmd' ? models('gpt-x', 'gpt-6.2-sol') : undefined));
+    mod.agentConfig.apiKey = 'sk-o';
+    await mod.refreshCloudModels();
+    expect(mod.agentConfig.byokModel).toBe('gpt-6.2-sol');
+
+    mod.selectByokProvider('custom');
+    mod.agentConfig.customBaseUrl = 'https://llm.example/v1';
+    await mod.refreshCloudModels();
+    expect(mod.agentConfig.byokModel).toBe('');
+  });
+
+  it('drops an answer that arrives after the provider was switched', async () => {
+    const mod = await cloud('anthropic', { byokModel: '' });
+    const slow = deferred();
+    invoke.mockImplementation(async (cmd: string, args: { provider: string }) => {
+      if (cmd !== 'list_cloud_models_cmd') return undefined;
+      if (args.provider === 'anthropic') {
+        await slow.promise;
+        return models('claude-opus-5-5');
+      }
+      return models('gpt-6.2-sol');
+    });
+    mod.agentConfig.apiKey = 'sk-a';
+    const first = mod.refreshCloudModels();
+    mod.selectByokProvider('openai');
+    slow.resolve();
+    await first;
+    // The old provider's list and model must not land on the new provider.
+    expect(mod.cloudModels.items).toEqual([]);
+    expect(mod.agentConfig.byokModel).toBe('gpt-6.2-sol');
+    expect(mod.agentConfig.byokProvider).toBe('openai');
+  });
+
+  it('keeps only the newest answer when two requests overlap', async () => {
+    const mod = await cloud('anthropic');
+    const first = deferred();
+    let call = 0;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd !== 'list_cloud_models_cmd') return undefined;
+      if (++call === 1) {
+        await first.promise;
+        return models('old');
+      }
+      return models('new');
+    });
+    mod.agentConfig.apiKey = 'sk-a';
+    const a = mod.refreshCloudModels();
+    await mod.refreshCloudModels();
+    first.resolve();
+    await a;
+    expect(mod.cloudModels.items.map((m) => m.id)).toEqual(['new']);
+    expect(mod.cloudModels.status).toBe('ready');
+  });
+
+  it('says why the list could not be loaded', async () => {
+    const mod = await cloud('anthropic');
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_cloud_models_cmd') throw new Error('Error: That key was not accepted');
+    });
+    mod.agentConfig.apiKey = 'sk-bad';
+    await mod.refreshCloudModels();
+    expect(mod.cloudModels).toMatchObject({ status: 'error', error: 'That key was not accepted', items: [] });
+  });
+
+  it('stops waiting when the built-in model is chosen instead', async () => {
+    const mod = await cloud('openrouter');
+    mod.agentConfig.mode = 'slm';
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(lists()).toEqual([]);
+    expect(mod.cloudModels.status).not.toBe('loading');
   });
 });

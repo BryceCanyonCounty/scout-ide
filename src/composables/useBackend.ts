@@ -1589,7 +1589,8 @@ export function formatSnippet(
     const fn = nativeCase === 'pascal' && entry.camel_name ? entry.camel_name : entry.name;
     let params: Array<{ name: string; type: string }> = [];
     try {
-      if (entry.params_json) params = JSON.parse(entry.params_json);
+      const parsed: unknown = entry.params_json ? JSON.parse(entry.params_json) : null;
+      if (Array.isArray(parsed)) params = parsed;
     } catch {
       params = [];
     }

@@ -172,12 +172,8 @@ export function eventToShortcutString(ev: KeyboardEvent): string | null {
   if (ev.ctrlKey || ev.metaKey) parts.push('Ctrl');
   if (ev.shiftKey) parts.push('Shift');
   if (ev.altKey) parts.push('Alt');
-  const normKey =
-    k.length === 1
-      ? k.toUpperCase()
-      : k === ' '
-        ? 'Space'
-        : k;
+  // The space bar reports ' ', which is one character long: name it before the letter case.
+  const normKey = k === ' ' ? 'Space' : k.length === 1 ? k.toUpperCase() : k;
   parts.push(normKey);
   return parts.join('+');
 }
