@@ -1,4 +1,5 @@
 import { reactive, ref } from 'vue';
+import { escapeLuaString, luaTableKey } from '@/components/map/mapStudioModel';
 
 export type NuiWidgetType =
   | 'panel'
@@ -464,7 +465,8 @@ export function compileVisualNuiHtml(widgets: NuiWidget[], resourceName: string)
 
   const elementsHtml = sorted
     .map((w) => {
-      const style = [
+      // Colours and sizes come from the design file: escaped so one cannot end the style attribute.
+      const style = escHtml([
         `position:absolute`,
         `left:${Math.round(w.x)}px`,
         `top:${Math.round(w.y)}px`,
@@ -481,38 +483,38 @@ export function compileVisualNuiHtml(widgets: NuiWidget[], resourceName: string)
         `border:${w.borderWidth}px solid ${w.borderColor}`,
         `border-radius:${w.radius}px`,
         `box-shadow:${shadowCss(w.shadow)}`,
-      ].join(';');
+      ].join(';'));
 
       const bindAttr = w.dataBindKey ? ` data-bind="${escHtml(w.dataBindKey)}"` : '';
 
       if (w.type === 'panel') {
-        return `    <div id="${w.id}" class="nui-el nui-panel" style="${style}"></div>`;
+        return `    <div id="${escHtml(w.id)}" class="nui-el nui-panel" style="${style}"></div>`;
       }
       if (w.type === 'divider') {
-        return `    <div id="${w.id}" class="nui-el nui-divider" style="${style}"></div>`;
+        return `    <div id="${escHtml(w.id)}" class="nui-el nui-divider" style="${style}"></div>`;
       }
       if (w.type === 'heading' || w.type === 'text') {
-        return `    <div id="${w.id}" class="nui-el nui-text" style="${style};display:flex;align-items:center;justify-content:${
+        return `    <div id="${escHtml(w.id)}" class="nui-el nui-text" style="${style};display:flex;align-items:center;justify-content:${
           w.textAlign === 'center' ? 'center' : w.textAlign === 'right' ? 'flex-end' : 'flex-start'
         };padding:0 4px;"${bindAttr}>${escHtml(w.text)}</div>`;
       }
       if (w.type === 'badge') {
-        return `    <div id="${w.id}" class="nui-el nui-badge" style="${style};display:flex;align-items:center;justify-content:center;padding:0 10px;"${bindAttr}>${escHtml(w.text)}</div>`;
+        return `    <div id="${escHtml(w.id)}" class="nui-el nui-badge" style="${style};display:flex;align-items:center;justify-content:center;padding:0 10px;"${bindAttr}>${escHtml(w.text)}</div>`;
       }
       if (w.type === 'button') {
         const cb = escHtml(w.callbackName || 'action');
         const payload = escHtml(w.callbackPayload || '{}');
-        return `    <button id="${w.id}" class="nui-el nui-btn" style="${style}" data-cb="${cb}" data-payload="${payload}"${bindAttr}>${escHtml(w.text)}</button>`;
+        return `    <button id="${escHtml(w.id)}" class="nui-el nui-btn" style="${style}" data-cb="${cb}" data-payload="${payload}"${bindAttr}>${escHtml(w.text)}</button>`;
       }
       if (w.type === 'input') {
-        return `    <input id="${w.id}" class="nui-el nui-input" style="${style};padding:0 12px;outline:none;" placeholder="${escHtml(
+        return `    <input id="${escHtml(w.id)}" class="nui-el nui-input" style="${style};padding:0 12px;outline:none;" placeholder="${escHtml(
           w.placeholder || ''
         )}" value="${escHtml(w.text)}"${bindAttr} />`;
       }
       // progress bar
       const pct = Math.max(0, Math.min(100, w.progressValue ?? 75));
-      const fill = w.accentColor || '#e76b6b';
-      return `    <div id="${w.id}" class="nui-el nui-progress" style="${style};overflow:hidden;position:absolute;"${bindAttr}>
+      const fill = escHtml(w.accentColor || '#e76b6b');
+      return `    <div id="${escHtml(w.id)}" class="nui-el nui-progress" style="${style};overflow:hidden;position:absolute;"${bindAttr}>
       <div class="nui-progress-fill" style="width:${pct}%;background:${fill};"></div>
       <span class="nui-progress-label">${escHtml(w.text)} · ${pct}%</span>
     </div>`;
@@ -719,12 +721,10 @@ export function compileVisualNuiLuaBridge(widgets: NuiWidget[], resourceName: st
             return `        gold = ${Number.isFinite(num) ? num.toFixed(2) : '4.25'},`;
           }
           if (boundWidget?.type === 'progress') {
-            return `        ${k} = ${boundWidget.progressValue ?? 90},`;
+            return `        ${luaTableKey(k)} = ${boundWidget.progressValue ?? 90},`;
           }
-          const rawVal = (boundWidget?.text || boundWidget?.placeholder || k)
-            .replace(/\\/g, '\\\\')
-            .replace(/'/g, "\\'");
-          return `        ${k} = '${rawVal}',`;
+          const rawVal = escapeLuaString(boundWidget?.text || boundWidget?.placeholder || k);
+          return `        ${luaTableKey(k)} = '${rawVal}',`;
         })
         .join('\n')
     : `        title = '${safeRes}',`;
@@ -738,10 +738,11 @@ export function compileVisualNuiLuaBridge(widgets: NuiWidget[], resourceName: st
     cb({ ok = true })
 end)`;
       }
-      return `RegisterNUICallback('${cb}', function(data, cb)
-    -- Runs when a button with the action "${cb}" is clicked in the interface
-    TriggerServerEvent('${safeRes}:${cb}', data)
-    cb({ ok = true, message = 'Action ${cb} received!' })
+      const name = escapeLuaString(cb);
+      return `RegisterNUICallback('${name}', function(data, cb)
+    -- Runs when a button with the action "${name}" is clicked in the interface
+    TriggerServerEvent('${safeRes}:${name}', data)
+    cb({ ok = true, message = 'Action ${name} received!' })
 end)`;
     })
     .join('\n\n');

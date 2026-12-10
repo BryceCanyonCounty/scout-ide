@@ -421,7 +421,8 @@ export function compileFlowToLua(
 ): { clientLua: string; serverLua: string } {
   const safeRes = resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_flow';
   const trigger = nodes.find((n) => n.category === 'trigger');
-  const serverEvent = eventName(trigger?.config.serverEvent, `${safeRes}:flow:run`);
+  // A "client event" trigger names its event in `eventName`; the other triggers send `serverEvent`.
+  const serverEvent = eventName(trigger?.config.serverEvent || trigger?.config.eventName, `${safeRes}:flow:run`);
 
   // --- Client Lua ---
   const clientLines: string[] = [
