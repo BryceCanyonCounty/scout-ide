@@ -15,6 +15,40 @@ pub struct FileCheckpoint {
     pub original: Vec<u8>,
     pub timestamp: String,
     pub tool: String,
+    /// Already put back (by undoing this change or an earlier change to the same file).
+    pub undone: bool,
+    /// For a new file: the highest folder above it that did not exist yet. Undo removes the
+    /// folders the change made, as long as they are still empty.
+    pub first_new_dir: Option<PathBuf>,
+}
+
+/// The highest missing folder above `path`, if any.
+fn first_missing_dir(path: &Path) -> Option<PathBuf> {
+    let mut found = None;
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        if d.as_os_str().is_empty() || d.exists() {
+            break;
+        }
+        found = Some(d.to_path_buf());
+        dir = d.parent();
+    }
+    found
+}
+
+/// Removes the empty folders from `path`'s folder up to and including `top`. Stops at the
+/// first folder that still holds anything.
+fn remove_empty_dirs_up_to(path: &Path, top: &Path) {
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        if !d.starts_with(top) || fs::remove_dir(d).is_err() {
+            break;
+        }
+        if d == top {
+            break;
+        }
+        dir = d.parent();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +58,25 @@ pub struct CheckpointSummary {
     pub existed: bool,
     pub timestamp: String,
     pub tool: String,
+    #[serde(default)]
+    pub undone: bool,
+}
+
+/// What one undo did: the file it put back and every change that is now undone (the one
+/// asked for plus any later changes to the same file, which the restore also removed).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertOutcome {
+    pub path: String,
+    pub undone_ids: Vec<String>,
+}
+
+/// Paths compared the way the file system does (Windows ignores case and slash direction).
+fn same_file(a: &str, b: &str) -> bool {
+    let key = |s: &str| {
+        let s = s.replace('\\', "/");
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    key(a) == key(b)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +143,8 @@ impl CheckpointStore {
             original,
             timestamp: ts.clone(),
             tool: tool.to_string(),
+            undone: false,
+            first_new_dir: if existed { None } else { first_missing_dir(path) },
         };
 
         let mut guard = self.items.lock().unwrap();
@@ -108,6 +163,7 @@ impl CheckpointStore {
             existed,
             timestamp: ts,
             tool: tool.to_string(),
+            undone: false,
         })
     }
 
@@ -123,6 +179,7 @@ impl CheckpointStore {
                 existed: c.existed,
                 timestamp: c.timestamp.clone(),
                 tool: c.tool.clone(),
+                undone: c.undone,
             })
             .collect()
     }
@@ -158,14 +215,22 @@ impl CheckpointStore {
 
     /// Restore a file to its exact state prior to the agent edit (or delete it if the agent created it).
     pub fn revert(&self, checkpoint_id: &str) -> Result<String> {
-        let cp = {
-            let guard = self.items.lock().unwrap();
-            guard
-                .iter()
-                .find(|c| c.id == checkpoint_id)
-                .cloned()
-                .ok_or_else(|| anyhow!("Checkpoint {} not found", checkpoint_id))?
-        };
+        self.revert_with_later(checkpoint_id).map(|o| o.path)
+    }
+
+    /// Put a file back the way it was just before one change. Later changes to the same file
+    /// are gone after that too, so they are marked undone as well: undoing one of them later
+    /// must not bring back the change that was just undone.
+    pub fn revert_with_later(&self, checkpoint_id: &str) -> Result<RevertOutcome> {
+        let mut guard = self.items.lock().unwrap();
+        let idx = guard
+            .iter()
+            .position(|c| c.id == checkpoint_id)
+            .ok_or_else(|| anyhow!("Could not undo this change: its undo copy is no longer kept."))?;
+        if guard[idx].undone {
+            return Err(anyhow!("Could not undo this change: it was already undone."));
+        }
+        let cp = guard[idx].clone();
 
         let p = PathBuf::from(&cp.path);
         if cp.existed {
@@ -173,13 +238,21 @@ impl CheckpointStore {
                 fs::create_dir_all(parent)?;
             }
             fs::write(&p, &cp.original)?;
-            Ok(cp.path)
-        } else {
-            if p.is_file() {
-                fs::remove_file(&p)?;
+        } else if p.is_file() {
+            fs::remove_file(&p)?;
+            if let Some(top) = &cp.first_new_dir {
+                remove_empty_dirs_up_to(&p, top);
             }
-            Ok(cp.path)
         }
+
+        let mut undone_ids = Vec::new();
+        for c in guard.iter_mut().skip(idx) {
+            if same_file(&c.path, &cp.path) && !c.undone {
+                c.undone = true;
+                undone_ids.push(c.id.clone());
+            }
+        }
+        Ok(RevertOutcome { path: cp.path, undone_ids })
     }
 }
 
@@ -232,5 +305,104 @@ mod tests {
         fs::write(&tmp, "new").unwrap();
         store.revert(&cp.id).unwrap();
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn undoing_an_earlier_change_also_undoes_later_ones_to_the_same_file() {
+        let tmp = std::env::temp_dir().join(format!("scout_cp_chain_{}.lua", std::process::id()));
+        fs::write(&tmp, "v0").unwrap();
+        let store = CheckpointStore::new();
+        let first = store.capture(&tmp, "edit_file").unwrap();
+        fs::write(&tmp, "v1").unwrap();
+        let second = store.capture(&tmp, "edit_file").unwrap();
+        fs::write(&tmp, "v2").unwrap();
+
+        let out = store.revert_with_later(&first.id).unwrap();
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "v0");
+        assert_eq!(out.undone_ids, vec![first.id.clone(), second.id.clone()]);
+        // Undoing the second card now must not bring the first edit back.
+        assert!(store.revert_with_later(&second.id).is_err());
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "v0");
+        assert!(store.list().iter().all(|c| c.undone));
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn undoing_the_newest_first_then_the_older_one_ends_at_the_start() {
+        let tmp = std::env::temp_dir().join(format!("scout_cp_order_{}.lua", std::process::id()));
+        fs::write(&tmp, "v0").unwrap();
+        let store = CheckpointStore::new();
+        let first = store.capture(&tmp, "edit_file").unwrap();
+        fs::write(&tmp, "v1").unwrap();
+        let second = store.capture(&tmp, "edit_file").unwrap();
+        fs::write(&tmp, "v2").unwrap();
+
+        assert_eq!(store.revert_with_later(&second.id).unwrap().undone_ids, vec![second.id.clone()]);
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "v1");
+        store.revert_with_later(&first.id).unwrap();
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "v0");
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn a_created_then_edited_file_stays_gone_after_undoing_the_create() {
+        let tmp = std::env::temp_dir().join(format!("scout_cp_created_{}.lua", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let store = CheckpointStore::new();
+        let create = store.capture(&tmp, "write_file").unwrap();
+        fs::write(&tmp, "new").unwrap();
+        let edit = store.capture(&tmp, "edit_file").unwrap();
+        fs::write(&tmp, "new, edited").unwrap();
+
+        store.revert_with_later(&create.id).unwrap();
+        assert!(!tmp.exists());
+        assert!(store.revert_with_later(&edit.id).is_err(), "the edit was undone with the create");
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn other_files_are_not_touched() {
+        let a = std::env::temp_dir().join(format!("scout_cp_a_{}.lua", std::process::id()));
+        let b = std::env::temp_dir().join(format!("scout_cp_b_{}.lua", std::process::id()));
+        fs::write(&a, "a0").unwrap();
+        fs::write(&b, "b0").unwrap();
+        let store = CheckpointStore::new();
+        let ca = store.capture(&a, "edit_file").unwrap();
+        fs::write(&a, "a1").unwrap();
+        let cb = store.capture(&b, "edit_file").unwrap();
+        fs::write(&b, "b1").unwrap();
+        assert_eq!(store.revert_with_later(&ca.id).unwrap().undone_ids, vec![ca.id.clone()]);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b1");
+        store.revert_with_later(&cb.id).unwrap();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b0");
+        let _ = fs::remove_file(&a);
+        let _ = fs::remove_file(&b);
+    }
+
+    #[test]
+    fn undoing_a_new_file_removes_the_folders_it_made_but_keeps_the_others() {
+        let root = std::env::temp_dir().join(format!("scout_cp_dirs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("resources")).unwrap();
+        let store = CheckpointStore::new();
+
+        // New file in two new folders: both go on undo, the folder that was there stays.
+        let new_file = root.join("resources").join("bcc").join("stables").join("config.lua");
+        let cp = store.capture(&new_file, "write_file").unwrap();
+        fs::create_dir_all(new_file.parent().unwrap()).unwrap();
+        fs::write(&new_file, "x").unwrap();
+        store.revert(&cp.id).unwrap();
+        assert!(!root.join("resources").join("bcc").exists());
+        assert!(root.join("resources").is_dir());
+
+        // A folder the user filled in the meantime is kept.
+        let cp = store.capture(&new_file, "write_file").unwrap();
+        fs::create_dir_all(new_file.parent().unwrap()).unwrap();
+        fs::write(&new_file, "x").unwrap();
+        fs::write(root.join("resources").join("bcc").join("notes.txt"), "mine").unwrap();
+        store.revert(&cp.id).unwrap();
+        assert!(!new_file.exists() && !new_file.parent().unwrap().exists());
+        assert!(root.join("resources").join("bcc").join("notes.txt").is_file());
+        let _ = fs::remove_dir_all(&root);
     }
 }

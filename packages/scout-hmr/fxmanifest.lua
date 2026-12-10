@@ -5,8 +5,8 @@ rdr3_warning 'I acknowledge that this is a prerelease build of RedM, and I am aw
 lua54 'yes'
 
 author 'BCC Scripts (Scout IDE · RedLookup Family)'
-description 'Zero-relog RedM HMR companion: auto-cleanup, character/session replay, topological reload, Lua hot-patch & telemetry'
-version '0.1.0'
+description 'Scout IDE Live Reload: restarts a saved script and the scripts that depend on it, cleans up tracked prompts/blips/entities, reports results to Scout IDE'
+version '0.2.0'
 
 client_scripts {
     'client/main.lua',

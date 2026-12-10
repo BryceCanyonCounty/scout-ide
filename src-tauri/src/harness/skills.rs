@@ -275,7 +275,7 @@ fn builtin_redm_skills() -> Vec<ScoutSkill> {
         },
         ScoutSkill {
             name: "redm-zero-relog-hmr".into(),
-            description: "Zero-relog RedM HMR engineering: complete onResourceStop entity/prompt/blip/NUI cleanup and scout-hmr config hot-patching.".into(),
+            description: "Zero-relog RedM HMR engineering: complete onResourceStop entity/prompt/blip/NUI cleanup so Live Reload restarts scripts cleanly, plus the scout-hmr:resourceRestarted hook.".into(),
             triggers: vec!["hmr".into(), "reload".into(), "onResourceStop".into(), "cleanup".into()],
             source: "builtin".into(),
             path: None,
@@ -284,7 +284,8 @@ fn builtin_redm_skills() -> Vec<ScoutSkill> {
 2. Register `AddEventHandler('onResourceStop', function(res) ... end)`:
    - Guard with `if res ~= GetCurrentResourceName() then return end`.
    - Call `SetNuiFocus(false, false)`, delete prompts (`UiPromptDelete`), remove blips (`RemoveBlip`), delete spawned entities (`DeleteEntity`), and clear ped tasks/cameras.
-3. Keep tunable values in `config.lua` with a global `Config = Config or {}` table so Scout IDE's Tier 3 hot-patcher can live-reload configs in <100ms without restarting the resource."#.into(),
+3. Keep tunable values in `config.lua` with a global `Config = Config or {}` table. Saving any file restarts the script through Live Reload, so all state must be rebuilt on start.
+4. Live Reload does not replay framework "character loaded" events. To set up again for players who are already in game, listen for `AddEventHandler('scout-hmr:resourceRestarted', function(name) if name == GetCurrentResourceName() then ... end end)` on the client and server."#.into(),
         },
     ]
 }

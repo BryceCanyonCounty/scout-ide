@@ -583,7 +583,7 @@ pub fn scaffold_redm_resource(
     write_part("fxmanifest.lua", &manifest)?;
 
     let config = format!(
-        "-- {name} Configuration (Tier 3 Hot-Patchable via Scout HMR!)\nConfig = {{\n    Debug = true,\n    PromptKey = 0x760A9C6F, -- [G] INPUT_INTERACT_OPTION1\n    BlipSprite = 'blip_saloon',\n    RewardAmount = 25,\n    Locations = {{\n        {{\n            name = 'Valentine Outpost',\n            coords = vector3(-365.4, 791.2, 116.1),\n            radius = 2.8,\n        }},\n    }},\n}}\n",
+        "-- {name} settings. Save this file and Live Reload restarts the script with the new values.\nConfig = {{\n    Debug = true,\n    PromptKey = 0x760A9C6F, -- [G] INPUT_INTERACT_OPTION1\n    BlipSprite = 'blip_saloon',\n    RewardAmount = 25,\n    Locations = {{\n        {{\n            name = 'Valentine Outpost',\n            coords = vector3(-365.4, 791.2, 116.1),\n            radius = 2.8,\n        }},\n    }},\n}}\n",
         name = clean_name
     );
     write_part("config.lua", &config)?;

@@ -83,6 +83,7 @@ import CommandPalette, { type IdeCommand, type QuickFileItem } from '@/component
 import UpdatePrompt from '@/components/layout/UpdatePrompt.vue';
 import ConfirmDialog from '@/components/layout/ConfirmDialog.vue';
 import { askUser } from '@/composables/useConfirm';
+import { attachToScout } from '@/composables/useScoutAttach';
 import { setBeforeAppUpdateInstall } from '@/composables/useAppUpdate';
 import { checkForAppUpdate, startAppUpdateChecks } from '@/composables/useAppUpdate';
 import ScoutAgentPanel from '@/components/agent/ScoutAgentPanel.vue';
@@ -497,7 +498,7 @@ async function patchFeatureOnDisk(
   if (payload.rawSnippet === payload.replacement) return true;
   if (!content.includes(payload.rawSnippet)) {
     if (!opts.quiet) {
-      showToast('Could not match that snippet on disk because the file changed externally.');
+      showToast('Could not update the file because its code changed after it was put on the map. Use Import from Open File to read it again.');
     }
     return false;
   }
@@ -511,7 +512,7 @@ async function patchFeatureOnDisk(
     }
     studioDiskRevision.value++;
   } catch (err) {
-    if (!opts.quiet) showToast(`Could not save changes to disk. ${friendlyError(err)}`);
+    if (!opts.quiet) showToast(`Could not save your changes. ${friendlyError(err)}`);
     return false;
   }
 
@@ -526,7 +527,7 @@ async function patchFeatureOnDisk(
 
   if (!opts.quiet) {
     const fileName = payload.filePath.split(/[\\/]/).pop() || payload.filePath;
-    showToast(`Saved ${fileName} (line ${payload.line})${autoHmrOnSave.value ? ' & reloaded.' : '.'}`);
+    showToast(`Saved ${fileName} (line ${payload.line}).${autoHmrOnSave.value ? ' Your changes reload in game when your server is connected.' : ''}`);
   }
   return true;
 }
@@ -617,9 +618,9 @@ async function handleSaveStudioDiskFile(payload: { path: string; content: string
       }
     }
     const name = payload.path.split(/[\\/]/).pop() || payload.path;
-    showToast(`Saved ${name}${autoHmrOnSave.value && lower.endsWith('.lua') ? ' & triggered Live Reload.' : '.'}`);
+    showToast(`Saved ${name}.${autoHmrOnSave.value && lower.endsWith('.lua') ? ' Your changes reload in game when your server is connected.' : ''}`);
   } catch (err) {
-    showToast(`Could not save file. ${friendlyError(err)}`);
+    showToast(`Could not save the file. ${friendlyError(err)}`);
   }
 }
 
@@ -1220,7 +1221,7 @@ async function openWorkspace(rootPath: string, opts?: { silent?: boolean }) {
     const frameworks = analysis.value.frameworks.map((f) => f.label).join(', ');
     if (kind === 'server') {
       showToast(
-        `Opened server "${label}" (${count} ${count === 1 ? 'resource' : 'resources'}${frameworks ? ` · ${frameworks}` : ''}).`
+        `Opened server "${label}" (${count} ${count === 1 ? 'resource' : 'resources'}${frameworks ? `, ${frameworks}` : ''}).`
       );
     } else if (kind === 'resource') {
       const parentSrv = analysis.value.parent_server_root;
@@ -1260,7 +1261,7 @@ function closeWorkspace() {
   if (!tabs.value.some((t) => t.id === activeTabId.value)) {
     activeTabId.value = tabs.value[0].id;
   }
-  showToast('Closed folder.');
+  showToast('Closed the folder.');
 }
 
 async function pickLinkedServerForScript() {
@@ -1566,7 +1567,7 @@ function openExplorerContextMenu(payload: { x: number; y: number; node: FileNode
       { label: 'New File…', action: () => startInlineCreate(node.path, 'file') },
       { label: 'New Folder…', action: () => startInlineCreate(node.path, 'folder') },
       { label: 'New Resource…', action: () => (wizardOpen.value = true) },
-      { label: 'Open Folder as Workspace', action: () => openWorkspace(node.path) },
+      { label: 'Open This Folder on Its Own', action: () => openWorkspace(node.path) },
       { separator: true }
     );
   } else {
@@ -1593,6 +1594,15 @@ function openExplorerContextMenu(payload: { x: number; y: number; node: FileNode
     items.push({ separator: true });
   }
   items.push(
+    {
+      label: node.is_dir ? 'Attach Folder to Scout' : 'Attach to Scout',
+      action: () => {
+        rightTab.value = 'agent';
+        rightDockOpen.value = true;
+        attachToScout({ path: node.path, isDir: node.is_dir, name: node.name });
+      },
+    },
+    { separator: true },
     { label: 'Rename', shortcut: 'F2', action: () => startInlineRename(node) },
     {
       label: 'Copy Path',
@@ -1719,6 +1729,29 @@ function openTabContextMenu(ev: MouseEvent, tab: OpenTab) {
     },
   ];
   ctxMenu.value = { open: true, x: ev.clientX, y: ev.clientY, items };
+}
+
+/** The Reload in Game button on a Scout reply: restart each changed script on the test server. */
+async function reloadScoutChangesInGame(paths: string[]) {
+  const linkedServer = workspaceKind.value === 'resource' ? effectiveServerRoot.value : null;
+  const reloaded = new Set<string>();
+  for (const path of paths) {
+    try {
+      const job = await backend.triggerHmrForFile(path, '', [], linkedServer);
+      if (!job) continue;
+      if (job.kind === 'rejected' || job.outcome === 'failed' || job.outcome === 'dropped') {
+        showToast(job.error || `Could not reload ${job.resource}.`, 'error');
+        return;
+      }
+      reloaded.add(job.resource);
+    } catch (err) {
+      showToast(`Could not reload the changes in game. ${friendlyError(err)}`, 'error');
+      return;
+    }
+  }
+  await pollHmrState();
+  if (reloaded.size) showToast(`Reloading ${[...reloaded].join(', ')} in game.`);
+  else showToast('None of these files belong to a script, so there is nothing to reload.');
 }
 
 async function handleAgentEditedFiles(paths: string[], quiet = false) {
@@ -1947,11 +1980,11 @@ async function loadAllServerMapFeatures() {
     markStudioClean();
     showToast(
       all.length
-        ? `Loaded ${all.length} blips & zones across ${targets.length} server ${targets.length === 1 ? 'script' : 'scripts'}.`
-        : 'No static vector3/PolyZone coordinates found across your server scripts.'
+        ? `Loaded ${all.length} ${all.length === 1 ? 'blip or zone' : 'blips and zones'} from ${targets.length} server ${targets.length === 1 ? 'script' : 'scripts'}.`
+        : 'No blips or zones with fixed coordinates were found in your server scripts.'
     );
   } catch (err) {
-    showToast(`Could not scan server scripts. ${friendlyError(err)}`);
+    showToast(`Could not read your server scripts. ${friendlyError(err)}`);
   }
 }
 
@@ -2199,7 +2232,7 @@ async function saveStudioResource(): Promise<boolean> {
       lastStudioSavePath.value = base;
       studioDiskRevision.value++;
       showToast(
-        `Saved ${patchedFiles.size} ${patchedFiles.size === 1 ? 'file' : 'files'} in ${resourceName.value}${autoHmrOnSave.value ? ' & reloaded in game.' : '.'}`
+        `Saved ${patchedFiles.size} ${patchedFiles.size === 1 ? 'file' : 'files'} in ${resourceName.value}.${autoHmrOnSave.value ? ' Your changes reload in game when your server is connected.' : ''}`
       );
       return true;
     }
@@ -2279,9 +2312,9 @@ async function saveStudioResource(): Promise<boolean> {
     }
     showToast(
       patchedFiles.size > 0
-        ? `Saved ${resourceName.value} (updated ${patchedFiles.size} source ${patchedFiles.size === 1 ? 'file' : 'files'})${autoHmrOnSave.value ? ' & reloaded.' : '.'}`
+        ? `Saved ${resourceName.value} (updated ${patchedFiles.size} of your own ${patchedFiles.size === 1 ? 'file' : 'files'}).${autoHmrOnSave.value ? ' Your changes reload in game when your server is connected.' : ''}`
         : resourceIsExisting.value
-          ? `Saved ${resourceName.value}${autoHmrOnSave.value ? ' & reloaded.' : '.'}`
+          ? `Saved ${resourceName.value}.${autoHmrOnSave.value ? ' Your changes reload in game when your server is connected.' : ''}`
           : firstSave
             ? `Created ${resourceName.value} with ${writes.length} files in your folder.`
             : `Saved ${resourceName.value}.`
@@ -2834,29 +2867,33 @@ async function saveTab(tab: OpenTab | null | undefined, opts: { quiet?: boolean 
     return false;
   }
 
-  if (autoHmrOnSave.value && tab.path.toLowerCase().endsWith('.lua')) {
+  // Live Reload: any file of a script except docs, SQL and Scout's own .scout/ files.
+  const savedPath = tab.path.replace(/\\/g, '/').toLowerCase();
+  const liveReloadFile =
+    !savedPath.includes('/.scout/') && !/\.(sql|md|txt)$/.test(savedPath);
+  if (autoHmrOnSave.value && liveReloadFile) {
     try {
-      const job = await backend.triggerHmrForFile(tab.path, text, []);
-      if (job && job.kind === 'rejected') {
-        if (!opts.quiet) showToast(`Saved ${tab.name}. Live Reload skipped it: ${job.error ?? 'the resource name is not valid'}`);
-        return true;
-      }
+      // A single-script folder linked to a test server: the server is told where the script is.
+      const linkedServer = workspaceKind.value === 'resource' ? effectiveServerRoot.value : null;
+      const job = await backend.triggerHmrForFile(tab.path, text, [], linkedServer);
       if (job) {
-        if (!opts.quiet) {
-          const connected = hmrStatus.value?.companion_connected || hmrStatus.value?.fxserver_running;
+        if (job.kind === 'rejected' || job.outcome === 'failed' || job.outcome === 'dropped') {
+          const reason = job.error || `Could not reload ${job.resource}.`;
+          showToast(`${reason} Your file is saved.`, 'error');
+        } else if (!opts.quiet) {
           showToast(
-            !connected
-              ? `Saved ${tab.name}. It will reload in game when your server connects.`
-              : job.kind === 'hot_patch'
-                ? `Saved. ${job.file} updated in game.`
-                : `Saved. ${job.resource} reloaded in game.`
+            job.outcome === 'queued'
+              ? `Saved. ${job.resource} reloads when your server connects.`
+              : `Saved. ${job.resource} is reloading in game.`
           );
         }
         await pollHmrState();
         return true;
       }
-    } catch {
+    } catch (err) {
       // The file is saved; Live Reload not reaching the server is not a save failure.
+      showToast(`Could not reload ${tab.name} in game. ${friendlyError(err)} Your file is saved.`, 'error');
+      return true;
     }
   }
   if (!opts.quiet) showToast(`Saved ${tab.name}.`);
@@ -2897,9 +2934,15 @@ async function runSimulator() {
 
 // Which page of Git & Release is showing. Lives here so Settings can deep-link straight to "Connect GitHub".
 const gitView = ref<GitView>('git');
-function openGitSetup() {
-  gitView.value = 'setup';
+function openGitSetup(view: GitView = 'setup') {
+  gitView.value = view === 'scripts' ? 'scripts' : 'setup';
   openGitReleaseTab();
+}
+
+// "Set Up Its Own Repository" on the Ship screen: open that script as its own workspace, on GitHub setup.
+async function openScriptAsGitWorkspace(path: string) {
+  await openWorkspace(path);
+  if (workspaceRoot.value === path) openGitSetup('setup');
 }
 
 function openGitReleaseTab() {
@@ -3120,9 +3163,24 @@ async function restartResourceFromGraph(resourceName: string) {
   }
 }
 
+// The last Live Reload line already looked at, so each reload problem pops up once.
+let lastSeenHmrLine = '';
 async function pollHmrState() {
   const [st, logs] = await Promise.all([backend.getHmrStatus(), backend.getHmrLogs()]);
   hmrStatus.value = st;
+  const key = (l: HmrLogLine) => `${l.timestamp}|${l.source}|${l.message}`;
+  if (lastSeenHmrLine) {
+    let i = logs.length - 1;
+    while (i >= 0 && key(logs[i]) !== lastSeenHmrLine) i--;
+    // A reload that went wrong after the "Saved" toast (a broken file, a script that would not
+    // start) gets its own error toast, so it is not missed in the console.
+    const fresh = i >= 0 ? logs.slice(i + 1) : [];
+    const problem = fresh.find(
+      (l) => l.level === 'error' && l.source !== 'fxserver' && /^(Reloaded|Could not)\b/.test(l.message)
+    );
+    if (problem) showToast(problem.message, 'error');
+  }
+  if (logs.length) lastSeenHmrLine = key(logs[logs.length - 1]);
   hmrLogs.value = logs;
 }
 
@@ -3150,7 +3208,7 @@ async function installScoutHmr() {
 async function toggleFxServer() {
   const serverRoot = effectiveServerRoot.value;
   if (workspaceKind.value === 'resource' && !serverRoot) {
-    showToast('Link a test server first (in the folder menu) to start FXServer for this script.');
+    showToast('Link a test server first (in the folder menu) to start the server for this script.');
     wsMenuOpen.value = true;
     return;
   }
@@ -3182,7 +3240,7 @@ async function launchRedmClient() {
   bottomTab.value = 'hmr';
   try {
     await backend.launchRedm();
-    showToast('Launched RedM — press F8 and run: connect 127.0.0.1:30120');
+    showToast('Launched RedM. To join your server, press F8 and run: connect 127.0.0.1:30120');
     await pollHmrState();
   } catch (err) {
     showToast(`Could not launch RedM. ${friendlyError(err)}`);
@@ -3710,6 +3768,16 @@ function closeWsMenu(returnFocus = true) {
   if (returnFocus) wsTriggerRef.value?.focus();
 }
 
+/** After a row is removed from the folder menu, keep the keyboard inside the menu. */
+function refocusWsMenu() {
+  nextTick(() => {
+    const menu = wsMenuRef.value;
+    if (menu && !menu.contains(document.activeElement)) {
+      menu.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    }
+  });
+}
+
 function onWsMenuKeydown(ev: KeyboardEvent) {
   if (!wsMenuOpen.value) return;
   if (ev.key === 'Escape') {
@@ -3987,7 +4055,7 @@ onBeforeUnmount(() => {
             ref="wsTriggerRef"
             class="ws-switch"
             :class="{ open: wsMenuOpen }"
-            :title="workspaceRoot ? `${workspaceRoot} — Switch folder` : 'Open a server or script folder'"
+            :title="workspaceRoot ? `Switch folder. Open now: ${workspaceRoot}` : 'Open a server or script folder'"
             aria-haspopup="menu"
             :aria-expanded="wsMenuOpen"
             @click="toggleWsMenu"
@@ -4004,7 +4072,7 @@ onBeforeUnmount(() => {
             <ChevronDown :size="12" class="ws-chev" />
           </button>
           <Transition name="pop">
-            <div v-if="wsMenuOpen" ref="wsMenuRef" class="ws-menu" role="menu" aria-label="Workspace">
+            <div v-if="wsMenuOpen" ref="wsMenuRef" class="ws-menu" role="menu" aria-label="Folder">
               <button class="ws-item primary" role="menuitem" @click="closeWsMenu(); pickWorkspace()">
                 <FolderOpen :size="14" />
                 <span>Open Folder…</span>
@@ -4053,15 +4121,17 @@ onBeforeUnmount(() => {
                   </div>
                   <button
                     class="ws-act-btn"
+                    role="menuitem"
                     title="Unlink test server"
-                    @click.stop="unlinkServerForResource(workspaceRoot!)"
+                    aria-label="Unlink test server"
+                    @click.stop="unlinkServerForResource(workspaceRoot!); refocusWsMenu()"
                   >
                     <Unlink :size="12" />
                   </button>
                 </div>
                 <template v-else>
                   <div v-if="allAvailableServers.length" class="ws-sub-hint">
-                    Pick a server to run FXServer &amp; Live Reload for this script:
+                    Pick the server to test this script on. Start Server and Live Reload use it.
                   </div>
                   <button
                     v-for="srv in allAvailableServers"
@@ -4069,7 +4139,7 @@ onBeforeUnmount(() => {
                     class="ws-item"
                     role="menuitem"
                     :title="srv.path"
-                    @click="linkServerForResource(workspaceRoot!, srv.path); showToast(`Linked ${srv.label}`)"
+                    @click="linkServerForResource(workspaceRoot!, srv.path); showToast(`Linked ${srv.label} as the test server.`); refocusWsMenu()"
                   >
                     <Link2 :size="13" />
                     <div class="ws-item-main">
@@ -4091,8 +4161,9 @@ onBeforeUnmount(() => {
                   <button
                     v-if="hasUnpinnedRecent"
                     class="ws-clear-btn"
-                    title="Clear unpinned recent folders"
-                    @click.stop="clearUnpinnedRecent"
+                    role="menuitem"
+                    title="Clear recent folders that are not pinned"
+                    @click.stop="clearUnpinnedRecent(); refocusWsMenu()"
                   >
                     Clear
                   </button>
@@ -4125,7 +4196,9 @@ onBeforeUnmount(() => {
                     <button
                       class="ws-act-btn"
                       :class="{ pinned: item.pinned }"
+                      role="menuitem"
                       :title="item.pinned ? 'Unpin' : 'Pin to top'"
+                      :aria-label="item.pinned ? `Unpin ${item.name}` : `Pin ${item.name} to the top`"
                       @click.stop="togglePinWorkspace(item.path)"
                     >
                       <PinOff v-if="item.pinned" :size="12" />
@@ -4133,8 +4206,10 @@ onBeforeUnmount(() => {
                     </button>
                     <button
                       class="ws-act-btn"
+                      role="menuitem"
                       title="Remove from Recent"
-                      @click.stop="removeRecentWorkspace(item.path)"
+                      :aria-label="`Remove ${item.name} from Recent`"
+                      @click.stop="removeRecentWorkspace(item.path); refocusWsMenu()"
                     >
                       <X :size="12" />
                     </button>
@@ -4578,6 +4653,7 @@ onBeforeUnmount(() => {
                         type="button"
                         class="proj-res-main"
                         :title="r.path"
+                        :aria-expanded="expandedResourcePaths.has(r.path)"
                         @click="toggleResourceExpanded(r.path)"
                       >
                         <ChevronDown v-if="expandedResourcePaths.has(r.path)" :size="12" />
@@ -4588,7 +4664,7 @@ onBeforeUnmount(() => {
                       <button
                         type="button"
                         class="proj-vis-btn"
-                        :title="`Open ${r.name} in Visual Studio`"
+                        :title="`Open ${r.name} in Resource Studio`"
                         @click.stop="openResourceInStudio(r, 'visual')"
                       >
                         <Eye :size="11" /> Visual
@@ -4614,6 +4690,7 @@ onBeforeUnmount(() => {
                     v-if="systemServerResources.length"
                     type="button"
                     class="proj-sys-toggle"
+                    :aria-expanded="showSystemResources"
                     @click="showSystemResources = !showSystemResources"
                   >
                     <ChevronDown v-if="showSystemResources" :size="11" />
@@ -4631,6 +4708,7 @@ onBeforeUnmount(() => {
                           type="button"
                           class="proj-res-main"
                           :title="r.path"
+                          :aria-expanded="expandedResourcePaths.has(r.path)"
                           @click="toggleResourceExpanded(r.path)"
                         >
                           <ChevronDown v-if="expandedResourcePaths.has(r.path)" :size="12" />
@@ -4641,6 +4719,8 @@ onBeforeUnmount(() => {
                         <button
                           type="button"
                           class="proj-vis-btn"
+                          :title="`Open ${r.name} in Resource Studio`"
+                          :aria-label="`Open ${r.name} in Resource Studio`"
                           @click.stop="openResourceInStudio(r, 'visual')"
                         >
                           <Eye :size="11" />
@@ -5021,7 +5101,7 @@ onBeforeUnmount(() => {
           <div v-if="activeTab?.kind === 'code'" class="breadcrumb-bar">
             <div class="crumb-trail">
               <template v-for="(seg, sidx) in activeBreadcrumbs" :key="sidx">
-                <ChevronRight v-if="sidx > 0" :size="11" class="crumb-sep" />
+                <ChevronRight v-if="sidx > 0" :size="11" class="crumb-sep path-sep" />
                 <span class="crumb-seg" :class="{ current: sidx === activeBreadcrumbs.length - 1 }">{{ seg }}</span>
               </template>
               <span class="crumb-ctx" :class="`ctx-${activeTab.context}`">{{ ctxTitle(activeTab.context) }}</span>
@@ -5117,22 +5197,22 @@ onBeforeUnmount(() => {
                 <span class="crumb-count">{{ activeLuaSpatialCount }}</span>
               </button>
               <div v-if="activeFileResource" class="medium-seg" role="group" aria-label="View mode">
-                <button type="button" class="active" title="Editing raw code">
-                  <Code2 :size="11" /> Code
+                <button type="button" class="active" aria-pressed="true" title="You are editing this file as code">
+                  <Code2 :size="11" /> <span>Code</span>
                 </button>
                 <button
                   type="button"
                   :title="`View ${activeFileResource.name} visually alongside this file`"
                   @click="openActiveFileInStudio('split')"
                 >
-                  <Columns2 :size="11" /> Split
+                  <Columns2 :size="11" /> <span>Split</span>
                 </button>
                 <button
                   type="button"
                   :title="`Switch to visual view for ${activeFileResource.name}`"
                   @click="openActiveFileInStudio('visual')"
                 >
-                  <Eye :size="11" /> Visual
+                  <Eye :size="11" /> <span>Visual</span>
                 </button>
               </div>
               <button
@@ -5446,6 +5526,7 @@ onBeforeUnmount(() => {
             :resources="analysis?.resources ?? []"
             @open-file="openFileByPath"
             @pulled="handleGitPulled"
+            @open-workspace="openScriptAsGitWorkspace"
             @toast="showToast"
           />
 
@@ -5617,7 +5698,7 @@ onBeforeUnmount(() => {
                 v-if="workspaceKind === 'resource'"
                 class="ws-link-pill"
                 :class="{ unlinked: !effectiveServerRoot }"
-                :title="effectiveServerRoot || 'Pick a test server folder in the workspace menu'"
+                :title="effectiveServerRoot || 'Pick a test server folder in the folder menu'"
                 @click.stop="wsMenuOpen = true"
               >
                 <Link2 :size="11" />
@@ -5787,6 +5868,8 @@ onBeforeUnmount(() => {
           @files-edited="handleAgentEditedFiles"
           @open-settings="openSettingsTab"
           @consume-pending="pendingAgentPrompt = null"
+          :live-reload-ready="!!hmrStatus?.companion_connected"
+          @reload-in-game="reloadScoutChangesInGame"
           @toast="showToast"
         />
         </div>
@@ -5813,7 +5896,7 @@ onBeforeUnmount(() => {
             type="button"
             class="status-btn"
             :class="{ ok: hmrStatus?.fxserver_running }"
-            :title="hmrStatus?.fxserver_running ? 'Stop local FXServer' : 'Start local FXServer'"
+            :title="hmrStatus?.fxserver_running ? 'Stop the server on this PC' : 'Start the server on this PC'"
             @click="toggleFxServer(); bottomPanelOpen = true; bottomTab = 'hmr'"
           >
             <span class="status-dot" :class="{ on: hmrStatus?.fxserver_running }"></span>
@@ -5830,15 +5913,26 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="status-btn"
-            title="Toggle Server Console logs"
+            title="Show or hide the Server Console"
             @click="bottomPanelOpen = bottomTab === 'hmr' ? !bottomPanelOpen : true; bottomTab = 'hmr'"
           >
             <Terminal :size="11" /> Console
           </button>
         </template>
+        <!-- The server runs an old copy of Live Reload (no or wrong token): one click updates it. -->
+        <button
+          v-if="hmrStatus?.companion_needs_update"
+          type="button"
+          class="status-btn"
+          title="Your server's copy of Live Reload is out of date, so saves cannot reload in game. Click to update it, then restart your server."
+          @click="installScoutHmr"
+        >
+          <span class="status-dot"></span>
+          Update Live Reload
+        </button>
         <!-- Shown once the Live Reload helper is on the server: before that there is nothing to connect to. -->
         <span
-          v-if="hmrStatus && hmrInstalled"
+          v-else-if="hmrStatus && hmrInstalled"
           class="muted"
           :title="`Live Reload is listening on port ${hmrStatus.bridge_port}`"
         >
@@ -7031,6 +7125,11 @@ onBeforeUnmount(() => {
   flex-direction: column;
 }
 .breadcrumb-bar {
+  /* Its own layer above the code: the bar's entry animation leaves a transform, and without this
+     the code area (also transformed, later in the page) paints over the outline menu. */
+  position: relative;
+  z-index: 20;
+  container: crumbbar / inline-size;
   height: 28px;
   flex-shrink: 0;
   display: flex;
@@ -7050,7 +7149,9 @@ onBeforeUnmount(() => {
   min-width: 0;
   white-space: nowrap;
 }
-.crumb-trail { flex: 1 1 auto; overflow: hidden; }
+/* Every part of the trail can shrink (with "…"), so nothing is cut off and the outline menu,
+   which hangs below the bar, is not clipped. */
+.crumb-trail { flex: 1 1 auto; }
 .crumb-actions { flex-shrink: 0; }
 .crumb-sep { color: var(--faint); flex-shrink: 0; }
 .crumb-seg {
@@ -7058,9 +7159,25 @@ onBeforeUnmount(() => {
   font-family: var(--mono);
   font-size: 11px;
   white-space: nowrap;
+  min-width: 0;
+  flex: 0 4 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.crumb-seg.current { color: var(--text); font-weight: 500; }
+.crumb-seg.current { color: var(--text); font-weight: 500; flex: 0 0 auto; max-width: 45%; min-width: 5ch; }
+/* A narrow editor (both side panels open on a small screen): the action buttons keep their icons
+   and tooltips, and the trail drops the folder path before the file name. */
+@container crumbbar (max-width: 760px) {
+  .crumb-ctx { display: none; }
+  .crumb-actions .crumb-pill > span:not(.crumb-count),
+  .crumb-actions .medium-seg button > span { display: none; }
+}
+@container crumbbar (max-width: 480px) {
+  .crumb-trail > .crumb-seg:not(.current),
+  .crumb-trail > .path-sep { display: none; }
+}
 .crumb-ctx {
+  flex-shrink: 0;
   margin-left: 4px;
   font-family: var(--mono);
   font-size: 9.5px;
@@ -7072,6 +7189,8 @@ onBeforeUnmount(() => {
   position: relative;
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  flex: 0 3 auto;
 }
 .outline-trigger {
   display: inline-flex;
@@ -7085,7 +7204,12 @@ onBeforeUnmount(() => {
   font-size: 11px;
   cursor: pointer;
   max-width: 240px;
+  min-width: 44px;
+  overflow: hidden;
 }
+.outline-trigger > svg,
+.outline-trigger .outline-count { flex-shrink: 0; }
+.outline-trigger .sym-kind { flex-shrink: 0; }
 .outline-trigger:hover,
 .outline-trigger.active {
   background: var(--subtle);
@@ -7093,6 +7217,7 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 .outline-label {
+  min-width: 3ch;
   font-family: var(--mono);
   overflow: hidden;
   text-overflow: ellipsis;

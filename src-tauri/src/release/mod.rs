@@ -226,6 +226,113 @@ pub struct GitSetupInfo {
     pub has_upstream: bool,
     pub ahead: u32,
     pub behind: u32,
+    /// Parsed from `origin`. Empty when there is no `origin` or its address has no owner/repo.
+    pub remote_host: String,
+    pub remote_owner: String,
+    pub remote_repo: String,
+    /// `origin` names a real repository (host, owner and repo all present).
+    pub remote_usable: bool,
+    /// `origin` belongs to someone else (a known framework/Cfx org, or none of the recent commits are the user's).
+    pub remote_looks_foreign: bool,
+    /// How many of the last 200 commits on HEAD were authored with the configured `user.email`.
+    pub own_commit_count: u32,
+    /// The open folder is the top of its repository (not a subfolder of someone else's).
+    pub workspace_is_repo_root: bool,
+    /// Top folder of the repository that holds the open folder's PARENT, if any (the server repo around a script).
+    pub enclosing_repo: String,
+    /// That enclosing repository already ignores the open folder.
+    pub enclosing_repo_ignores: bool,
+    /// "owner/repo" of a remote named `upstream`, kept after "Make It Your Own".
+    pub kept_upstream: String,
+}
+
+/// Owners whose repositories people clone as a starting point but can never push to.
+const KNOWN_UPSTREAM_OWNERS: &[&str] = &[
+    "citizenfx",
+    "vorpcore",
+    "featherframework",
+    "rexshack-redm",
+    "qbcore-framework",
+    "overextended",
+];
+
+const FOREIGN_LOG_DEPTH: &str = "200";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteParts {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+}
+
+/// Splits a Git remote address into host / owner / repo. Handles `https://`, `http://`, `ssh://`,
+/// `git://`, scp-style `git@host:owner/repo`, user/password and port parts, GitHub Enterprise hosts,
+/// nested groups (owner = everything before the last segment) and a missing `.git`.
+/// Local paths (`C:\…`, `/srv/…`, `file://…`) return `None`.
+pub fn parse_remote_url(raw: &str) -> Option<RemoteParts> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let (authority, path) = if let Some(idx) = url.find("://") {
+        let scheme = url[..idx].to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git") {
+            return None;
+        }
+        let rest = &url[idx + 3..];
+        match rest.find('/') {
+            Some(slash) => (&rest[..slash], &rest[slash + 1..]),
+            None => (rest, ""),
+        }
+    } else {
+        // scp-like `[user@]host:path`. A single letter before ':' is a Windows drive, and a slash
+        // before the colon means a local path.
+        let colon = url.find(':')?;
+        let host_part = &url[..colon];
+        if host_part.contains('/') || host_part.contains('\\') {
+            return None;
+        }
+        if host_part.len() == 1 && host_part.chars().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        (host_part, &url[colon + 1..])
+    };
+    // Drop `user[:password]@` and `:port`.
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.len() < 2 {
+        return Some(RemoteParts { host, ..Default::default() });
+    }
+    let last = segments[segments.len() - 1];
+    let repo = last.strip_suffix(".git").unwrap_or(last).to_string();
+    let owner = segments[..segments.len() - 1].join("/");
+    if repo.is_empty() {
+        return Some(RemoteParts { host, ..Default::default() });
+    }
+    Some(RemoteParts { host, owner, repo })
+}
+
+fn is_known_upstream_owner(owner: &str) -> bool {
+    let first = owner.split('/').next().unwrap_or("").to_ascii_lowercase();
+    KNOWN_UPSTREAM_OWNERS.contains(&first.as_str())
+}
+
+/// "owner/repo" of a remote, or an empty string.
+fn remote_short(cwd: &Path, name: &str) -> String {
+    let url = git_out(cwd, &["remote", "get-url", name]);
+    match parse_remote_url(&url) {
+        Some(p) if !p.owner.is_empty() => format!("{}/{}", p.owner, p.repo),
+        _ => String::new(),
+    }
 }
 
 /// Trimmed stdout of a git command, or an empty string when it fails.
@@ -287,18 +394,291 @@ pub fn git_setup_info(workspace_root: &Path) -> Result<GitSetupInfo> {
     // `symbolic-ref` also works before the first commit, when `rev-parse HEAD` cannot.
     info.branch = git_out(workspace_root, &["symbolic-ref", "--short", "HEAD"]);
     info.remote_url = git_out(workspace_root, &["remote", "get-url", "origin"]);
+    info.workspace_is_repo_root = git_out(workspace_root, &["rev-parse", "--show-prefix"]).is_empty();
+    info.kept_upstream = remote_short(workspace_root, "upstream");
 
-    let counts = git_out(
+    // Only a branch that tracks `origin` counts as synced: after "Make It Your Own" the branch still
+    // tracks their repository (now `upstream`), which Scout never pushes to.
+    let tracking = git_out(
         workspace_root,
-        &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
     );
-    let mut parts = counts.split_whitespace();
-    if let (Some(behind), Some(ahead)) = (parts.next(), parts.next()) {
-        info.has_upstream = true;
-        info.behind = behind.parse().unwrap_or(0);
-        info.ahead = ahead.parse().unwrap_or(0);
+    if tracking.starts_with("origin/") {
+        let counts = git_out(
+            workspace_root,
+            &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
+        );
+        let mut parts = counts.split_whitespace();
+        if let (Some(behind), Some(ahead)) = (parts.next(), parts.next()) {
+            info.has_upstream = true;
+            info.behind = behind.parse().unwrap_or(0);
+            info.ahead = ahead.parse().unwrap_or(0);
+        }
+    }
+
+    if info.has_commits {
+        let emails = git_out(
+            workspace_root,
+            &["log", "-n", FOREIGN_LOG_DEPTH, "--format=%ae", "HEAD"],
+        );
+        let mine = info.user_email.trim().to_ascii_lowercase();
+        if !mine.is_empty() {
+            info.own_commit_count = emails
+                .lines()
+                .filter(|l| l.trim().to_ascii_lowercase() == mine)
+                .count() as u32;
+        }
+    }
+
+    if let Some(parts) = parse_remote_url(&info.remote_url) {
+        info.remote_usable = !parts.owner.is_empty() && !parts.repo.is_empty();
+        let known = is_known_upstream_owner(&parts.owner);
+        // With no email configured there is nothing to compare against, so only the owner rule applies.
+        let none_mine = info.has_commits && !info.user_email.trim().is_empty() && info.own_commit_count == 0;
+        // After "Make It Your Own" the copied project is kept as `upstream` and `origin` is the
+        // user's own repository: no commits of theirs yet does not make it someone else's.
+        let made_own = !info.kept_upstream.is_empty()
+            && !info.kept_upstream.eq_ignore_ascii_case(&format!("{}/{}", parts.owner, parts.repo));
+        info.remote_looks_foreign = known || (none_mine && !made_own);
+        info.remote_host = parts.host;
+        info.remote_owner = parts.owner;
+        info.remote_repo = parts.repo;
+    }
+
+    if let Some(parent) = workspace_root.parent().filter(|p| p.is_dir()) {
+        if git_out(parent, &["rev-parse", "--is-inside-work-tree"]) == "true" {
+            info.enclosing_repo = git_out(parent, &["rev-parse", "--show-toplevel"]);
+            if let Some(name) = workspace_root.file_name().and_then(|n| n.to_str()) {
+                info.enclosing_repo_ignores = parent_ignores(parent, name);
+            }
+        }
     }
     Ok(info)
+}
+
+/// Whether the repository around `parent` ignores its child folder `name`.
+fn parent_ignores(parent: &Path, name: &str) -> bool {
+    let child = format!("{}/", name);
+    matches!(
+        run_git(parent, &["check-ignore", "-q", "--no-index", "--", &child]),
+        Ok((true, _, _))
+    )
+}
+
+/// Sets `origin` aside as `upstream` (or `upstream-2`, … when that name is taken) so the folder can be
+/// connected to the user's own repository. Their history and their address stay, so updates can still
+/// be pulled from them. Nothing is deleted. Returns the name the old `origin` now has.
+pub fn git_make_own(workspace_root: &Path) -> Result<String> {
+    if !workspace_root.is_dir() {
+        return Err(anyhow!("Could not find this folder."));
+    }
+    if git_out(workspace_root, &["rev-parse", "--is-inside-work-tree"]) != "true" {
+        return Err(anyhow!("Could not make this your own: Git isn't tracking this folder yet."));
+    }
+    let remotes: Vec<String> = git_out(workspace_root, &["remote"])
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+    if !remotes.iter().any(|r| r == "origin") {
+        return Err(anyhow!(
+            "Could not make this your own: it isn't connected to anyone else's repository."
+        ));
+    }
+    let new_name = std::iter::once("upstream".to_string())
+        .chain((2..100).map(|n| format!("upstream-{}", n)))
+        .find(|candidate| !remotes.iter().any(|r| r == candidate))
+        .ok_or_else(|| anyhow!("Could not make this your own: too many saved repositories."))?;
+    let (ok, _, err) = run_git(workspace_root, &["remote", "rename", "origin", &new_name])?;
+    if !ok {
+        return Err(anyhow!("Could not set their repository aside: {}", err.trim()));
+    }
+    Ok(new_name)
+}
+
+/// Escapes a path for a `.gitignore` line: `[`, `]`, `*`, `?`, `!`, `#` and `\` are pattern syntax.
+fn escape_gitignore(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 8);
+    for c in path.chars() {
+        if matches!(c, '[' | ']' | '*' | '?' | '!' | '#' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Adds one line to the `.gitignore` of the repository around `folder`'s parent so that repository
+/// stops tracking `folder` (which has, or is about to get, its own history). Only appends; never
+/// removes anything. Returns a sentence for the user.
+pub fn git_ignore_in_parent_repo(folder: &Path) -> Result<String> {
+    let name = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("Could not read the folder name."))?;
+    let parent = folder
+        .parent()
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| anyhow!("Could not find the folder around {}.", name))?;
+    if git_out(parent, &["rev-parse", "--is-inside-work-tree"]) != "true" {
+        return Err(anyhow!("Could not find a repository around {}.", name));
+    }
+    if parent_ignores(parent, name) {
+        return Ok(format!("Your server's repository already leaves {} out.", name));
+    }
+    let prefix = git_out(parent, &["rev-parse", "--show-prefix"]);
+    let cdup = git_out(parent, &["rev-parse", "--show-cdup"]);
+    let entry = format!("/{}/", escape_gitignore(&format!("{}{}", prefix, name)));
+    let gitignore = parent.join(&cdup).join(".gitignore");
+
+    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim_end() == entry) {
+        let newline = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut text = existing.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push_str(newline);
+        }
+        text.push_str(&entry);
+        text.push_str(newline);
+        fs::write(&gitignore, text)
+            .with_context(|| format!("Could not update {}", gitignore.display()))?;
+    }
+    let already_tracked = !git_out(parent, &["ls-files", "--", name]).is_empty();
+    Ok(if already_tracked {
+        format!(
+            "Your server's repository now leaves {} out. Files it saved before stay in its history.",
+            name
+        )
+    } else {
+        format!("Your server's repository now leaves {} out.", name)
+    })
+}
+
+/// One script (resource) inside the open folder, and whether it already has its own repository.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScriptRepoInfo {
+    pub name: String,
+    pub path: String,
+    /// Relative to the open folder with forward slashes; empty for the open folder itself.
+    pub rel_path: String,
+    pub is_workspace_root: bool,
+    pub has_own_repo: bool,
+    pub remote_owner: String,
+    pub remote_repo: String,
+    /// The open folder's repository still tracks this script even though it has its own history.
+    pub parent_tracks: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScriptRepoList {
+    pub workspace_is_repo: bool,
+    pub scripts: Vec<ScriptRepoInfo>,
+}
+
+const SCRIPT_SCAN_DEPTH: usize = 6;
+
+fn is_script_dir(dir: &Path) -> bool {
+    dir.join("fxmanifest.lua").is_file() || dir.join("__resource.lua").is_file()
+}
+
+fn skip_scan_dir(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.') || matches!(lower.as_str(), "node_modules" | "stream" | "cache")
+}
+
+/// Script folders under `root` (folders with `fxmanifest.lua` or `__resource.lua`), down to
+/// `SCRIPT_SCAN_DEPTH` levels. `[category]` folders are walked through but never listed. A script's
+/// own subfolders are not searched; the root itself is listed when it is a script too.
+fn find_script_dirs(root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > SCRIPT_SCAN_DEPTH {
+            return;
+        }
+        let Ok(read) = fs::read_dir(dir) else { return };
+        let mut children: Vec<PathBuf> = read
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter(|e| !skip_scan_dir(&e.file_name().to_string_lossy()))
+            .map(|e| e.path())
+            .collect();
+        children.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+        for child in children {
+            if is_script_dir(&child) {
+                out.push(child);
+            } else {
+                walk(&child, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if is_script_dir(root) {
+        out.push(root.to_path_buf());
+    }
+    walk(root, 1, &mut out);
+    out
+}
+
+pub fn git_list_scripts(workspace_root: &Path) -> Result<ScriptRepoList> {
+    if !workspace_root.is_dir() {
+        return Err(anyhow!("Could not find this folder."));
+    }
+    let workspace_is_repo =
+        git_out(workspace_root, &["rev-parse", "--is-inside-work-tree"]) == "true";
+    let mut list = ScriptRepoList { workspace_is_repo, scripts: Vec::new() };
+    let mut own_repo_rels: Vec<String> = Vec::new();
+
+    for dir in find_script_dirs(workspace_root) {
+        let is_root = dir == workspace_root;
+        let rel_path = dir
+            .strip_prefix(workspace_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut item = ScriptRepoInfo {
+            name,
+            path: dir.to_string_lossy().to_string(),
+            rel_path: rel_path.clone(),
+            is_workspace_root: is_root,
+            ..Default::default()
+        };
+        if !is_root && dir.join(".git").exists() {
+            item.has_own_repo = true;
+            // `--git-dir` stops Git from walking up into the server's repository when this one is broken.
+            let url = git_out(&dir, &["--git-dir", ".git", "remote", "get-url", "origin"]);
+            if let Some(parts) = parse_remote_url(&url) {
+                item.remote_owner = parts.owner;
+                item.remote_repo = parts.repo;
+            }
+            own_repo_rels.push(rel_path);
+        }
+        list.scripts.push(item);
+    }
+
+    if workspace_is_repo && !own_repo_rels.is_empty() {
+        // One call for all of them: prints the ones that are ignored.
+        let mut args: Vec<String> = vec![
+            "-c".into(),
+            "core.quotePath=false".into(),
+            "check-ignore".into(),
+            "--no-index".into(),
+            "--".into(),
+        ];
+        args.extend(own_repo_rels.iter().map(|r| format!("{}/", r)));
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let ignored: Vec<String> = match run_git(workspace_root, &arg_refs) {
+            Ok((_, out, _)) => out
+                .lines()
+                .map(|l| l.trim().trim_end_matches('/').to_string())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        for item in list.scripts.iter_mut().filter(|s| s.has_own_repo) {
+            item.parent_tracks = !ignored.iter().any(|i| i == &item.rel_path);
+        }
+    }
+    Ok(list)
 }
 
 pub fn git_init(workspace_root: &Path) -> Result<String> {
@@ -998,5 +1378,239 @@ mod tests {
 
         let expected: BTreeSet<String> = SHIPPED.iter().map(|rel| format!("my_resource/{}", rel)).collect();
         assert_eq!(entries, expected);
+    }
+
+    // ---------- "Make it your own" / one repository per script ----------
+
+    fn parts(host: &str, owner: &str, repo: &str) -> Option<RemoteParts> {
+        Some(RemoteParts { host: host.into(), owner: owner.into(), repo: repo.into() })
+    }
+
+    #[test]
+    fn remote_urls_parse_into_host_owner_and_repo() {
+        let cfx = parts("github.com", "citizenfx", "cfx-server-data");
+        assert_eq!(parse_remote_url("https://github.com/citizenfx/cfx-server-data.git"), cfx);
+        assert_eq!(parse_remote_url("https://github.com/citizenfx/cfx-server-data"), cfx);
+        assert_eq!(parse_remote_url("https://github.com/citizenfx/cfx-server-data/"), cfx);
+        assert_eq!(parse_remote_url("  https://GitHub.com/citizenfx/cfx-server-data.git\n"), cfx);
+        assert_eq!(parse_remote_url("http://github.com/citizenfx/cfx-server-data"), cfx);
+        assert_eq!(parse_remote_url("https://user:tok@github.com/citizenfx/cfx-server-data.git"), cfx);
+        assert_eq!(parse_remote_url("git@github.com:citizenfx/cfx-server-data.git"), cfx);
+        assert_eq!(parse_remote_url("git@github.com:citizenfx/cfx-server-data"), cfx);
+        assert_eq!(parse_remote_url("ssh://git@github.com/citizenfx/cfx-server-data.git"), cfx);
+        assert_eq!(parse_remote_url("ssh://git@github.com:22/citizenfx/cfx-server-data"), cfx);
+        assert_eq!(parse_remote_url("git://github.com/citizenfx/cfx-server-data.git"), cfx);
+        assert_eq!(
+            parse_remote_url("https://git.corp.example.com/team/redm-scripts.git"),
+            parts("git.corp.example.com", "team", "redm-scripts")
+        );
+        assert_eq!(
+            parse_remote_url("git@ghe.corp.example.com:team/redm-scripts"),
+            parts("ghe.corp.example.com", "team", "redm-scripts")
+        );
+        assert_eq!(
+            parse_remote_url("https://gitlab.com/group/sub/repo.git"),
+            parts("gitlab.com", "group/sub", "repo")
+        );
+        // Address with no owner/repo (the real FreshServer case): host only, so not usable.
+        assert_eq!(parse_remote_url("https://github.com/"), parts("github.com", "", ""));
+        assert_eq!(parse_remote_url("https://github.com/citizenfx"), parts("github.com", "", ""));
+        // Local paths are not hosted repositories.
+        assert_eq!(parse_remote_url(r"C:\repos\server.git"), None);
+        assert_eq!(parse_remote_url("C:/repos/server.git"), None);
+        assert_eq!(parse_remote_url("/srv/git/server.git"), None);
+        assert_eq!(parse_remote_url("file:///C:/repos/server.git"), None);
+        assert_eq!(parse_remote_url(""), None);
+
+        assert!(is_known_upstream_owner("citizenfx"));
+        assert!(is_known_upstream_owner("VORPCORE"));
+        assert!(is_known_upstream_owner("FeatherFramework"));
+        assert!(!is_known_upstream_owner("BryceCanyonCounty"));
+        assert!(!is_known_upstream_owner("someone"));
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let (ok, out, err) = run_git(dir, args).unwrap();
+        assert!(ok, "git {:?} failed: {}", args, err);
+        out
+    }
+
+    fn new_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        git_ok(dir, &["init", "-q"]);
+        git_ok(dir, &["config", "user.name", "Me"]);
+        git_ok(dir, &["config", "user.email", "me@example.com"]);
+        git_ok(dir, &["config", "commit.gpgsign", "false"]);
+    }
+
+    fn commit_as(dir: &Path, email: &str, file: &str) {
+        write(dir, file, email);
+        git_ok(dir, &["add", "--", file]);
+        let author = format!("Someone <{}>", email);
+        git_ok(dir, &["commit", "-q", "-m", file, "--author", &author]);
+    }
+
+    #[test]
+    fn foreign_remote_detected_by_commits_and_by_owner() {
+        let tmp = TempDir::new("foreign");
+        let repo = tmp.0.join("server-data");
+        new_repo(&repo);
+
+        // No commits and no remote: nothing to judge.
+        let info = git_setup_info(&repo).unwrap();
+        assert!(info.is_git_repo && info.workspace_is_repo_root && !info.has_commits);
+        assert!(!info.remote_looks_foreign && !info.remote_usable);
+
+        git_ok(&repo, &["remote", "add", "origin", "https://github.com/someone/thing.git"]);
+        commit_as(&repo, "radon@cfx.re", "a.txt");
+        let info = git_setup_info(&repo).unwrap();
+        assert_eq!(info.remote_owner, "someone");
+        assert_eq!(info.remote_repo, "thing");
+        assert!(info.remote_usable);
+        assert_eq!(info.own_commit_count, 0);
+        assert!(info.remote_looks_foreign, "none of the commits are mine");
+
+        commit_as(&repo, "ME@example.com", "b.txt");
+        let info = git_setup_info(&repo).unwrap();
+        assert_eq!(info.own_commit_count, 1);
+        assert!(!info.remote_looks_foreign, "one commit is mine");
+
+        git_ok(&repo, &["remote", "set-url", "origin", "git@github.com:citizenfx/cfx-server-data.git"]);
+        let info = git_setup_info(&repo).unwrap();
+        assert!(info.remote_looks_foreign, "known upstream owner");
+
+        // An address with no owner/repo is not usable, but a copy is still a copy.
+        git_ok(&repo, &["remote", "set-url", "origin", "https://github.com/"]);
+        let info = git_setup_info(&repo).unwrap();
+        assert!(!info.remote_usable);
+        assert!(!info.remote_looks_foreign, "my commits are here and the owner is unknown");
+
+        // Made their own: the copy is kept as upstream and origin is the user's repository, even
+        // before the user's first commit.
+        let mine2 = tmp.0.join("fresh-copy");
+        new_repo(&mine2);
+        commit_as(&mine2, "radon@cfx.re", "a.txt");
+        git_ok(&mine2, &["remote", "add", "origin", "https://github.com/citizenfx/cfx-server-data.git"]);
+        git_make_own(&mine2).unwrap();
+        git_ok(&mine2, &["remote", "add", "origin", "https://github.com/me/my-server.git"]);
+        let info = git_setup_info(&mine2).unwrap();
+        assert_eq!(info.own_commit_count, 0);
+        assert!(!info.remote_looks_foreign, "origin is the user's own repository now");
+
+        // Detached HEAD still counts the commits.
+        git_ok(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+        let info = git_setup_info(&repo).unwrap();
+        assert!(info.branch.is_empty());
+        assert_eq!(info.own_commit_count, 1);
+    }
+
+    #[test]
+    fn make_it_your_own_renames_origin_and_keeps_existing_upstream() {
+        let tmp = TempDir::new("makeown");
+        let repo = tmp.0.join("server-data");
+        new_repo(&repo);
+        commit_as(&repo, "radon@cfx.re", "a.txt");
+
+        assert!(git_make_own(&repo).is_err(), "no origin yet");
+
+        git_ok(&repo, &["remote", "add", "origin", "https://github.com/citizenfx/cfx-server-data.git"]);
+        assert_eq!(git_make_own(&repo).unwrap(), "upstream");
+        let remotes = git_ok(&repo, &["remote"]);
+        assert_eq!(remotes.lines().collect::<Vec<_>>(), vec!["upstream"]);
+        let info = git_setup_info(&repo).unwrap();
+        assert!(info.remote_url.is_empty() && !info.remote_looks_foreign);
+        assert_eq!(info.kept_upstream, "citizenfx/cfx-server-data");
+        assert!(git_make_own(&repo).is_err(), "nothing left to set aside");
+
+        // `upstream` already taken: the old origin gets the next free name, nothing is overwritten.
+        git_ok(&repo, &["remote", "add", "origin", "https://github.com/VORPCORE/vorp_core-lua.git"]);
+        assert_eq!(git_make_own(&repo).unwrap(), "upstream-2");
+        assert_eq!(
+            git_ok(&repo, &["remote", "get-url", "upstream"]).trim(),
+            "https://github.com/citizenfx/cfx-server-data.git"
+        );
+        assert_eq!(
+            git_ok(&repo, &["remote", "get-url", "upstream-2"]).trim(),
+            "https://github.com/VORPCORE/vorp_core-lua.git"
+        );
+    }
+
+    #[test]
+    fn scripts_are_found_through_nested_category_folders() {
+        let tmp = TempDir::new("scripts");
+        let root = tmp.0.join("server-data");
+        let manifest = "fx_version 'cerulean'\n";
+        write(&root, "server.cfg", "");
+        write(&root, "resources/[core]/[nested]/alpha/fxmanifest.lua", manifest);
+        write(&root, "resources/[core]/[nested]/alpha/sub/inner/fxmanifest.lua", manifest);
+        write(&root, "resources/beta/__resource.lua", manifest);
+        write(&root, "resources/[cat]/gamma/fxmanifest.lua", manifest);
+        write(&root, "resources/[cat]/node_modules/pkg/fxmanifest.lua", manifest);
+        write(&root, "resources/[cat]/stream/x/fxmanifest.lua", manifest);
+        write(&root, "cache/files/old/fxmanifest.lua", manifest);
+        write(&root, ".scout/thing/fxmanifest.lua", manifest);
+        write(&root, "a/b/c/d/e/f/g/too_deep/fxmanifest.lua", manifest);
+
+        // The server is a repository, gamma has its own with a remote.
+        new_repo(&root);
+        let gamma = root.join("resources/[cat]/gamma");
+        new_repo(&gamma);
+        git_ok(&gamma, &["remote", "add", "origin", "git@github.com:me/gamma.git"]);
+
+        let list = git_list_scripts(&root).unwrap();
+        assert!(list.workspace_is_repo);
+        let rels: Vec<&str> = list.scripts.iter().map(|s| s.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec!["resources/[cat]/gamma", "resources/[core]/[nested]/alpha", "resources/beta"]
+        );
+        let g = &list.scripts[0];
+        assert_eq!(g.name, "gamma");
+        assert!(g.has_own_repo && g.parent_tracks);
+        assert_eq!((g.remote_owner.as_str(), g.remote_repo.as_str()), ("me", "gamma"));
+        assert!(!list.scripts[1].has_own_repo && !list.scripts[1].parent_tracks);
+
+        // The script is opened on its own: Git sees it as its own repository inside the server's.
+        let info = git_setup_info(&gamma).unwrap();
+        assert!(info.workspace_is_repo_root);
+        assert!(!info.enclosing_repo.is_empty() && !info.enclosing_repo_ignores);
+
+        // A folder that is not yet its own repository is part of the server's.
+        let alpha = root.join("resources/[core]/[nested]/alpha");
+        let info = git_setup_info(&alpha).unwrap();
+        assert!(info.is_git_repo && !info.workspace_is_repo_root);
+
+        // Leaving it out: one escaped line, added once, and Git agrees it is ignored.
+        let msg = git_ignore_in_parent_repo(&gamma).unwrap();
+        assert!(msg.contains("gamma"));
+        git_ignore_in_parent_repo(&gamma).unwrap();
+        git_ignore_in_parent_repo(&alpha).unwrap();
+        let ignore = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert_eq!(
+            ignore.lines().collect::<Vec<_>>(),
+            vec![r"/resources/\[cat\]/gamma/", r"/resources/\[core\]/\[nested\]/alpha/"]
+        );
+        let list = git_list_scripts(&root).unwrap();
+        assert!(!list.scripts[0].parent_tracks);
+        assert!(git_setup_info(&gamma).unwrap().enclosing_repo_ignores);
+        // Unescaped, `[cat]` would match the one-letter folder `c` too. It must stay tracked.
+        write(&root, "resources/c/gamma/fxmanifest.lua", manifest);
+        assert!(!parent_ignores(&root.join("resources/c"), "gamma"));
+        assert!(parent_ignores(&root.join("resources/[cat]"), "gamma"));
+
+        // A folder that is both the server and a script is listed first, as the open folder.
+        write(&root, "fxmanifest.lua", manifest);
+        let list = git_list_scripts(&root).unwrap();
+        assert!(list.scripts[0].is_workspace_root && list.scripts[0].rel_path.is_empty());
+        // The open folder, the three scripts, and resources/c/gamma added above.
+        assert_eq!(list.scripts.len(), 5);
+    }
+
+    #[test]
+    fn setup_info_outside_a_repository_and_without_remote() {
+        let tmp = TempDir::new("norepo");
+        let info = git_setup_info(&tmp.0).unwrap();
+        assert!(info.git_installed && !info.is_git_repo);
+        assert!(!info.remote_looks_foreign && info.enclosing_repo.is_empty());
     }
 }

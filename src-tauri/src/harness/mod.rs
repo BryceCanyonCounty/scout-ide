@@ -1,18 +1,24 @@
 pub mod checkpoints;
 pub mod compaction;
+pub mod context_pack;
 pub mod memory;
 pub mod models;
+pub mod path_fix;
 pub mod paths;
 mod responses;
+pub mod runs;
 pub mod skills;
 
 use crate::analyzer::{classify_file_context, lint_lua_content};
 use crate::harness::checkpoints::{CheckpointStore, CheckpointSummary};
 use crate::harness::compaction::{
-    build_compact_repo_map, compact_chat_history, mask_old_tool_outputs, ContextBudgetInfo,
+    budget_for, build_compact_repo_map, compact_chat_history, estimate_value_tokens, fit_request,
+    is_context_overflow, mask_old_tool_outputs, request_limit, tool_result_cap_chars, ContextBudgetInfo,
+    RequestFit,
 };
 use crate::harness::memory::{EpisodicTurn, MemoryEngine};
-use crate::harness::paths::{resolve_in_workspace, Access};
+use crate::harness::paths::{protected_write_reason, resolve_in_workspace, Access};
+use crate::harness::runs::{Approval, ApprovalBroker};
 use crate::harness::skills::{build_skills_prompt_index, load_skill_by_name};
 use crate::hmr::{
     simulator::{check_lua_syntax, run_headless_lua},
@@ -26,6 +32,8 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,7 +50,8 @@ Strict Engineering Rules:
 4. Prefer surgical `edit_file` patches over full-file `write_file` rewrites. Every Lua edit is automatically syntax-checked and RedM-linted in the tool output — fix any reported diagnostics immediately!
 5. Always enforce `rdr3_warning` + `lua54 'yes'`, server-authoritative `RegisterNetEvent` validation, parameterized `oxmysql` `?` queries, 0.00ms adaptive `Wait(sleep)` loops, invisible-ped outfit variation (`0x283978A15512B2FE`), and full `onResourceStop` cleanup for zero-relog HMR.
 6. For large multi-resource server audits, delegate read-only reconnaissance via `spawn_subagent` to keep the main context clean.
-7. Keep answers concise, clear, and actionable."#;
+7. Keep answers concise, clear, and actionable.
+8. Only say you changed, reloaded, ran, tested or verified something when a step in this turn actually did it and succeeded. If a step failed, say so plainly."#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMessage {
@@ -68,10 +77,27 @@ pub struct AgentStreamEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachedContext {
-    pub kind: String, // "file" | "native" | "diagnostics" | "map"
+    /// "files" | "folder" | "resource" (sent as `paths`, packed when the message is sent),
+    /// or "native" | "diagnostics" | "map" (sent as `content`).
+    pub kind: String,
     pub label: String,
+    #[serde(default)]
     pub content: String,
+    /// Files or folders, as the chat panel picked them. Packed here, within the message budget.
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
 }
+
+/// How much attached text one message may carry, in characters (about four per token).
+///
+/// About a quarter of the model's window, and never more than ~25k tokens: the attachments
+/// are sent again with every step Scout takes in a turn, so a large pack costs many times over.
+fn attachment_budget_chars(provider: &str) -> usize {
+    compaction::max_context_for_provider(provider).min(100_000)
+}
+
+/// Text-only attachments (a native, the problem list, map zones) are small; this caps a runaway one.
+const MAX_TEXT_ATTACHMENT_CHARS: usize = 8_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTurnRequest {
@@ -96,6 +122,16 @@ pub struct AgentTurnRequest {
     pub attached_context: Option<Vec<AttachedContext>>,
     pub history: Vec<AgentMessage>,
     pub prompt: String,
+    /// The id the caller picked for this run: Stop names it, and progress events carry it.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// "panel" for the chat panel (one at a time). Other callers (inline edit, release notes)
+    /// may run alongside it.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// Send the whole open file, uncut (an inline edit of the whole file).
+    #[serde(default)]
+    pub full_file: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,7 +155,11 @@ pub struct HarnessServices {
     pub memory: Arc<MemoryEngine>,
     pub checkpoints: Arc<CheckpointStore>,
     /// Set when the user presses Stop. Checked before every model call and every tool.
+    /// Each run has its own, so stopping one run never stops another.
     pub cancel: Arc<AtomicBool>,
+    /// Where steps that need the user's OK wait for it. `None` when nobody can answer (a run
+    /// that does not come from the chat panel): those steps are then refused.
+    pub approvals: Option<Arc<ApprovalBroker>>,
 }
 
 /// Run a blocking model call on its own thread so Stop takes effect at once, not after the
@@ -260,20 +300,46 @@ fn build_user_context(req: &AgentTurnRequest) -> String {
     if let Some(ref fp) = req.active_file_path {
         user_ctx.push_str(&format!("Active File: {}\n", fp));
     }
+    let attachments = req.attached_context.as_deref().unwrap_or(&[]);
+    let attached_paths: Vec<String> = attachments
+        .iter()
+        .flat_map(|a| a.paths.clone().unwrap_or_default())
+        .filter_map(|p| resolve_in_workspace(req.workspace_root.as_deref(), &p, Access::Read).ok())
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    // The open file is already in an attachment: do not send it twice.
+    let active_is_attached = req
+        .active_file_path
+        .as_deref()
+        .map(|p| context_pack::covered_by(p, &attached_paths))
+        .unwrap_or(false);
+
     if let Some(ref sel) = req.selected_text.as_ref().filter(|s| !s.trim().is_empty()) {
         user_ctx.push_str(&format!("Selected Code:\n```lua\n{}\n```\n", sel));
-    } else if let Some(ref content) = req.active_file_content {
-        let preview: String = content.chars().take(6000).collect();
-        user_ctx.push_str(&format!("Active File Contents:\n```lua\n{}\n```\n", preview));
+    } else if let Some(content) = req.active_file_content.as_ref().filter(|_| !active_is_attached) {
+        let view = if req.full_file == Some(true) {
+            content.clone()
+        } else {
+            render_file_view(content, None, None, active_file_cap_chars(&req.provider))
+        };
+        user_ctx.push_str(&format!("Active File Contents:\n```lua\n{}\n```\n", view));
     }
-    if let Some(ref attachments) = req.attached_context {
-        for att in attachments {
-            let trimmed: String = att.content.chars().take(4500).collect();
-            user_ctx.push_str(&format!(
-                "\n--- Attached @{} ({}) ---\n{}\n",
-                att.kind, att.label, trimmed
-            ));
-        }
+
+    let mut remaining = attachment_budget_chars(&req.provider);
+    for att in attachments {
+        let body = match att.paths.as_ref().filter(|p| !p.is_empty()) {
+            Some(paths) => context_pack::build_context_pack(req.workspace_root.as_deref(), paths, remaining).text,
+            None => {
+                let cap = remaining.min(MAX_TEXT_ATTACHMENT_CHARS);
+                let mut text: String = att.content.chars().take(cap).collect();
+                if text.len() < att.content.len() {
+                    text.push_str("\n(cut here to save room)");
+                }
+                text
+            }
+        };
+        remaining = remaining.saturating_sub(body.len());
+        user_ctx.push_str(&format!("\n--- Attached {} ({}) ---\n{}\n", att.kind, att.label, body));
     }
     user_ctx.push_str(&format!("\nUser Request:\n{}", req.prompt));
     user_ctx
@@ -291,7 +357,6 @@ pub fn run_agent_turn(
     services: &HarnessServices,
     on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
 ) -> Result<AgentTurnResponse> {
-    services.cancel.store(false, Ordering::Relaxed);
     run_agent_loop(req, services, on_event, false)
 }
 
@@ -416,8 +481,14 @@ fn run_anthropic_loop(
     let mut traces = Vec::new();
     let mut edited_files = Vec::new();
     let mut checkpoints = Vec::new();
-    let mut last_call_sig = String::new();
-    let mut repeat_count = 0usize;
+    let mut guard = RepeatGuard::default();
+    let mut budget = budget;
+    // Earlier turns sit before this turn's request, which is the last message so far.
+    let mut history_range = (0usize, messages.len() - 1);
+    let fixed_tokens = estimate_value_tokens(&Value::String(system_prompt.to_string()))
+        + estimate_value_tokens(&tools_schema);
+    let limit = request_limit(&req.provider, ANTHROPIC_MAX_TOKENS);
+    let mut overflow_retried = false;
     // Only against Anthropic's own endpoint: a proxy may not know the parameter.
     let mut use_fallbacks = anthropic_supports_refusal_fallback(&req.model)
         && endpoint.starts_with("https://api.anthropic.com/");
@@ -454,6 +525,8 @@ fn run_anthropic_loop(
         if services.cancel.load(Ordering::Relaxed) {
             end_early!(String::new());
         }
+        let fit = fit_request(&mut messages, &mut history_range, fixed_tokens, limit, false);
+        note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
         on_event(AgentStreamEvent {
             kind: "status".into(),
             message: if step == 0 { "Thinking…".to_string() } else { format!("Thinking… (step {})", step + 1) },
@@ -466,7 +539,7 @@ fn run_anthropic_loop(
         // ceiling leaves room for it.
         let mut payload = json!({
             "model": req.model,
-            "max_tokens": 16000,
+            "max_tokens": ANTHROPIC_MAX_TOKENS,
             "system": [
                 {
                     "type": "text",
@@ -483,6 +556,17 @@ fn run_anthropic_loop(
 
         let val = match post(&payload, use_fallbacks) {
             Ok(v) => v,
+            // Too long for the model after all: make more room once and try again.
+            Err(e) if !overflow_retried && is_context_overflow(&e.message) && !services.cancel.load(Ordering::Relaxed) => {
+                overflow_retried = true;
+                let fit = fit_request(&mut messages, &mut history_range, fixed_tokens, limit * 3 / 4, true);
+                note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
+                payload["messages"] = json!(messages);
+                match post(&payload, use_fallbacks) {
+                    Ok(v) => v,
+                    Err(e) => end_early!(e.message),
+                }
+            }
             // If the fallback option itself is what was rejected, carry on without it.
             Err(e) if use_fallbacks && e.status == 400 => {
                 use_fallbacks = false;
@@ -572,33 +656,18 @@ fn run_anthropic_loop(
                 ok: None,
             });
 
-            let sig = format!("{}:{}", fn_name, fn_args_raw);
-            if sig == last_call_sig {
-                repeat_count += 1;
-            } else {
-                last_call_sig = sig;
-                repeat_count = 0;
-            }
-
-            let (tool_out, ok, summary) = if repeat_count >= 3 {
-                (
-                    json!({ "error": "Loop guard triggered: repeated identical tool call." }).to_string(),
-                    false,
-                    "Stopped repeated tool loop".into(),
-                )
-            } else {
-                execute_agent_tool(
-                    fn_name,
-                    &fn_args_raw,
-                    req,
-                    services,
-                    on_event,
-                    read_only,
-                    is_subagent,
-                    &mut edited_files,
-                    &mut checkpoints,
-                )
-            };
+            let (tool_out, ok, summary) = run_tool_step(
+                &mut guard,
+                fn_name,
+                &fn_args_raw,
+                req,
+                services,
+                on_event,
+                read_only,
+                is_subagent,
+                &mut edited_files,
+                &mut checkpoints,
+            );
 
             on_event(AgentStreamEvent {
                 kind: "tool_done".into(),
@@ -626,10 +695,7 @@ fn run_anthropic_loop(
     }
 
     Ok(AgentTurnResponse {
-        reply: format!(
-            "Scout reached the {}-step tool limit for this turn. Review the tool trace above or ask Scout to continue.",
-            max_steps
-        ),
+        reply: step_limit_reply(max_steps, edited_files.len()),
         traces,
         edited_files,
         checkpoints,
@@ -637,6 +703,9 @@ fn run_anthropic_loop(
         provider_used: format!("Anthropic ({})", served_model),
     })
 }
+
+/// Reply room for Anthropic models. Thinking counts toward it.
+const ANTHROPIC_MAX_TOKENS: usize = 16_000;
 
 /// Models whose safety classifiers can decline a whole request. For these, Anthropic can
 /// re-run a declined request on another model inside the same call if we opt in, so a
@@ -774,8 +843,18 @@ fn run_openai_compat_loop(
     let mut traces = Vec::new();
     let mut edited_files = Vec::new();
     let mut checkpoints = Vec::new();
-    let mut last_call_sig = String::new();
-    let mut repeat_count = 0usize;
+    let mut guard = RepeatGuard::default();
+    let mut budget = budget;
+    // [system, earlier turns..., this turn's request]
+    let mut history_range = (1usize, messages.len() - 2);
+    let fixed_tokens = estimate_value_tokens(&tools_schema);
+    // The built-in model gets a ceiling on each reply; its window holds the reply too.
+    let reply_tokens = if req.provider == "slm" { Some(slm_reply_tokens(req)) } else { None };
+    let limit = request_limit(&req.provider, reply_tokens.unwrap_or(0));
+    let mut overflow_retried = false;
+    // A step the model wrote as broken JSON is refused by the model server itself; tell the
+    // model and let it try again a couple of times instead of ending the turn.
+    let mut bad_step_retries = 0;
 
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let provider_label = if req.provider == "slm" {
@@ -805,23 +884,7 @@ fn run_openai_compat_loop(
         }};
     }
 
-    for step in 0..max_steps {
-        if services.cancel.load(Ordering::Relaxed) {
-            end_early!(String::new());
-        }
-        // Mask older bulky tool outputs to preserve KV cache & prevent context rot
-        mask_old_tool_outputs(&mut messages, 4);
-
-        on_event(AgentStreamEvent {
-            kind: "status".into(),
-            message: {
-                let _ = deep_think;
-                if step == 0 { "Thinking…".to_string() } else { format!("Thinking… (step {})", step + 1) }
-            },
-            tool: None,
-            ok: None,
-        });
-
+    let build_payload = |messages: &[Value]| -> Value {
         let mut payload = json!({
             "model": req.model,
             "messages": messages,
@@ -837,23 +900,87 @@ fn run_openai_compat_loop(
         if req.provider == "slm" {
             payload["chat_template_kwargs"] = json!({ "enable_thinking": deep_think });
         }
+        // A ceiling, so thinking or a runaway reply cannot fill the whole window.
+        if let Some(n) = reply_tokens {
+            payload["max_tokens"] = json!(n);
+        }
+        payload
+    };
+    let send = |payload: Value| -> std::result::Result<Value, String> {
+        let (endpoint, provider, key) = (endpoint.clone(), req.provider.clone(), req.api_key.clone());
+        let cancel = services.cancel.clone();
+        run_cancellable(&services.cancel, move || match local_http_target(&endpoint) {
+            // A model on this computer works on one request at a time. Stop must close the
+            // connection, or the model keeps writing the stopped reply and the next
+            // message waits behind it.
+            Some(target) => post_local_cancellable(&target, &provider, key.as_deref(), &payload, &cancel),
+            None => post_openai_compat(&endpoint, &provider, key.as_deref(), payload),
+        })
+        .unwrap_or_else(|| Err("The model stopped answering part-way through.".into()))
+    };
 
-        let answer = {
-            let (endpoint, provider, key) = (endpoint.clone(), req.provider.clone(), req.api_key.clone());
-            run_cancellable(&services.cancel, move || {
-                post_openai_compat(&endpoint, &provider, key.as_deref(), payload)
-            })
-            .unwrap_or_else(|| Err("The model stopped answering part-way through.".into()))
-        };
-        let val = match answer {
+    for step in 0..max_steps {
+        if services.cancel.load(Ordering::Relaxed) {
+            end_early!(String::new());
+        }
+        // Mask older bulky tool outputs to preserve KV cache & prevent context rot
+        mask_old_tool_outputs(&mut messages, 4);
+        let fit = fit_request(&mut messages, &mut history_range, fixed_tokens, limit, false);
+        note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
+
+        on_event(AgentStreamEvent {
+            kind: "status".into(),
+            message: if step == 0 { "Thinking…".to_string() } else { format!("Thinking… (step {})", step + 1) },
+            tool: None,
+            ok: None,
+        });
+
+        let val = match send(build_payload(&messages)) {
             Ok(v) => v,
+            // Too long for the model after all: make more room once and try again.
+            Err(message)
+                if !overflow_retried && is_context_overflow(&message) && !services.cancel.load(Ordering::Relaxed) =>
+            {
+                overflow_retried = true;
+                let fit = fit_request(&mut messages, &mut history_range, fixed_tokens, limit * 3 / 4, true);
+                note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
+                match send(build_payload(&messages)) {
+                    Ok(v) => v,
+                    Err(message) => end_early!(message),
+                }
+            }
+            Err(message)
+                if bad_step_retries < 2 && is_broken_step_error(&message) && !services.cancel.load(Ordering::Relaxed) =>
+            {
+                bad_step_retries += 1;
+                on_event(AgentStreamEvent {
+                    kind: "status".into(),
+                    message: "Scout wrote a step it could not run. Trying again…".into(),
+                    tool: None,
+                    ok: None,
+                });
+                messages.push(json!({
+                    "role": "user",
+                    "content": "(Scout IDE) Your last reply asked for a step whose arguments were cut off or were not valid JSON, so nothing ran. Try again with one small step: to change part of a file, read it first, then use edit_file with a short target copied exactly from the file. Do not rewrite whole files."
+                }));
+                continue;
+            }
             Err(message) => end_early!(message),
         };
 
-        let choice_msg = match val.pointer("/choices/0/message").cloned() {
+        let mut choice_msg = match val.pointer("/choices/0/message").cloned() {
             Some(m) => m,
             None => end_early!(format!("{} sent back an empty reply.", req.provider)),
         };
+        let finish_reason = val
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        // The model's private reasoning is not needed again and would only use up room.
+        if let Some(obj) = choice_msg.as_object_mut() {
+            obj.remove("reasoning_content");
+        }
 
         let tool_calls = choice_msg
             .get("tool_calls")
@@ -862,11 +989,21 @@ fn run_openai_compat_loop(
             .unwrap_or_default();
 
         if tool_calls.is_empty() {
-            let reply = choice_msg
+            let mut reply = choice_msg
                 .get("content")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            if reply.trim().is_empty() {
+                end_early!(if finish_reason == "length" {
+                    "The model used up all its room for this reply before it wrote an answer (thinking can take most of it). Ask again, or turn off deep thinking for this question.".to_string()
+                } else {
+                    format!("{} sent back an empty reply.", provider_label)
+                });
+            }
+            if finish_reason == "length" {
+                reply.push_str("\n\n_(Scout hit the length limit for one reply. Ask it to continue.)_");
+            }
             return Ok(AgentTurnResponse {
                 reply,
                 traces,
@@ -897,33 +1034,18 @@ fn run_openai_compat_loop(
                 ok: None,
             });
 
-            let sig = format!("{}:{}", fn_name, fn_args_raw);
-            if sig == last_call_sig {
-                repeat_count += 1;
-            } else {
-                last_call_sig = sig;
-                repeat_count = 0;
-            }
-
-            let (tool_out, ok, summary) = if repeat_count >= 3 {
-                (
-                    json!({ "error": "Loop guard triggered: repeated identical tool call." }).to_string(),
-                    false,
-                    "Stopped repeated tool loop".into(),
-                )
-            } else {
-                execute_agent_tool(
-                    fn_name,
-                    fn_args_raw,
-                    req,
-                    services,
-                    on_event,
-                    read_only,
-                    is_subagent,
-                    &mut edited_files,
-                    &mut checkpoints,
-                )
-            };
+            let (tool_out, ok, summary) = run_tool_step(
+                &mut guard,
+                fn_name,
+                fn_args_raw,
+                req,
+                services,
+                on_event,
+                read_only,
+                is_subagent,
+                &mut edited_files,
+                &mut checkpoints,
+            );
 
             on_event(AgentStreamEvent {
                 kind: "tool_done".into(),
@@ -948,10 +1070,7 @@ fn run_openai_compat_loop(
     }
 
     Ok(AgentTurnResponse {
-        reply: format!(
-            "Scout reached the {}-step tool limit for this turn. Review the tool trace above or ask Scout to continue.",
-            max_steps
-        ),
+        reply: step_limit_reply(max_steps, edited_files.len()),
         traces,
         edited_files,
         checkpoints,
@@ -984,6 +1103,170 @@ fn post_openai_compat(
         .map_err(|e| provider_http_error(provider, endpoint, e).message)?;
     resp.into_json::<Value>()
         .map_err(|e| format!("{} sent a reply Scout could not read: {}", provider, e))
+}
+
+/// Where to send a request for a model running on this computer (`http://127.0.0.1:port/path`
+/// or `http://localhost:port/path`). Anything else goes through the normal HTTP client.
+struct LocalHttpTarget {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn local_http_target(endpoint: &str) -> Option<LocalHttpTarget> {
+    let rest = endpoint.trim().strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (authority, 80),
+    };
+    let host = host.to_ascii_lowercase();
+    if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return None;
+    }
+    Some(LocalHttpTarget { host, port, path: path.to_string() })
+}
+
+/// POST JSON to a model on this computer, giving up (and closing the connection, which makes
+/// llama-server cancel the generation) as soon as `cancel` is set.
+fn post_local_cancellable(
+    target: &LocalHttpTarget,
+    provider: &str,
+    api_key: Option<&str>,
+    payload: &Value,
+    cancel: &AtomicBool,
+) -> std::result::Result<Value, String> {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+
+    let unreachable = || {
+        format!(
+            "Scout could not reach the {} model at {}:{}. If it is the built-in model, start it again from the model menu.",
+            if provider == "slm" { "built-in" } else { "local" },
+            target.host,
+            target.port
+        )
+    };
+    let host = target.host.trim_matches(|c| c == '[' || c == ']');
+    let addr = (host, target.port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .ok_or_else(unreachable)?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|_| unreachable())?;
+    let _ = stream.set_nodelay(true);
+
+    let body = serde_json::to_vec(payload).map_err(|e| format!("Scout could not prepare the request: {e}"))?;
+    let mut head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        target.path,
+        target.host,
+        target.port,
+        body.len()
+    );
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        head.push_str(&format!("Authorization: Bearer {key}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(&body))
+        .map_err(|_| unreachable())?;
+
+    // Read in short slices so Stop is noticed within a quarter of a second. A local model can
+    // take many minutes on a slow computer, so there is no overall time limit; Stop ends it.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err("Stopped.".into());
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if http_reply_complete(&raw) {
+                    break;
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // Some servers reset the connection right after the last byte; keep a whole reply.
+            Err(_) if http_reply_complete(&raw) => break,
+            Err(_) => return Err("The model closed the connection before it finished answering.".into()),
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("The model sent back a reply Scout could not read.")?;
+    let headers = String::from_utf8_lossy(&raw[..split]).to_string();
+    let mut body = raw[split + 4..].to_vec();
+    let status: u16 = headers
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        body = decode_chunked(&body).ok_or("The model sent back a reply Scout could not read.")?;
+    }
+    if !(200..300).contains(&status) {
+        let text = String::from_utf8_lossy(&body);
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| text.chars().take(300).collect());
+        return Err(format!("The model answered with an error ({status}): {detail}"));
+    }
+    serde_json::from_slice::<Value>(&body).map_err(|e| format!("{provider} sent a reply Scout could not read: {e}"))
+}
+
+/// True once `raw` holds the headers and the whole body (by Content-Length, or the last chunk).
+fn http_reply_complete(raw: &[u8]) -> bool {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let headers = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let body = &raw[split + 4..];
+    if headers.contains("transfer-encoding: chunked") {
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    headers
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .is_some_and(|len| body.len() >= len)
+}
+
+/// Undo HTTP chunked transfer encoding.
+fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if data.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
 }
 
 /// Deterministic post-edit verification hook: auto-runs real Lua 5.4 syntax check,
@@ -1059,6 +1342,796 @@ fn post_edit_verify_lua(
     })
 }
 
+// ---------- Room in the model's window ----------
+
+/// Put what `fit_request` found on the meter, and tell the panel when room was made.
+fn note_fit(
+    fit: &RequestFit,
+    budget: &mut ContextBudgetInfo,
+    provider: &str,
+    on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
+    is_subagent: bool,
+) {
+    let made_room = fit.summarized || fit.shortened;
+    *budget = budget_for(provider, fit.estimated_tokens, budget.compacted || made_room);
+    if made_room && !is_subagent {
+        on_event(AgentStreamEvent {
+            kind: "compacted".into(),
+            message: if fit.summarized {
+                "Summarized the earlier part of this chat to free up room".into()
+            } else {
+                "Shortened older steps to free up room".into()
+            },
+            tool: None,
+            ok: Some(true),
+        });
+    }
+}
+
+/// The ceiling on one reply from the built-in model. Deep thinking needs more, and rewriting
+/// a whole file needs room for the whole file.
+fn slm_reply_tokens(req: &AgentTurnRequest) -> usize {
+    let base = if req.thinking_mode.as_deref() == Some("deep") { 8_192 } else { 4_096 };
+    if req.full_file == Some(true) {
+        let file_tokens = req
+            .active_file_content
+            .as_deref()
+            .map(|c| (c.len() * 2).div_ceil(7))
+            .unwrap_or(0);
+        base.max((file_tokens * 5 / 4 + 1_024).min(12_000))
+    } else {
+        base
+    }
+}
+
+/// How much of the open file goes with a message, in characters.
+fn active_file_cap_chars(provider: &str) -> usize {
+    (compaction::max_context_for_provider(provider) * 2 / 5).clamp(6_000, 40_000)
+}
+
+// ---------- File views ----------
+
+/// True when most line breaks in `text` are Windows ones (`\r\n`).
+fn uses_crlf(text: &str) -> bool {
+    let crlf = text.matches("\r\n").count();
+    crlf > 0 && crlf * 2 >= text.matches('\n').count()
+}
+
+/// What the model sees of a file. The whole file as it is when it fits (and no lines were
+/// asked for); otherwise numbered lines, cut on a line boundary, with a note saying exactly
+/// which lines are shown and how to read the rest. Windows line endings and a byte order
+/// mark are mentioned, since numbered lines do not show them.
+fn render_file_view(text: &str, start: Option<usize>, end: Option<usize>, cap: usize) -> String {
+    let bom = text.starts_with('\u{feff}');
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let ranged = start.is_some() || end.is_some();
+    if !ranged && text.len() <= cap {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return "[The file is empty.]".into();
+    }
+    let first = start.unwrap_or(1).max(1);
+    if first > total {
+        return format!(
+            "[The file has {} lines, so there is nothing from line {} on. Use read_file with start_line/end_line within 1–{}.]",
+            total, first, total
+        );
+    }
+    let last_wanted = end.unwrap_or(total).clamp(first, total);
+
+    let mut out = String::new();
+    let mut shown_last = first - 1;
+    for (n, line) in lines.iter().enumerate().take(last_wanted).skip(first - 1).map(|(i, l)| (i + 1, l)) {
+        let row = format!("{}: {}\n", n, line);
+        if out.len() + row.len() > cap {
+            if n == first {
+                // One line longer than everything allowed: show its start.
+                let mut cut = cap.min(row.len());
+                while !row.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&row[..cut]);
+                out.push_str(" [line cut here]\n");
+                shown_last = n;
+            }
+            break;
+        }
+        out.push_str(&row);
+        shown_last = n;
+    }
+    if first > 1 || shown_last < total {
+        out.push_str(&format!(
+            "[Showing lines {}–{} of {}. Use read_file with start_line/end_line for the rest.]\n",
+            first, shown_last, total
+        ));
+    }
+    if uses_crlf(body) {
+        out.push_str("[This file uses Windows line endings (CRLF). edit_file matches text either way and keeps them.]\n");
+    }
+    if bom {
+        out.push_str("[This file starts with a UTF-8 byte order mark. edit_file keeps it.]\n");
+    }
+    out
+}
+
+// ---------- edit_file ----------
+
+/// Replace the one place `target` appears in `existing` with `replacement`.
+///
+/// What Scout says when a turn used every step it is allowed without finishing.
+fn step_limit_reply(max_steps: usize, files_changed: usize) -> String {
+    let changed = match files_changed {
+        0 => "No files were changed.".to_string(),
+        1 => "1 file was changed; see it below.".to_string(),
+        n => format!("{} files were changed; see them below.", n),
+    };
+    format!(
+        "Scout stopped after {} steps without finishing. {} Open the steps above to see what went wrong, then ask again with more detail, or say \"continue\".",
+        max_steps, changed
+    )
+}
+
+/// The local model server refuses a reply whose step arguments are not valid JSON (often a
+/// huge step cut off by the reply limit). That is the model's slip, not a dead end.
+fn is_broken_step_error(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("failed to parse tool call") || (m.contains("tool call") && m.contains("json"))
+}
+
+/// The target's lines without "12: " / "12| " line numbers, when every non-empty line has one.
+fn without_line_numbers(target: &str) -> Option<Vec<String>> {
+    let numbered = regex::Regex::new(r"^\s*\d+\s*[:|]\s?").ok()?;
+    let lines: Vec<&str> = target.lines().collect();
+    let non_empty: Vec<&&str> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.is_empty() || !non_empty.iter().all(|l| numbered.is_match(l)) {
+        return None;
+    }
+    Some(lines.iter().map(|l| numbered.replace(l, "").to_string()).collect())
+}
+
+/// Replaces the one run of whole lines in `text` that equals the target's lines when leading
+/// and trailing spaces are ignored (and line numbers, if the target has them). `None` when the
+/// lines are not found or found more than once.
+fn replace_loose_lines(text: &str, target: &str, replacement: &str) -> Option<String> {
+    let squash = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut want: Vec<String> = without_line_numbers(target)
+        .unwrap_or_else(|| target.lines().map(str::to_string).collect())
+        .iter()
+        .map(|l| squash(l))
+        .collect();
+    while want.first().is_some_and(|l| l.is_empty()) {
+        want.remove(0);
+    }
+    while want.last().is_some_and(|l| l.is_empty()) {
+        want.pop();
+    }
+    if want.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let have: Vec<String> = lines.iter().map(|l| squash(l)).collect();
+    let starts: Vec<usize> = (0..have.len().saturating_sub(want.len() - 1))
+        .filter(|&i| have[i..i + want.len()] == want[..])
+        .collect();
+    if starts.len() != 1 {
+        return None;
+    }
+    let i = starts[0];
+    let mut out: Vec<String> = lines[..i].iter().map(|s| s.to_string()).collect();
+    let repl = without_line_numbers(replacement)
+        .map(|ls| ls.join("\n"))
+        .unwrap_or_else(|| replacement.to_string());
+    out.push(repl.trim_end_matches('\n').to_string());
+    out.extend(lines[i + want.len()..].iter().map(|s| s.to_string()));
+    Some(out.join("\n"))
+}
+
+/// The "not found" message, with the lines of the file that look most like the target, so the
+/// model can copy the real text instead of guessing again.
+fn not_found_hint(text: &str, target: &str, file: &str) -> String {
+    let first = target
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    // The file line sharing the most words with the first line of the target.
+    let words: Vec<&str> = first.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.len() > 2).collect();
+    let best = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (i, words.iter().filter(|w| l.contains(**w)).count()))
+        .filter(|&(_, score)| score > 0)
+        .max_by_key(|&(i, score)| (score, usize::MAX - i));
+    let last_line = lines.iter().rev().find(|l| !l.trim().is_empty()).copied().unwrap_or("");
+    let mut msg = format!("Could not find the text to replace in {}. Copy the target exactly from the file.", file);
+    if let Some((i, _)) = best {
+        let from = i.saturating_sub(1);
+        let to = (i + 2).min(lines.len());
+        msg.push_str(&format!(
+            " The closest lines in the file are:\n```\n{}\n```",
+            lines[from..to].join("\n")
+        ));
+    }
+    msg.push_str(&format!(
+        "\nTo add something at the end of the file, use its last line as the target and repeat that line at the start of the replacement. The last line is:\n```\n{}\n```",
+        last_line
+    ));
+    msg
+}
+
+/// The model (and the editor) work with `\n` line breaks, while a file saved on Windows uses
+/// `\r\n`. When the exact text is not there, both sides are compared with `\n` only, and the
+/// result is written back with the file's own line endings (and its byte order mark, if any).
+fn apply_edit(existing: &str, target: &str, replacement: &str, file: &str) -> std::result::Result<String, String> {
+    let many = |n: usize| {
+        format!(
+            "The text to replace appears {} times in {}. Add a few lines from around the place you mean so it matches only once.",
+            n, file
+        )
+    };
+    let bom = existing.starts_with('\u{feff}');
+    let body = existing.strip_prefix('\u{feff}').unwrap_or(existing);
+    let crlf = uses_crlf(body);
+    let with_endings = |text: &str| {
+        let lf = text.replace("\r\n", "\n");
+        if crlf {
+            lf.replace('\n', "\r\n")
+        } else {
+            lf
+        }
+    };
+
+    match existing.matches(target).count() {
+        1 => return Ok(existing.replacen(target, &with_endings(replacement), 1)),
+        0 => {}
+        n => return Err(many(n)),
+    }
+    let norm = body.replace("\r\n", "\n");
+    let wanted = target.replace("\r\n", "\n");
+    let wanted = wanted.strip_prefix('\u{feff}').unwrap_or(&wanted);
+    if wanted.is_empty() {
+        return Err(format!("Could not find the text to replace in {}.", file));
+    }
+    match norm.matches(wanted).count() {
+        0 => {
+            // Small models often change indentation or spacing, or copy the "12: " line numbers
+            // of a numbered view. Match whole lines with those differences ignored, if that
+            // finds exactly one place.
+            if let Some(updated) = replace_loose_lines(&norm, wanted, &replacement.replace("\r\n", "\n")) {
+                let mut updated = if crlf { updated.replace('\n', "\r\n") } else { updated };
+                if bom {
+                    updated.insert(0, '\u{feff}');
+                }
+                return Ok(updated);
+            }
+            Err(not_found_hint(&norm, wanted, file))
+        }
+        1 => {
+            let updated = norm.replacen(wanted, &replacement.replace("\r\n", "\n"), 1);
+            let mut updated = if crlf { updated.replace('\n', "\r\n") } else { updated };
+            if bom {
+                updated.insert(0, '\u{feff}');
+            }
+            Ok(updated)
+        }
+        n => Err(many(n)),
+    }
+}
+
+// ---------- Tool arguments ----------
+
+/// A tool call's arguments as a JSON object. A JSON string that itself holds the object is
+/// accepted too (some models wrap them twice), and so are no arguments at all.
+fn parse_tool_args(tool: &str, raw: &str) -> std::result::Result<Value, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(json!({}));
+    }
+    let bad = |why: String| {
+        format!(
+            "Could not read the arguments for {}: {}. Send them as one JSON object, for example {}.",
+            tool,
+            why,
+            tool_example(tool)
+        )
+    };
+    let parsed: Value = serde_json::from_str(raw).map_err(|e| bad(e.to_string()))?;
+    let parsed = match parsed {
+        Value::String(inner) => serde_json::from_str::<Value>(inner.trim()).map_err(|e| bad(e.to_string()))?,
+        other => other,
+    };
+    match parsed {
+        Value::Object(_) => Ok(parsed),
+        Value::Null => Ok(json!({})),
+        other => Err(bad(format!(
+            "expected a JSON object but got {}",
+            match other {
+                Value::Array(_) => "a list",
+                Value::Number(_) => "a number",
+                Value::Bool(_) => "true or false",
+                _ => "text",
+            }
+        ))),
+    }
+}
+
+/// (required fields, all fields) of a tool, from its schema.
+fn tool_fields(tool: &str) -> (Vec<String>, Vec<String>) {
+    tool_specs(false, true)
+        .into_iter()
+        .find(|(n, _, _)| *n == tool)
+        .map(|(_, _, schema)| {
+            let all = schema
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            let required = schema
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            (required, all)
+        })
+        .unwrap_or_default()
+}
+
+fn tool_example(tool: &str) -> String {
+    let (required, _) = tool_fields(tool);
+    let fields: Vec<String> = required.iter().map(|f| format!("\"{}\": ...", f)).collect();
+    format!("{{{}}}", fields.join(", "))
+}
+
+/// The error for a required field that is missing (or is not text).
+fn missing_field(tool: &str, field: &str, args: &Value) -> (String, bool, String) {
+    let (required, all) = tool_fields(tool);
+    let sent: Vec<String> = args.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    let message = format!(
+        "{} needs the field \"{}\", and it was missing or not the right kind of value. Required fields: {}. All fields: {}. You sent: {}. Nothing was changed.",
+        tool,
+        field,
+        required.join(", "),
+        all.join(", "),
+        if sent.is_empty() { "no fields".to_string() } else { sent.join(", ") }
+    );
+    (json!({ "error": message }).to_string(), false, format!("{} was missing \"{}\"", tool, field))
+}
+
+fn arg_str<'a>(tool: &str, args: &'a Value, field: &str) -> std::result::Result<&'a str, (String, bool, String)> {
+    args.get(field).and_then(|v| v.as_str()).ok_or_else(|| missing_field(tool, field, args))
+}
+
+/// A whole number, sent as a number or as text ("12").
+fn arg_usize(args: &Value, field: &str) -> Option<usize> {
+    match args.get(field)? {
+        Value::Number(n) => n.as_u64().map(|n| n as usize),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+// ---------- One step ----------
+
+/// Watches the steps of one turn for repeats.
+#[derive(Default)]
+struct RepeatGuard {
+    last_sig: String,
+    repeats: usize,
+    /// For each file, the edit_file / write_file call that last changed it.
+    applied: HashMap<String, String>,
+    /// Files this turn has read, changed or created: Scout knows what is in them.
+    known: std::collections::HashSet<PathBuf>,
+}
+
+impl RepeatGuard {
+    /// An error when this call must not run again.
+    fn check(&mut self, name: &str, raw_args: &str) -> Option<(String, bool, String)> {
+        let sig = format!("{}:{}", name, raw_args.trim());
+        if sig == self.last_sig {
+            self.repeats += 1;
+        } else {
+            self.last_sig = sig.clone();
+            self.repeats = 0;
+        }
+        if matches!(name, "edit_file" | "write_file") {
+            if let Some(path) = file_arg(raw_args) {
+                if self.applied.get(&path) == Some(&sig) {
+                    let message = format!(
+                        "This exact change was already applied to {}, so it was not applied again. Read the file to see how it looks now.",
+                        path
+                    );
+                    return Some((
+                        json!({ "error": message }).to_string(),
+                        false,
+                        format!("Skipped a repeat of a change already made to {}", file_label(&path)),
+                    ));
+                }
+            }
+        }
+        if self.repeats >= 2 {
+            return Some((
+                json!({ "error": "This exact step already ran twice in a row with the same result. Try something different." })
+                    .to_string(),
+                false,
+                "Stopped a step that kept repeating".into(),
+            ));
+        }
+        None
+    }
+
+    /// An edit_file / write_file call changed its file.
+    fn applied(&mut self, name: &str, raw_args: &str) {
+        if let Some(path) = file_arg(raw_args) {
+            self.applied.insert(path, format!("{}:{}", name, raw_args.trim()));
+        }
+    }
+}
+
+fn file_arg(raw_args: &str) -> Option<String> {
+    parse_tool_args("", raw_args)
+        .ok()?
+        .get("path")?
+        .as_str()
+        .map(|p| p.trim().replace('\\', "/"))
+}
+
+/// Run one step the model asked for: refuse repeats, run it, and keep its result within the
+/// room one result may take.
+#[allow(clippy::too_many_arguments)]
+fn run_tool_step(
+    guard: &mut RepeatGuard,
+    name: &str,
+    raw_args: &str,
+    req: &AgentTurnRequest,
+    services: &HarnessServices,
+    on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
+    read_only: bool,
+    is_subagent: bool,
+    edited_files: &mut Vec<String>,
+    checkpoints: &mut Vec<CheckpointSummary>,
+) -> (String, bool, String) {
+    if let Some(blocked) = guard.check(name, raw_args) {
+        return blocked;
+    }
+    let root = req.workspace_root.as_deref();
+    // Development builds only: keep the model's raw steps, to see why one fails.
+    #[cfg(debug_assertions)]
+    {
+        use std::io::Write;
+        if let Some(dir) = dirs::data_local_dir() {
+            let path = dir.join("scout-ide").join("dev-tool-calls.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{} {} {}", req.provider, name, raw_args.replace('\n', "\\n"));
+            }
+        }
+    }
+    // A path the model wrote slightly wrong (a dropped [category] folder, most often) is
+    // pointed at the one real file it meant, or refused before a stray copy is created.
+    let mut note = None;
+    let mut fixed_args = None;
+    if matches!(name, "read_file" | "edit_file" | "write_file") {
+        match check_file_step(name, raw_args, root, &guard.known) {
+            FileStepCheck::Fine => {}
+            FileStepCheck::Refuse(message) => {
+                return (json!({ "error": message }).to_string(), false, "Asked Scout to use the right file".into());
+            }
+            FileStepCheck::UsePath { args, message } => {
+                fixed_args = Some(args);
+                note = Some(message);
+            }
+        }
+    }
+    let raw_args = fixed_args.as_deref().unwrap_or(raw_args);
+    let before = edited_files.len();
+    let (out, ok, summary) = execute_agent_tool(
+        name,
+        raw_args,
+        req,
+        services,
+        on_event,
+        read_only,
+        is_subagent,
+        edited_files,
+        checkpoints,
+    );
+    if edited_files.len() > before {
+        guard.applied(name, raw_args);
+    }
+    if ok && matches!(name, "read_file" | "edit_file" | "write_file") {
+        if let Some(pb) = file_arg(raw_args).and_then(|p| resolve_in_workspace(root, &p, Access::Read).ok()) {
+            guard.known.insert(pb);
+        }
+    }
+    let out = match note {
+        Some(n) => format!("[{}]\n{}", n, out),
+        None => out,
+    };
+    (cap_tool_output(out, tool_result_cap_chars(&req.provider)), ok, summary)
+}
+
+/// What to do with a file step before it runs.
+enum FileStepCheck {
+    Fine,
+    /// Do not run it; tell the model why.
+    Refuse(String),
+    /// Run it on another path (these arguments), and tell the model.
+    UsePath { args: String, message: String },
+}
+
+/// Before a read_file / edit_file / write_file step:
+/// - a path that does not exist but clearly means one real file is pointed at that file
+///   (read and edit) or refused with the right path (write, so no stray copy is created);
+/// - a new file in a script folder that exists elsewhere is refused with the right path;
+/// - write_file over an existing file Scout has not read in this turn, or that would remove most
+///   of it, is refused: edit_file changes part of a file without losing the rest.
+fn check_file_step(
+    name: &str,
+    raw_args: &str,
+    root: Option<&str>,
+    known: &std::collections::HashSet<PathBuf>,
+) -> FileStepCheck {
+    let Ok(mut args) = parse_tool_args(name, raw_args) else { return FileStepCheck::Fine };
+    // Some models write their own step format inside a value; take the real values back out.
+    let repaired = split_leaked_parameters(&mut args);
+    let fine = |args: &Value| {
+        if repaired {
+            FileStepCheck::UsePath {
+                args: args.to_string(),
+                message: "Note: this step's values were written in the wrong format; Scout read them as separate values.".into(),
+            }
+        } else {
+            FileStepCheck::Fine
+        }
+    };
+    let Some(raw_path) = args.get("path").and_then(|v| v.as_str()).map(str::to_string) else {
+        return fine(&args);
+    };
+    if let Some(bad) = bad_path_char(&raw_path) {
+        return FileStepCheck::Refuse(format!(
+            "That path has {} in it, which a file name cannot have, so nothing was done. Send only the path, for example \"resources/[local]/my_script/server/main.lua\".",
+            bad
+        ));
+    }
+    let Some(root_dir) = root.map(PathBuf::from) else { return fine(&args) };
+    let Ok(pb) = resolve_in_workspace(root, &raw_path, Access::Read) else { return fine(&args) };
+
+    if !pb.exists() {
+        // A file that must exist may be matched on its script folder and name alone; a new
+        // file only on a longer match, so a brand-new script is never mistaken for another.
+        let real = if name == "write_file" {
+            path_fix::find_intended_file(&root_dir, &raw_path)
+        } else {
+            path_fix::find_intended_existing_file(&root_dir, &raw_path)
+        };
+        if let Some(real) = real {
+            let label = path_fix::rel_label(&root_dir, &real);
+            if name == "write_file" {
+                return FileStepCheck::Refuse(format!(
+                    "{} does not exist, but {} does. Nothing was written. To change that file, read it and use edit_file with path \"{}\".",
+                    raw_path, label, label
+                ));
+            }
+            args["path"] = json!(label.clone());
+            return FileStepCheck::UsePath {
+                args: args.to_string(),
+                message: format!("Note: {} does not exist, so Scout used {} instead.", raw_path, label),
+            };
+        }
+        if name == "write_file" {
+            if let Some(meant) = path_fix::find_intended_new_path(&root_dir, &raw_path) {
+                let label = path_fix::rel_label(&root_dir, &meant);
+                return FileStepCheck::Refuse(format!(
+                    "That script folder is somewhere else. Nothing was written, so no second copy of the script was made. Use path \"{}\".",
+                    label
+                ));
+            }
+        }
+        return fine(&args);
+    }
+
+    if name == "write_file" && pb.is_file() {
+        if !known.contains(&pb) {
+            return FileStepCheck::Refuse(format!(
+                "{} already exists and Scout has not read it in this turn, so nothing was written. To change part of it, read it and use edit_file. To replace all of it, read it first.",
+                raw_path
+            ));
+        }
+        let old = std::fs::read_to_string(&pb).unwrap_or_default();
+        let new = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        if old.len() > 400 && new.len() * 2 < old.len() {
+            return FileStepCheck::Refuse(format!(
+                "This would replace all of {} and remove most of it ({} lines would become {}). Nothing was written. To add or change part of the file, use edit_file.",
+                raw_path,
+                old.lines().count(),
+                new.lines().count()
+            ));
+        }
+    }
+    fine(&args)
+}
+
+/// Some models write their own step format inside one value, for example a path of
+/// `a.lua\n<parameter=target>\nold\n<parameter=replacement>\nnew`. Splits such a value back
+/// into its parts (a part the model also sent properly is kept). True when anything changed.
+fn split_leaked_parameters(args: &mut Value) -> bool {
+    let Some(obj) = args.as_object_mut() else { return false };
+    let mut found: Vec<(String, String, String)> = Vec::new(); // (key, kept text, rest)
+    for (key, val) in obj.iter() {
+        if let Some(s) = val.as_str() {
+            if let Some(at) = s.find("<parameter=") {
+                found.push((key.clone(), s[..at].to_string(), s[at..].to_string()));
+            }
+        }
+    }
+    if found.is_empty() {
+        return false;
+    }
+    let clean = |v: &str| -> String {
+        let mut v = v.trim_matches(|c| c == '\n' || c == '\r').to_string();
+        for tail in ["</parameter>", "</function>", "</tool_call>"] {
+            while let Some(i) = v.rfind(tail) {
+                v.truncate(i);
+                v = v.trim_end_matches(['\n', '\r']).to_string();
+            }
+        }
+        v
+    };
+    for (key, kept, rest) in found {
+        obj.insert(key, json!(clean(&kept)));
+        for chunk in rest.split("<parameter=").filter(|c| !c.is_empty()) {
+            let Some(close) = chunk.find('>') else { continue };
+            let name = chunk[..close].trim().to_string();
+            let value = clean(&chunk[close + 1..]);
+            let empty = obj.get(&name).and_then(|v| v.as_str()).map(|s| s.is_empty()).unwrap_or(true);
+            if !name.is_empty() && empty {
+                obj.insert(name, json!(value));
+            }
+        }
+    }
+    true
+}
+
+/// A character no Windows file name can have (shown for the model), or `None`.
+fn bad_path_char(path: &str) -> Option<String> {
+    for (i, c) in path.chars().enumerate() {
+        let bad = c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c == ':' && i != 1);
+        if bad {
+            return Some(match c {
+                '\n' | '\r' => "a line break".to_string(),
+                c if c.is_control() => "a control character".to_string(),
+                c => format!("\"{}\"", c),
+            });
+        }
+    }
+    None
+}
+
+/// Cut a tool result that is too big, on a line break where possible, and say so.
+fn cap_tool_output(out: String, cap: usize) -> String {
+    if out.len() <= cap {
+        return out;
+    }
+    let mut cut = cap;
+    while !out.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let cut = out[..cut].rfind('\n').filter(|&i| i > cap / 2).unwrap_or(cut);
+    format!(
+        "{}\n[Cut here to save room: {} more characters not shown. Ask for less at a time, for example a line range, a smaller folder or a narrower search.]",
+        &out[..cut],
+        out.len() - cut
+    )
+}
+
+// ---------- Asking the user ----------
+
+/// Ask the user before a step that could change how Scout or the server behaves. `None` means
+/// go ahead; otherwise the step's error result.
+fn ask_user(
+    approvals: Option<&ApprovalBroker>,
+    cancel: &AtomicBool,
+    on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
+    question: &str,
+) -> Option<(String, bool, String)> {
+    let Some(broker) = approvals else {
+        return Some(tool_err(
+            "This step needs the user's OK, which can only be given in the Scout chat panel, so it was not done. Do not try it again; tell the user what you wanted to do and why.",
+        ));
+    };
+    let mut asked_id = String::new();
+    let answer = broker.ask(cancel, |id| {
+        asked_id = id.to_string();
+        on_event(AgentStreamEvent {
+            kind: "approval".into(),
+            message: question.to_string(),
+            tool: Some(id.to_string()),
+            ok: None,
+        });
+    });
+    on_event(AgentStreamEvent {
+        kind: "approval_done".into(),
+        message: question.to_string(),
+        tool: Some(asked_id),
+        ok: Some(answer == Approval::Allowed),
+    });
+    match answer {
+        Approval::Allowed => None,
+        Approval::Denied => Some((
+            json!({
+                "error": "Not done: you chose Deny, so Scout left it alone.",
+                "next": "Do not try this step again. Carry on without it, or ask the user what they would like instead."
+            })
+                .to_string(),
+            false,
+            "The user said no".into(),
+        )),
+        Approval::Stopped => Some(tool_err("Stopped by the user before this step ran.")),
+    }
+}
+
+// ---------- glob_files ----------
+
+/// Does `path` (relative to the open folder, with `/`) match the glob `pattern`?
+/// `*` is any run of characters inside one name, `?` is one character and `**` is any number
+/// of folders. Case is ignored, as on Windows.
+fn glob_match(pattern: &str, path: &str) -> bool {
+    let split = |s: &str| -> Vec<Vec<char>> {
+        s.replace('\\', "/")
+            .to_lowercase()
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .map(|p| p.chars().collect())
+            .collect()
+    };
+    match_segments(&split(pattern), &split(path))
+}
+
+fn match_segments(pattern: &[Vec<char>], path: &[Vec<char>]) -> bool {
+    match pattern.first() {
+        None => path.is_empty(),
+        Some(first) if first.as_slice() == ['*', '*'] => {
+            (0..=path.len()).any(|skip| match_segments(&pattern[1..], &path[skip..]))
+        }
+        Some(first) => !path.is_empty() && match_name(first, &path[0]) && match_segments(&pattern[1..], &path[1..]),
+    }
+}
+
+/// One name against one pattern part with `*` and `?`.
+fn match_name(pattern: &[char], name: &[char]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<usize> = None;
+    let mut mark = 0;
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            mark = n;
+            p += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            n = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Folders glob_files never looks in.
+fn skipped_folder(name: &str) -> bool {
+    matches!(name, "node_modules" | ".git" | "target" | "dist" | "cache")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_agent_tool(
     name: &str,
@@ -1074,13 +2147,26 @@ fn execute_agent_tool(
     if services.cancel.load(Ordering::Relaxed) {
         return tool_err("Stopped by the user before this step ran.");
     }
-    let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+    // Arguments that cannot be read, or a required field under the wrong name, are an error
+    // the model can correct. They never fall back to empty text, which would empty a file.
+    let args = match parse_tool_args(name, raw_args) {
+        Ok(a) => a,
+        Err(message) => return (json!({ "error": message }).to_string(), false, format!("Could not read the arguments for {}", name)),
+    };
+    macro_rules! need {
+        ($field:expr) => {
+            match arg_str(name, &args, $field) {
+                Ok(v) => v,
+                Err(e) => return e,
+            }
+        };
+    }
     let root = req.workspace_root.as_deref();
 
     match name {
         // ---------- Skills (Progressive Disclosure) ----------
         "load_skill" => {
-            let skill_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let skill_name = need!("name");
             match load_skill_by_name(req.workspace_root.as_deref(), skill_name) {
                 Some(skill) => (
                     skill.body,
@@ -1098,8 +2184,8 @@ fn execute_agent_tool(
         // ---------- 4-Pillar Memory Tools ----------
         "memory_save" => {
             let category = args.get("category").and_then(|v| v.as_str()).unwrap_or("fact");
-            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let title = need!("title");
+            let content = need!("content");
             let tags = args.get("tags").and_then(|v| v.as_str()).unwrap_or("");
             if title.trim().is_empty() || content.trim().is_empty() {
                 return (
@@ -1124,7 +2210,7 @@ fn execute_agent_tool(
             }
         }
         "memory_search" => {
-            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let q = need!("query");
             match services
                 .memory
                 .search_memories(req.workspace_root.as_deref(), q, 10)
@@ -1151,7 +2237,12 @@ fn execute_agent_tool(
             }
         }
         "memory_forget" => {
-            let id = args.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let Some(id) = args
+                .get("id")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            else {
+                return missing_field(name, "id", &args);
+            };
             match services.memory.delete_memory(id, req.workspace_root.as_deref()) {
                 Ok(deleted) => (
                     json!({ "deleted": deleted, "id": id }).to_string(),
@@ -1164,7 +2255,7 @@ fn execute_agent_tool(
 
         // ---------- RedLookup Grounding ----------
         "redlookup_search" => {
-            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let q = need!("query");
             let kind = args.get("kind").and_then(|v| v.as_str());
             match services.redlookup.search(q, kind, None, 12) {
                 Ok(items) => {
@@ -1176,7 +2267,7 @@ fn execute_agent_tool(
             }
         }
         "redlookup_verify_hash" => {
-            let tok = args.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+            let tok = need!("hash");
             match services.redlookup.lookup_exact(tok) {
                 Ok(Some(entry)) => (
                     serde_json::to_string(&entry).unwrap_or_default(),
@@ -1197,7 +2288,7 @@ fn execute_agent_tool(
                 .redlookup_mcp_url
                 .as_deref()
                 .unwrap_or("http://localhost:3001/mcp");
-            let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            let tool = need!("tool");
             let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
             match call_redlookup_mcp(
                 mcp_url,
@@ -1211,27 +2302,19 @@ fn execute_agent_tool(
 
         // ---------- Workspace Read & Discovery ----------
         "read_file" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let end = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let path = need!("path");
+            let start = arg_usize(&args, "start_line");
+            // An end before the start means "from the start on".
+            let end = arg_usize(&args, "end_line").filter(|&e| e > 0 && e >= start.unwrap_or(1));
             let pb = match resolve_in_workspace(root, path, Access::Read) {
                 Ok(p) => p,
                 Err(e) => return tool_err(e),
             };
             match read_text_file(&pb) {
                 Ok(txt) => {
-                    let sliced = if end > 0 && end >= start {
-                        txt.lines()
-                            .enumerate()
-                            .skip(start.saturating_sub(1))
-                            .take(end - start + 1)
-                            .map(|(i, l)| format!("{}: {}", i + 1, l))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    } else {
-                        txt.chars().take(12_000).collect()
-                    };
-                    (sliced, true, format!("Read {}", path))
+                    // Leave room under the result cap for the note about what is shown.
+                    let cap = tool_result_cap_chars(&req.provider).saturating_sub(600);
+                    (render_file_view(&txt, start, end, cap), true, format!("Read {}", path))
                 }
                 Err(e) => tool_err(format!("{:#}", e)),
             }
@@ -1256,40 +2339,58 @@ fn execute_agent_tool(
             }
         }
         "glob_files" => {
-            let pattern = args
-                .get("pattern")
-                .and_then(|v| v.as_str())
-                .unwrap_or(".lua")
-                .to_ascii_lowercase();
+            let pattern = need!("pattern").trim().replace('\\', "/");
+            let pattern = pattern.trim_start_matches("./").to_string();
+            if pattern.is_empty() {
+                return tool_err("glob_files needs a pattern, for example '**/*.lua' or 'fxmanifest.lua'.");
+            }
             let root = match resolve_in_workspace(root, ".", Access::Read) {
                 Ok(p) => p,
                 Err(e) => return tool_err(e),
             };
+            let wild = pattern.contains(['*', '?']);
+            let by_name = !pattern.contains('/');
+            let plain = pattern.to_lowercase();
+            const MAX_MATCHES: usize = 200;
             let mut matches = Vec::new();
-            for entry in WalkDir::new(root)
-                .max_depth(6)
+            let mut more = false;
+            for entry in WalkDir::new(&root)
+                .max_depth(14)
                 .into_iter()
+                .filter_entry(|e| e.depth() == 0 || !(e.file_type().is_dir() && skipped_folder(&e.file_name().to_string_lossy())))
                 .filter_map(|e| e.ok())
             {
-                if entry.file_type().is_file() {
-                    let s = entry.path().to_string_lossy().to_string();
-                    if s.to_ascii_lowercase().contains(&pattern.replace('*', "")) {
-                        matches.push(s);
-                        if matches.len() >= 80 {
-                            break;
-                        }
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let Ok(rel) = entry.path().strip_prefix(&root) else { continue };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                let hit = if !wild {
+                    // Plain text: any path that contains it.
+                    rel.to_lowercase().contains(&plain)
+                } else if by_name {
+                    glob_match(&pattern, &entry.file_name().to_string_lossy())
+                } else {
+                    glob_match(&pattern, &rel)
+                };
+                if hit {
+                    if matches.len() >= MAX_MATCHES {
+                        more = true;
+                        break;
                     }
+                    matches.push(rel);
                 }
             }
             let count = matches.len();
-            (
-                serde_json::to_string(&matches).unwrap_or_else(|_| "[]".into()),
-                true,
-                format!("Found {} files matching '{}'", count, pattern),
-            )
+            let out = if more {
+                json!({ "files": matches, "note": format!("Only the first {} matches are listed. Use a narrower pattern to see the rest.", MAX_MATCHES) })
+            } else {
+                json!({ "files": matches })
+            };
+            (out.to_string(), true, format!("Found {} files matching '{}'", count, pattern))
         }
         "search_workspace" => {
-            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let q = need!("query");
             let root = match resolve_in_workspace(root, ".", Access::Read) {
                 Ok(p) => p,
                 Err(e) => return tool_err(e),
@@ -1312,9 +2413,10 @@ fn execute_agent_tool(
                     "Blocked edit in Plan Mode".into(),
                 );
             }
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
-            let replacement = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+            let path = need!("path");
+            let target = need!("target");
+            // Required as well: a missing replacement must never mean "delete the target".
+            let replacement = need!("replacement");
             if path.is_empty() || target.is_empty() {
                 return (
                     json!({ "error": "path and non-empty target are required for edit_file" }).to_string(),
@@ -1334,18 +2436,30 @@ fn execute_agent_tool(
                 Ok(text) => text,
                 Err(e) => return tool_err(format!("{:#}", e)),
             };
-            if !existing.contains(target) {
-                return (
-                    json!({ "error": "Target text not found in file. Read the exact lines first." }).to_string(),
-                    false,
-                    format!("Target mismatch in {}", path),
-                );
+            let mismatch = |message: String| {
+                (json!({ "error": message }).to_string(), false, format!("Target mismatch in {}", path))
+            };
+            let mut updated = match apply_edit(&existing, target, replacement, file_label(path)) {
+                Ok(text) => text,
+                Err(message) => return mismatch(message),
+            };
+            if let Some(question) = protected_write_reason(root, &pb) {
+                if let Some(refused) = ask_user(services.approvals.as_deref(), &services.cancel, on_event, &question) {
+                    return refused;
+                }
+                // The file may have changed while the user decided: edit what is there now.
+                updated = match read_text_file(&pb) {
+                    Ok(now) => match apply_edit(&now, target, replacement, file_label(path)) {
+                        Ok(text) => text,
+                        Err(message) => return mismatch(message),
+                    },
+                    Err(e) => return tool_err(format!("{:#}", e)),
+                };
             }
             let cp = match services.checkpoints.capture(&pb, "edit_file") {
                 Ok(cp) => cp,
                 Err(e) => return tool_err(format!("{:#}", e)),
             };
-            let updated = existing.replacen(target, replacement, 1);
             match write_text_file(&pb, &updated) {
                 Ok(()) => {
                     edited_files.push(path.to_string());
@@ -1384,8 +2498,9 @@ fn execute_agent_tool(
                     "Blocked write in Plan Mode".into(),
                 );
             }
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let path = need!("path");
+            // Required: a misnamed field ("contents") must not write an empty file.
+            let content = need!("content");
             let pb = match resolve_in_workspace(root, path, Access::Write) {
                 Ok(p) => p,
                 Err(e) => return tool_err(e),
@@ -1400,6 +2515,11 @@ fn execute_agent_tool(
                     "{} already exists and is not saved as UTF-8 text. Scout left it alone so nothing in it is lost. Ask the user to save it again as UTF-8 first.",
                     path
                 ));
+            }
+            if let Some(question) = protected_write_reason(root, &pb) {
+                if let Some(refused) = ask_user(services.approvals.as_deref(), &services.cancel, on_event, &question) {
+                    return refused;
+                }
             }
             let cp = match services.checkpoints.capture(&pb, "write_file") {
                 Ok(cp) => cp,
@@ -1506,13 +2626,17 @@ fn execute_agent_tool(
                     "Blocked HMR in Plan Mode".into(),
                 );
             }
-            let res = args.get("resource").and_then(|v| v.as_str()).unwrap_or("");
+            let res = need!("resource").trim();
             if res.is_empty() {
                 return (
                     json!({ "error": "resource required" }).to_string(),
                     false,
                     "Missing resource".into(),
                 );
+            }
+            // Reloading runs the resource's code on the live server, so the user says yes first.
+            if let Some(refused) = ask_user(services.approvals.as_deref(), &services.cancel, on_event, &format!("Scout wants to reload {} on your server.", res)) {
+                return refused;
             }
             let job = services.hmr.queue_reload(res.to_string(), Vec::new());
             if job.kind == "rejected" {
@@ -1539,7 +2663,7 @@ fn execute_agent_tool(
                 );
             }
             let role = args.get("role").and_then(|v| v.as_str()).unwrap_or("RedM Researcher");
-            let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+            let task = need!("task");
             if task.trim().is_empty() {
                 return (
                     json!({ "error": "task is required for spawn_subagent" }).to_string(),
@@ -1566,6 +2690,9 @@ fn execute_agent_tool(
                 prompt: format!(
                     "You are an isolated read-only subagent ({role}). Inspect the workspace and return a concise, verified technical report.\n\nTask:\n{task}"
                 ),
+                run_id: None,
+                origin: None,
+                full_file: None,
             };
             match run_agent_loop(sub_req, services, on_event, true) {
                 Ok(sub_res) => (
@@ -1660,7 +2787,7 @@ fn tool_specs(read_only: bool, allow_subagent: bool) -> Vec<(&'static str, &'sta
         ),
         (
             "read_file",
-            "Read a text file from disk. Optionally pass start_line and end_line for numbered line ranges.",
+            "Read a text file from disk. A big file is cut on a line boundary with a note saying which lines are shown. Pass start_line (and optionally end_line) to read numbered lines from there.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1684,7 +2811,7 @@ fn tool_specs(read_only: bool, allow_subagent: bool) -> Vec<(&'static str, &'sta
         ),
         (
             "glob_files",
-            "Find files in the workspace whose path matches a pattern (e.g. 'fxmanifest.lua', 'server', '.sql').",
+            "Find files by glob pattern, on paths relative to the open folder with '/'. '*' is any characters within one name, '?' is one character, '**' is any number of folders. A pattern without '/' matches file names anywhere (e.g. '*.lua', 'fxmanifest.lua'); with '/' it matches the whole path (e.g. '**/server/*.lua'). Plain text without wildcards finds paths that contain it.",
             json!({
                 "type": "object",
                 "properties": { "pattern": { "type": "string" } },
@@ -1739,7 +2866,7 @@ fn tool_specs(read_only: bool, allow_subagent: bool) -> Vec<(&'static str, &'sta
     if !read_only {
         specs.push((
             "edit_file",
-            "Apply a surgical search-and-replace patch to an existing file. Automatically captures a revert checkpoint AND runs Lua 5.4 syntax + RedM linting on the result.",
+            "Change part of an existing file: `target` is text copied exactly from the file (read it first), `replacement` is what goes there instead. `target` must match exactly one place (add surrounding lines if it appears more than once). To ADD new lines, use the line they go after as `target` and put that same line first in `replacement`, followed by the new lines; for the end of the file, use its last line. Keeps an undo copy and checks the Lua syntax of the result.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1764,7 +2891,7 @@ fn tool_specs(read_only: bool, allow_subagent: bool) -> Vec<(&'static str, &'sta
         ));
         specs.push((
             "trigger_hmr_reload",
-            "Queue a zero-relog HMR reload for a RedM resource via scout-hmr.",
+            "Reload one script (resource) on the user's running test server so saved changes show in game. The user is asked to allow it first. Only tell the user a script was reloaded after this step succeeded.",
             json!({
                 "type": "object",
                 "properties": { "resource": { "type": "string" } },
@@ -1831,6 +2958,88 @@ fn build_anthropic_tool_definitions(read_only: bool, allow_subagent: bool) -> Va
 }
 
 #[cfg(test)]
+mod local_http_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    /// Read a whole test request (its body is always `{}`).
+    fn read_request(s: &mut TcpStream) {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !got.ends_with(b"{}") {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    #[test]
+    fn only_this_computer_counts_as_local() {
+        let t = local_http_target("http://127.0.0.1:8085/v1/chat/completions").unwrap();
+        assert_eq!((t.host.as_str(), t.port, t.path.as_str()), ("127.0.0.1", 8085, "/v1/chat/completions"));
+        assert!(local_http_target("http://localhost:11434/v1/chat/completions").is_some());
+        assert!(local_http_target("https://127.0.0.1:8085/v1").is_none());
+        assert!(local_http_target("http://api.example.com/v1").is_none());
+        assert!(local_http_target("http://127.0.0.1.example.com:80/v1").is_none());
+    }
+
+    #[test]
+    fn chunked_replies_are_decoded() {
+        let body = b"7\r\n{\"a\":1}\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(body).unwrap(), b"{\"a\":1}");
+        assert!(http_reply_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"));
+        assert!(!http_reply_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok"));
+        assert!(decode_chunked(b"zz\r\n").is_none());
+    }
+
+    #[test]
+    fn a_normal_reply_is_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_request(&mut s);
+            let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+        });
+        let target = local_http_target(&format!("http://127.0.0.1:{port}/v1/chat/completions")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let v = post_local_cancellable(&target, "slm", None, &json!({}), &cancel).unwrap();
+        assert_eq!(v.pointer("/choices/0/message/content").and_then(|c| c.as_str()), Some("ok"));
+    }
+
+    #[test]
+    fn stop_closes_the_connection_while_the_model_is_still_writing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_request(&mut s);
+            let mut buf = [0u8; 64];
+            // Never answer; report when the client hangs up.
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let closed = matches!(s.read(&mut buf), Ok(0) | Err(_));
+            let _ = closed_tx.send(closed);
+        });
+        let target = local_http_target(&format!("http://127.0.0.1:{port}/v1/chat/completions")).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            c2.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let err = post_local_cancellable(&target, "slm", None, &json!({}), &cancel).unwrap_err();
+        assert_eq!(err, "Stopped.");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(closed_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "the model's server saw the connection close");
+    }
+}
+
+#[cfg(test)]
 mod stop_tests {
     use super::*;
 
@@ -1866,6 +3075,7 @@ mod stop_tests {
             existed: true,
             timestamp: String::new(),
             tool: "edit_file".into(),
+            undone: false,
         };
         let res = stopped_turn(
             Some("openai rejected the request (529): overloaded".into()),
@@ -1882,5 +3092,426 @@ mod stop_tests {
 
         let stopped = stopped_turn(None, Vec::new(), Vec::new(), Vec::new(), budget, "x".into());
         assert_eq!(stopped.reply, "Stopped.");
+    }
+}
+
+#[cfg(test)]
+mod tool_args_tests {
+    use super::*;
+
+    #[test]
+    fn arguments_must_be_a_json_object() {
+        assert_eq!(parse_tool_args("read_file", r#"{"path":"a.lua"}"#).unwrap()["path"], "a.lua");
+        // Surrounding whitespace and an object wrapped in a JSON string are fine.
+        assert_eq!(parse_tool_args("read_file", "  {\"path\":\"a.lua\"}\n").unwrap()["path"], "a.lua");
+        let wrapped = serde_json::to_string(r#"{"path":"b.lua"}"#).unwrap();
+        assert_eq!(parse_tool_args("read_file", &wrapped).unwrap()["path"], "b.lua");
+        // Nothing at all means no arguments.
+        assert_eq!(parse_tool_args("list_directory", "").unwrap(), json!({}));
+    }
+
+    #[test]
+    fn broken_arguments_are_an_error_that_quotes_the_problem() {
+        let err = parse_tool_args("write_file", r#"{"path":"a.lua","content":"x"#).unwrap_err();
+        assert!(err.starts_with("Could not read the arguments for write_file"), "{err}");
+        assert!(err.contains("EOF") || err.contains("line"), "the parse error is quoted: {err}");
+        assert!(err.contains("\"path\"") && err.contains("\"content\""), "it shows the fields: {err}");
+        assert!(parse_tool_args("write_file", "[1,2]").is_err());
+        assert!(parse_tool_args("write_file", "\"not json\"").is_err());
+    }
+
+    #[test]
+    fn a_misnamed_field_is_an_error_not_empty_text() {
+        let args = parse_tool_args("write_file", r#"{"path":"a.lua","contents":"print(1)"}"#).unwrap();
+        let (out, ok, _) = arg_str("write_file", &args, "content").unwrap_err();
+        assert!(!ok);
+        assert!(out.contains("\\\"content\\\"") && out.contains("contents"), "{out}");
+        assert!(out.contains("Required fields: path, content") || out.contains("Required fields: content, path"), "{out}");
+
+        let args = parse_tool_args("edit_file", r#"{"path":"a.lua","target":"x","new_text":"y"}"#).unwrap();
+        assert!(arg_str("edit_file", &args, "replacement").is_err(), "no replacement must never mean delete");
+        // An empty replacement given on purpose is allowed.
+        let args = parse_tool_args("edit_file", r#"{"path":"a.lua","target":"x","replacement":""}"#).unwrap();
+        assert_eq!(arg_str("edit_file", &args, "replacement").unwrap(), "");
+    }
+
+    #[test]
+    fn line_numbers_may_come_as_text() {
+        let args = json!({ "start_line": "12", "end_line": 20 });
+        assert_eq!(arg_usize(&args, "start_line"), Some(12));
+        assert_eq!(arg_usize(&args, "end_line"), Some(20));
+        assert_eq!(arg_usize(&args, "missing"), None);
+    }
+}
+
+#[cfg(test)]
+mod loose_edit_tests {
+    use super::*;
+
+    const FILE: &str = "RegisterNetEvent('x', function()\n    local src = source\n    print(src)\nend)\n\nprint('loaded')\n";
+
+    #[test]
+    fn different_indentation_still_matches_one_place() {
+        let out = apply_edit(FILE, "local src = source\nprint(src)", "local src = source\n    print('hi', src)", "main.lua").unwrap();
+        assert!(out.contains("print('hi', src)"), "{out}");
+        assert!(!out.contains("    print(src)\n"), "{out}");
+        assert!(out.ends_with("print('loaded')\n"), "{out}");
+    }
+
+    #[test]
+    fn copied_line_numbers_are_ignored() {
+        let out = apply_edit(FILE, "6: print('loaded')", "6: print('loaded')\n7: print('more')", "main.lua").unwrap();
+        assert!(out.ends_with("print('loaded')\nprint('more')\n"), "{out}");
+    }
+
+    #[test]
+    fn a_miss_shows_the_closest_lines_and_the_last_line() {
+        let err = apply_edit(FILE, "print(source)", "x", "main.lua").unwrap_err();
+        assert!(err.contains("closest lines"), "{err}");
+        assert!(err.contains("print(src)"), "{err}");
+        assert!(err.contains("The last line is:\n```\nprint('loaded')"), "{err}");
+    }
+
+    #[test]
+    fn a_step_written_in_the_wrong_format_is_split_back_into_its_values() {
+        let mut args = json!({
+            "path": "resources/a.lua\n<parameter=target>\nPrice = 25\n<parameter=replacement>\nPrice = 40\n</parameter>",
+            "target": "",
+            "replacement": ""
+        });
+        assert!(split_leaked_parameters(&mut args));
+        assert_eq!(args["path"], "resources/a.lua");
+        assert_eq!(args["target"], "Price = 25");
+        assert_eq!(args["replacement"], "Price = 40");
+
+        // A value the model also sent properly is kept.
+        let mut args = json!({ "path": "a.lua\n<parameter=content>\nshort", "content": "the real one" });
+        assert!(split_leaked_parameters(&mut args));
+        assert_eq!(args["content"], "the real one");
+
+        let mut fine = json!({ "path": "a.lua", "content": "x < y" });
+        assert!(!split_leaked_parameters(&mut fine));
+    }
+
+    #[test]
+    fn a_path_with_characters_no_file_can_have_is_refused() {
+        assert_eq!(bad_path_char("resources/[local]/a/server/main.lua"), None);
+        assert_eq!(bad_path_char("C:\\server\\resources\\a.lua"), None);
+        assert_eq!(bad_path_char("a.lua\n<parameter=content>").as_deref(), Some("a line break"));
+        assert_eq!(bad_path_char("a<b.lua").as_deref(), Some("\"<\""));
+        assert_eq!(bad_path_char("res/a:b.lua").as_deref(), Some("\":\""));
+    }
+
+    #[test]
+    fn a_broken_step_from_the_model_server_is_recognised() {
+        assert!(is_broken_step_error(
+            "The model answered with an error (500): Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] parse error at line 1"
+        ));
+        assert!(!is_broken_step_error("The model answered with an error (400): the request exceeds the available context size"));
+        assert!(!is_broken_step_error("Could not reach the model on this PC."));
+    }
+
+    #[test]
+    fn a_loose_match_in_two_places_is_not_guessed() {
+        let text = "  a()\nb()\n a()\nb()\n";
+        assert!(apply_edit(text, "a()\nb()", "c()", "f.lua").is_err());
+    }
+}
+
+#[cfg(test)]
+mod file_step_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::fs;
+
+    fn server() -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("scout_file_step_{}_{}", std::process::id(), stamp));
+        let saloon = root.join("resources").join("[local]").join("saloon");
+        fs::create_dir_all(saloon.join("server")).unwrap();
+        fs::write(saloon.join("fxmanifest.lua"), "fx_version 'cerulean'\n").unwrap();
+        let body: String = (1..=40).map(|i| format!("print('line {i} of the saloon script')\n")).collect();
+        fs::write(saloon.join("server").join("main.lua"), body).unwrap();
+        root
+    }
+
+    fn args(path: &str, content: Option<&str>) -> String {
+        match content {
+            Some(c) => json!({ "path": path, "content": c }).to_string(),
+            None => json!({ "path": path }).to_string(),
+        }
+    }
+
+    #[test]
+    fn a_dropped_category_folder_is_read_from_the_real_file() {
+        let root = server();
+        let r = root.to_string_lossy().to_string();
+        match check_file_step("read_file", &args("resources/saloon/server/main.lua", None), Some(&r), &HashSet::new()) {
+            FileStepCheck::UsePath { args, message } => {
+                assert!(args.contains("[local]/saloon/server/main.lua"), "{args}");
+                assert!(message.contains("does not exist"), "{message}");
+            }
+            _ => panic!("expected the real path"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_file_never_makes_a_stray_copy_of_a_script() {
+        let root = server();
+        let r = root.to_string_lossy().to_string();
+        let known = HashSet::new();
+        // The same file under the wrong folder.
+        assert!(matches!(
+            check_file_step("write_file", &args("resources/saloon/server/main.lua", Some("print(1)")), Some(&r), &known),
+            FileStepCheck::Refuse(m) if m.contains("resources/[local]/saloon/server/main.lua")
+        ));
+        // A new file inside the script, under the wrong folder.
+        assert!(matches!(
+            check_file_step("write_file", &args("resources/saloon/client/new.lua", Some("print(1)")), Some(&r), &known),
+            FileStepCheck::Refuse(m) if m.contains("resources/[local]/saloon/client/new.lua")
+        ));
+        // A new script for real is fine.
+        assert!(matches!(
+            check_file_step("write_file", &args("resources/[local]/camp/client/main.lua", Some("print(1)")), Some(&r), &known),
+            FileStepCheck::Fine
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_file_does_not_wipe_a_file_it_has_not_read() {
+        let root = server();
+        let r = root.to_string_lossy().to_string();
+        let path = "resources/[local]/saloon/server/main.lua";
+        let mut known = HashSet::new();
+        // Not read in this turn: refused.
+        assert!(matches!(
+            check_file_step("write_file", &args(path, Some("print('only this')")), Some(&r), &known),
+            FileStepCheck::Refuse(m) if m.contains("has not read it")
+        ));
+        // Read, but the new text would drop most of the file: refused.
+        known.insert(resolve_in_workspace(Some(&r), path, Access::Read).unwrap());
+        assert!(matches!(
+            check_file_step("write_file", &args(path, Some("print('only this')")), Some(&r), &known),
+            FileStepCheck::Refuse(m) if m.contains("remove most of it")
+        ));
+        // Read, and written back in full with a change: fine.
+        let full = fs::read_to_string(root.join("resources/[local]/saloon/server/main.lua")).unwrap() + "print('new')\n";
+        assert!(matches!(check_file_step("write_file", &args(path, Some(&full)), Some(&r), &known), FileStepCheck::Fine));
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod file_view_tests {
+    use super::*;
+
+    fn numbered(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    #[test]
+    fn a_small_file_comes_back_whole_and_unmarked() {
+        let text = numbered(5);
+        assert_eq!(render_file_view(&text, None, None, 10_000), text);
+    }
+
+    #[test]
+    fn a_cut_view_says_which_lines_it_shows() {
+        let text = numbered(1_000);
+        let view = render_file_view(&text, None, None, 2_000);
+        assert!(view.len() < 2_300);
+        assert!(view.starts_with("1: line 1\n"));
+        let marker = view.lines().find(|l| l.starts_with("[Showing lines 1–")).expect("marker");
+        assert!(marker.ends_with("of 1000. Use read_file with start_line/end_line for the rest.]"), "{marker}");
+        // Cut on a line boundary: every numbered row is complete.
+        for row in view.lines().filter(|l| !l.starts_with('[')) {
+            let (n, rest) = row.split_once(": ").unwrap();
+            assert_eq!(rest, format!("line {n}"));
+        }
+    }
+
+    #[test]
+    fn start_line_alone_reads_from_there() {
+        let text = numbered(50);
+        let view = render_file_view(&text, Some(40), None, 10_000);
+        assert!(view.starts_with("40: line 40\n"), "{view}");
+        assert!(view.contains("50: line 50\n"));
+        assert!(view.contains("[Showing lines 40–50 of 50."));
+        let view = render_file_view(&text, Some(3), Some(4), 10_000);
+        assert!(view.starts_with("3: line 3\n4: line 4\n[Showing lines 3–4 of 50."), "{view}");
+        assert!(render_file_view(&text, Some(80), None, 10_000).contains("has 50 lines"));
+    }
+
+    #[test]
+    fn line_endings_and_a_byte_order_mark_are_mentioned_in_a_numbered_view() {
+        let text = format!("\u{feff}{}", numbered(30).replace('\n', "\r\n"));
+        let view = render_file_view(&text, Some(2), Some(3), 10_000);
+        assert!(view.starts_with("2: line 2\n3: line 3\n"), "{view:?}");
+        assert!(view.contains("Windows line endings (CRLF)"));
+        assert!(view.contains("byte order mark"));
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn an_exact_single_match_is_replaced() {
+        assert_eq!(apply_edit("a\nb\nc\n", "b\n", "B\n", "x.lua").unwrap(), "a\nB\nc\n");
+    }
+
+    #[test]
+    fn a_target_that_matches_twice_is_refused_with_the_count() {
+        let err = apply_edit("x = 1\nx = 1\nx = 1\n", "x = 1", "x = 2", "x.lua").unwrap_err();
+        assert!(err.contains("3 times") && err.contains("x.lua"), "{err}");
+    }
+
+    #[test]
+    fn multi_line_targets_match_a_crlf_file_and_keep_its_endings() {
+        let file = "local a = 1\r\nlocal b = 2\r\nlocal c = 3\r\n";
+        let out = apply_edit(file, "local a = 1\nlocal b = 2\n", "local a = 10\nlocal b = 20\n", "x.lua").unwrap();
+        assert_eq!(out, "local a = 10\r\nlocal b = 20\r\nlocal c = 3\r\n");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_kept() {
+        let file = "\u{feff}if x then\r\n  y()\r\nend\r\n";
+        let out = apply_edit(file, "if x then\n  y()\n", "if x then\n  z()\n", "x.lua").unwrap();
+        assert_eq!(out, "\u{feff}if x then\r\n  z()\r\nend\r\n");
+    }
+
+    #[test]
+    fn a_single_line_edit_in_a_crlf_file_gets_crlf_breaks() {
+        let file = "a\r\nb\r\n";
+        assert_eq!(apply_edit(file, "b", "b\nc", "x.lua").unwrap(), "a\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn missing_text_says_so() {
+        let err = apply_edit("a\r\nb\r\n", "nope", "x", "x.lua").unwrap_err();
+        assert!(err.starts_with("Could not find the text to replace in x.lua"), "{err}");
+        // Twice after normalising line endings counts as twice.
+        let err = apply_edit("a\r\nb\r\nx\r\na\r\nb\r\n", "a\nb", "z", "x.lua").unwrap_err();
+        assert!(err.contains("2 times"), "{err}");
+    }
+
+    #[test]
+    fn an_identical_edit_is_blocked_after_the_first_time_it_applied() {
+        let mut guard = RepeatGuard::default();
+        let args = r#"{"path":"a.lua","target":"x","replacement":"xx"}"#;
+        assert!(guard.check("edit_file", args).is_none());
+        guard.applied("edit_file", args);
+        let (out, ok, _) = guard.check("edit_file", args).expect("second identical edit is refused");
+        assert!(!ok && out.contains("already applied"), "{out}");
+
+        // A different change to the same file in between makes it a fresh change again.
+        let other = r#"{"path":"a.lua","target":"xx","replacement":"x"}"#;
+        assert!(guard.check("edit_file", other).is_none());
+        guard.applied("edit_file", other);
+        assert!(guard.check("edit_file", args).is_none());
+    }
+
+    #[test]
+    fn a_failed_edit_may_be_retried_but_not_forever() {
+        let mut guard = RepeatGuard::default();
+        let args = r#"{"path":"a.lua","target":"nope","replacement":"x"}"#;
+        assert!(guard.check("edit_file", args).is_none());
+        assert!(guard.check("edit_file", args).is_none());
+        assert!(guard.check("edit_file", args).is_some(), "the third identical try is stopped");
+        let read = r#"{"path":"a.lua"}"#;
+        assert!(guard.check("read_file", read).is_none());
+    }
+
+    #[test]
+    fn big_tool_results_are_cut_with_a_note() {
+        let out = "row\n".repeat(10_000);
+        let capped = cap_tool_output(out.clone(), 1_000);
+        assert!(capped.len() < 1_300);
+        assert!(capped.contains("[Cut here to save room"));
+        assert_eq!(cap_tool_output("short".into(), 1_000), "short");
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::*;
+
+    #[test]
+    fn star_stays_inside_one_name() {
+        assert!(glob_match("*.lua", "main.lua"));
+        assert!(!glob_match("*.lua", "client/main.lua"));
+        assert!(glob_match("client/*.lua", "client/main.lua"));
+        assert!(!glob_match("client/*.lua", "client/sub/main.lua"));
+        assert!(!glob_match("*.lua", "main.luac"));
+    }
+
+    #[test]
+    fn double_star_spans_folders() {
+        assert!(glob_match("**/*.lua", "main.lua"));
+        assert!(glob_match("**/*.lua", "a/b/c/main.lua"));
+        assert!(glob_match("**/server/*.lua", "res/bcc-stables/server/main.lua"));
+        assert!(!glob_match("**/server/*.lua", "res/bcc-stables/client/main.lua"));
+        assert!(glob_match("res/**", "res/x/y.sql"));
+        assert!(glob_match("res/**/y.sql", "res/y.sql"));
+    }
+
+    #[test]
+    fn question_mark_is_one_character_and_case_is_ignored() {
+        assert!(glob_match("v?.lua", "v1.lua"));
+        assert!(!glob_match("v?.lua", "v10.lua"));
+        assert!(glob_match("FXMANIFEST.LUA", "fxmanifest.lua"));
+        assert!(glob_match("Client\\*.lua", "client/a.lua"));
+        assert!(glob_match("./client/*.lua", "client/a.lua"));
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn without_the_panel_a_step_that_needs_an_ok_is_refused() {
+        let cancel = AtomicBool::new(false);
+        let (out, ok, _) = ask_user(None, &cancel, &|_| {}, "Scout wants to reload x on your server.").unwrap();
+        assert!(!ok && out.contains("OK"), "{out}");
+    }
+
+    fn ask_with(allow: bool) -> (Option<(String, bool, String)>, Vec<AgentStreamEvent>) {
+        let broker = Arc::new(ApprovalBroker::new());
+        let cancel = AtomicBool::new(false);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let b2 = broker.clone();
+        let s2 = seen.clone();
+        let on_event = move |ev: AgentStreamEvent| {
+            if ev.kind == "approval" {
+                let id = ev.tool.clone().unwrap();
+                let b3 = b2.clone();
+                std::thread::spawn(move || b3.answer(&id, allow));
+            }
+            s2.lock().unwrap().push(ev);
+        };
+        let out = ask_user(Some(&broker), &cancel, &on_event, "Scout wants to reload bcc-stables on your server.");
+        let events = seen.lock().unwrap().clone();
+        (out, events)
+    }
+
+    #[test]
+    fn allow_lets_the_step_run_and_deny_tells_the_model() {
+        let (out, events) = ask_with(true);
+        assert!(out.is_none());
+        assert_eq!(events[0].kind, "approval");
+        assert_eq!(events[0].message, "Scout wants to reload bcc-stables on your server.");
+        assert_eq!((events[1].kind.as_str(), events[1].ok), ("approval_done", Some(true)));
+
+        let (out, _) = ask_with(false);
+        let (text, ok, summary) = out.unwrap();
+        assert!(!ok && text.contains("you chose Deny") && summary == "The user said no", "{text}");
     }
 }

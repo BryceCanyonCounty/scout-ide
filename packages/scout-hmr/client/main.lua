@@ -1,39 +1,22 @@
--- Scout IDE — Client Auto-Cleanup, Character/Session Replay & Tier 3 Hot-Patch
+-- Scout IDE Live Reload (client side): cleanup before a reload and one scoped event after it.
+--
+-- After a reload this fires, on this client only:
+--   'scout-hmr:resourceRestarted' (resourceName)
+-- once for every script that was restarted. A script that needs to set itself up again for a
+-- player who is already in game can opt in:
+--
+--   AddEventHandler('scout-hmr:resourceRestarted', function(name)
+--       if name ~= GetCurrentResourceName() then return end
+--       -- rebuild prompts, blips, menus...
+--   end)
+--
+-- Framework "character loaded" events are NOT replayed: replaying them would re-run the setup of
+-- every other script on the server. This resource never receives or runs code.
 local trackedPrompts = {}
 local trackedBlips = {}
 local trackedEntities = {}
 
-local sessionSnapshot = {
-    framework = nil,
-    charId = nil,
-    vorpChar = nil,
-    featherSession = nil,
-    rsgLoaded = false,
-    redemLoaded = false,
-}
-
--- Snapshot framework boot events so reloaded resources never wait forever for a relog
-RegisterNetEvent('vorp:SelectedCharacter', function(charId)
-    sessionSnapshot.framework = 'vorp'
-    sessionSnapshot.charId = charId
-end)
-
-RegisterNetEvent('RSGCore:Client:OnPlayerLoaded', function()
-    sessionSnapshot.framework = 'rsg'
-    sessionSnapshot.rsgLoaded = true
-end)
-
-RegisterNetEvent('redemrp_charselect:SpawnCharacter', function()
-    sessionSnapshot.framework = 'redem'
-    sessionSnapshot.redemLoaded = true
-end)
-
-RegisterNetEvent('feather-character:client:spawned', function(session)
-    sessionSnapshot.framework = 'feather'
-    sessionSnapshot.featherSession = session
-end)
-
--- Optional exports resources can call to register handles for automatic HMR teardown
+-- Optional exports resources can call to register handles for automatic cleanup on reload
 exports('TrackPrompt', function(resourceName, promptHandle)
     trackedPrompts[resourceName] = trackedPrompts[resourceName] or {}
     table.insert(trackedPrompts[resourceName], promptHandle)
@@ -92,54 +75,30 @@ RegisterNetEvent('scout-hmr:client:beforeReload', function(res, dependents)
     end
 end)
 
-RegisterNetEvent('scout-hmr:client:afterReload', function(res, dependents, ok)
+RegisterNetEvent('scout-hmr:client:afterReload', function(res, restarted, ok)
     if not ok then
         TriggerServerEvent('scout-hmr:server:clientTelemetry', {
             level = 'error',
-            source = 'client',
-            message = ('Reload failed for %s'):format(res),
+            message = ('Could not reload %s'):format(tostring(res)),
         })
         return
     end
 
-    -- Replay active framework session so the freshly reloaded script initializes immediately
-    if sessionSnapshot.framework == 'vorp' and sessionSnapshot.charId then
-        TriggerEvent('vorp:SelectedCharacter', sessionSnapshot.charId)
-    elseif sessionSnapshot.framework == 'rsg' and sessionSnapshot.rsgLoaded then
-        TriggerEvent('RSGCore:Client:OnPlayerLoaded')
-    elseif sessionSnapshot.framework == 'feather' and sessionSnapshot.featherSession then
-        TriggerEvent('feather-character:client:spawned', sessionSnapshot.featherSession)
-    elseif sessionSnapshot.framework == 'redem' and sessionSnapshot.redemLoaded then
-        TriggerEvent('redemrp_charselect:SpawnCharacter')
+    if type(restarted) == 'table' then
+        for _, name in ipairs(restarted) do
+            if type(name) == 'string' then
+                -- The game may still be loading the script's client files: wait until it has
+                -- started (its handlers are registered) before telling it, for up to 10 seconds.
+                CreateThread(function()
+                    local waited = 0
+                    while GetResourceState(name) ~= 'started' and waited < 10000 do
+                        Wait(50)
+                        waited = waited + 50
+                    end
+                    Wait(0)
+                    TriggerEvent('scout-hmr:resourceRestarted', name)
+                end)
+            end
+        end
     end
-
-    TriggerEvent('scout-hmr:reloaded', res, dependents)
-    TriggerServerEvent('scout-hmr:server:clientTelemetry', {
-        level = 'hmr',
-        source = 'client',
-        message = ('Client replayed %s session for %s'):format(sessionSnapshot.framework or 'standalone', res),
-    })
-end)
-
--- Tier 3: Lua config/module hot-patch receiver
-RegisterNetEvent('scout-hmr:client:hotPatch', function(res, file, code)
-    local chunk, err = load(code, '@' .. res .. '/' .. file)
-    if not chunk then
-        TriggerServerEvent('scout-hmr:server:clientTelemetry', {
-            level = 'error',
-            source = 'client',
-            message = ('Hot-patch syntax error in %s/%s: %s'):format(res, file, tostring(err)),
-        })
-        return
-    end
-    local ok, runErr = pcall(chunk)
-    if not ok then
-        TriggerServerEvent('scout-hmr:server:clientTelemetry', {
-            level = 'error',
-            source = 'client',
-            message = ('Hot-patch runtime error in %s/%s: %s'):format(res, file, tostring(runErr)),
-        })
-        return
-    end
-    TriggerEvent('scout-hmr:hotPatched', res, file)
 end)
