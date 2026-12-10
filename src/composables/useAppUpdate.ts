@@ -118,7 +118,7 @@ export async function checkForAppUpdate(quiet = false) {
   try {
     found = await check({ timeout: 30_000 });
   } catch (err) {
-    if (!superseded() && !quiet) fail('check', `Could not check for updates. ${friendlyError(err)}`);
+    if (!superseded() && !quiet) fail('check', checkFailure(err));
     return;
   }
   if (superseded()) {
@@ -230,6 +230,18 @@ export function dismissAppUpdate() {
     appUpdate.status = restingStatus();
     appUpdate.error = '';
   }
+}
+
+/**
+ * What to say when a check fails. The updater's own text for a releases page it cannot read
+ * ("Could not fetch a valid release JSON from the remote") covers no release published yet,
+ * a page that cannot be reached, and being offline.
+ */
+function checkFailure(err: unknown): string {
+  if (/valid release JSON/i.test(String((err as { message?: unknown })?.message ?? err))) {
+    return 'Could not check for updates. Scout IDE could not reach its releases page, or no release has been published yet. Try again later.';
+  }
+  return `Could not check for updates. ${friendlyError(err)}`;
 }
 
 /** Call once at launch: reads the version, then checks shortly after start and every few hours. */
