@@ -5,7 +5,7 @@
 Security fixes are applied to the latest release on the `main` branch of `BryceCanyonCounty/scout-ide`.
 
 ## Security Design Principles
-- **API keys stay in memory only.** Cloud provider keys (Anthropic, OpenAI, OpenRouter, Gemini, custom endpoints) are never written to disk, logs or `localStorage`.
+- **API keys are encrypted by Windows.** A cloud provider key (Anthropic, OpenAI, OpenRouter, Gemini or a custom endpoint) is saved in Windows Credential Manager, which encrypts it with DPAPI so only your Windows account on this computer can read it. If Credential Manager is full, the key is sealed the same way in a file under `%LOCALAPPDATA%\scout-ide\keys`. A key is never written in plain text to settings, logs, `localStorage` or git, and after you save it the key does not go back into the app's window. **Remove Key** in Settings → Models deletes it.
 - **Local first.** The RedLookup database, the Lua simulator, the RedM checker and the optional built-in model all run on your machine. The app goes online only to fetch updates, the built-in model, newer RedLookup data, map tiles, and a cloud model you chose to set up.
 - **Scout stays inside your folder.** Every path the model asks to read or write is resolved against the folder you opened. Paths that leave it (including through `..`, absolute paths, links and junctions) are refused, and so are writes into `.git`.
 - **Every edit can be undone.** Before Scout or Replace in Files changes a file, an exact copy of the original bytes is kept, so the change can be reviewed and put back in one click.
@@ -16,6 +16,7 @@ Security fixes are applied to the latest release on the `main` branch of `BryceC
 - **Updates are signed.** Installed copies only accept updates signed with the project's key.
 
 ## Known Limitations
+- Windows encryption protects saved keys from other Windows accounts and other computers. It does not protect them from programs running under your own Windows account, which can ask Windows to decrypt them. Remove a key you no longer use.
 - The main window's policy allows inline styles (`style-src 'unsafe-inline'`), because the editor, the map and Vue set styles directly on elements. Scripts are not allowed inline.
 - The Interface preview runs your page under relaxed rules, as the game does: it can load scripts from any web address it links to. Only preview pages you trust, as you would only run resources you trust on your server.
 - The policy applies to the installed app. `npm run tauri dev` loads the page from the Vite dev server, where Tauri does not apply it.
