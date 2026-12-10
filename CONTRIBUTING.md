@@ -39,7 +39,7 @@ Use the [first-resource walkthrough](docs/first-resource.md) as a smoke test. Yo
 | RedLookup and Lua diagnostics | [`src-tauri/src/redlookup/`](src-tauri/src/redlookup/) and [`src-tauri/src/analyzer/`](src-tauri/src/analyzer/) |
 | Lua simulation and Live Reload | [`src-tauri/src/hmr/`](src-tauri/src/hmr/) and [the RedM companion resource](packages/scout-hmr/) |
 | Scout agent and bundled framework skills | [`src-tauri/src/harness/`](src-tauri/src/harness/) and [`src/components/agent/`](src/components/agent/) |
-| Model training and evaluation | [`packages/slm-training/`](packages/slm-training/) |
+| Model training and evaluation | [Scout model training](https://github.com/BryceCanyonCounty/scout-model-training) (maintainer access) |
 
 Vue components use `<script setup lang="ts">`. Follow nearby code for component structure and keep frontend bindings in sync with the Rust command whenever you change its arguments or return type.
 
