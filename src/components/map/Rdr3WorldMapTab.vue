@@ -167,15 +167,18 @@ function isShown(f: MapFeature): boolean {
   return activeLayer.value === 'all' || mapLayerOf(f) === activeLayer.value;
 }
 
-/** What the list shows: the chosen kind, narrowed by the search box (name or model). */
-const listedFeatures = computed(() => {
+/** Whether an item matches the search box (name or model). Empty search matches everything. */
+function matchesQuery(f: MapFeature): boolean {
   const q = listQuery.value.trim().toLowerCase();
-  return mapFeatures.value.filter(
-    (f) =>
-      isShown(f) &&
-      (!q || featureTitle(f).toLowerCase().includes(q) || (f.kind === 'blip' && (f.model ?? '').includes(q)))
-  );
-});
+  return !q || featureTitle(f).toLowerCase().includes(q) || (f.kind === 'blip' && (f.model ?? '').includes(q));
+}
+
+/** What the list and the map show: the chosen kind, narrowed by the search box. */
+const listedFeatures = computed(() => mapFeatures.value.filter((f) => isShown(f) && matchesQuery(f)));
+
+/** Past this many markers, labels show only for the selected one and on hover, so they stay readable. */
+const QUIET_LABELS_OVER = 24;
+const labelsQuiet = computed(() => listedFeatures.value.length > QUIET_LABELS_OVER);
 
 function chooseLayer(layer: MapLayer | 'all') {
   // Choosing the kind already shown goes back to everything.
@@ -382,6 +385,8 @@ function makePinIcon(color: string, label: string, selected: boolean, sprite?: s
   lbl.className = 'lbl';
   lbl.textContent = label;
   pin.appendChild(lbl);
+  // Read out even when a crowded map hides the visible label.
+  pin.setAttribute('aria-label', label);
   return L.divIcon({
     className: 'scout-map-pin-wrap',
     html: pin,
@@ -432,7 +437,7 @@ function renderOverlays() {
   overlayGroup.clearLayers();
 
   for (const feat of mapFeatures.value) {
-    if (!isShown(feat)) continue;
+    if (!isShown(feat) || !matchesQuery(feat)) continue;
     const isSel = feat.id === mapStudioState.selectedId;
 
     // 1. BLIP MARKER (60fps Draggable with real RedLookup RDR3 blip sprite!)
@@ -968,7 +973,7 @@ async function copyLua() {
 }
 
 watch(() => mapStudioState.tileTheme, (t) => applyTileLayer(t));
-watch([mapFeatures, () => mapStudioState.selectedId, activeLayer], () => renderOverlays(), { deep: true });
+watch([mapFeatures, () => mapStudioState.selectedId, activeLayer, listQuery], () => renderOverlays(), { deep: true });
 watch(draftPolyPoints, () => renderDraftPoly(), { deep: true });
 watch(
   () => mapStudioState.focusRequestId,
@@ -1225,7 +1230,7 @@ onBeforeUnmount(() => {
         <!-- Left Rail: Layers + Quick Town Jump -->
         <aside class="map-rail">
           <div class="rail-sec">
-            <div class="sec-head"><span class="sec-title"><Layers :size="13" /> On the map ({{ mapFeatures.length }})</span></div>
+            <div class="sec-head"><span class="sec-title"><Layers :size="13" /> On the map ({{ listedFeatures.length === mapFeatures.length ? mapFeatures.length : `${listedFeatures.length} of ${mapFeatures.length}` }})</span></div>
             <p v-if="mapFeatures.length === 0" class="rail-empty">
               Nothing on the map yet. Pick a tool above, then click the map.
             </p>
@@ -1338,7 +1343,7 @@ onBeforeUnmount(() => {
 
         <!-- Center Real Leaflet RDR2 Map Stage -->
         <div class="map-stage" :class="`tool-${mapStudioState.activeTool}`">
-          <div ref="mapHostEl" class="leaflet-host"></div>
+          <div ref="mapHostEl" class="leaflet-host" :class="{ 'labels-quiet': labelsQuiet }"></div>
 
           <!-- Live Calibrated Coordinate HUD -->
           <div class="coord-float mono">
@@ -2137,6 +2142,10 @@ onBeforeUnmount(() => {
 :deep(.scout-pin.layer-vehicle .dot) { border-radius: 3px; transform: rotate(45deg) scale(0.85); }
 :deep(.scout-pin.layer-ped .dot) { border-radius: 50% 50% 3px 3px; }
 :deep(.scout-pin.layer-location .dot) { width: 11px; height: 11px; background: #121110; border: 3px solid var(--pin); }
+/* A crowded map shows the selected label and the one under the pointer; the rest stay hidden. */
+.labels-quiet :deep(.scout-pin:not(.sel) .lbl) { display: none; }
+.labels-quiet :deep(.scout-map-pin-wrap:hover) { z-index: 1000 !important; }
+.labels-quiet :deep(.scout-map-pin-wrap:hover .lbl) { display: inline-block; }
 :deep(.scout-pin .lbl) {
   padding: 2px 7px;
   border-radius: 5px;

@@ -524,7 +524,12 @@ export function parseSpatialFeaturesFromLua(
           .replace(/\b\w/g, (c) => c.toUpperCase())
       : '';
     const parentKey = varName ? tableKeyAt(start) : '';
-    const { role, model } = classifyPoint(lineText, varName, modelIn(lineText), sites, parentKey);
+    // A config entry often spreads over several lines: { name = ..., model = ..., coords = ... }.
+    // Its model is the entry's own position only for a generic field: in npc = { model, hintBox },
+    // the hint box is not where the npc model stands.
+    const entry = varName ? entryFields(src, start) : { label: '', model: undefined };
+    const entryModel = GENERIC_COORD_NAMES.has(varName.toLowerCase()) ? entry.model : undefined;
+    const { role, model } = classifyPoint(lineText, varName, modelIn(lineText) ?? entryModel, sites, parentKey);
     pushPoint(
       start,
       m[0],
@@ -534,7 +539,7 @@ export function parseSpatialFeaturesFromLua(
       m[5] ? parseFloat(m[5]) : 0,
       role,
       model,
-      prettyVar || labelFromTableLine(lineText)
+      prettyVar || labelFromTableLine(lineText) || entry.label
     );
   }
 
@@ -639,6 +644,53 @@ function modelIn(text: string, inSpawnCall = false): string | undefined {
 function labelFromTableLine(line: string): string {
   const m = line.match(/\b(?:name|label|title)\s*=\s*['"]([^'"<>`\\\r\n]{2,48})['"]/i);
   return m ? sanitizeMapName(m[1], '') : '';
+}
+
+/** How far around a point to look for the rest of its table entry. */
+const ENTRY_REACH = 1500;
+
+/**
+ * The name and model of the table entry a point sits in, read from its sibling fields:
+ * `{ name = 'Flora', number = 'Card #1', model = 's_inv_card', coords = vector3(...) }` gives
+ * "Flora · Card #1". Nested tables are skipped, so a child's name is not taken for the entry's.
+ */
+function entryFields(src: string, offset: number): { label: string; model?: string } {
+  let open = -1;
+  for (let i = offset - 1, depth = 0; i >= Math.max(0, offset - ENTRY_REACH); i--) {
+    if (src[i] === '}') depth++;
+    else if (src[i] === '{') {
+      if (depth === 0) {
+        open = i;
+        break;
+      }
+      depth--;
+    }
+  }
+  if (open === -1) return { label: '' };
+  let close = -1;
+  for (let i = offset, depth = 0; i < Math.min(src.length, offset + ENTRY_REACH); i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') {
+      if (depth === 0) {
+        close = i;
+        break;
+      }
+      depth--;
+    }
+  }
+  if (close === -1) return { label: '' };
+  let body = src.slice(open + 1, close);
+  for (let prev = ''; prev !== body; ) {
+    prev = body;
+    body = body.replace(/\{[^{}]*\}/g, ' ');
+  }
+  const field = (names: string) =>
+    body.match(new RegExp(`\\b(?:${names})\\s*=\\s*['"]([^'"<>\`\\\\\\r\\n]{1,48})['"]`, 'i'))?.[1] ?? '';
+  const name = sanitizeMapName(field('name|label|title'), '');
+  const number = sanitizeMapName(field('number|id'), '');
+  const model = body.match(/\bmodel\s*=\s*['"`]([A-Za-z0-9_]{3,64})['"`]/)?.[1]?.toLowerCase();
+  const label = name && number && !name.includes(number) ? `${name} · ${number}` : name || number;
+  return { label, model };
 }
 
 /** Line number (from 1) of an offset, after one pass over the source. */
