@@ -9,13 +9,6 @@ Thumbs.db
 *.log
 __pycache__/
 *.pyc
-packages/slm-training/raw_corpus/
-packages/slm-training/checkpoints/
-packages/slm-training/merged/
-packages/slm-training/.venv/
-packages/slm-training/llama_cpp_convert/
-packages/slm-training/*.jsonl
-packages/slm-training/dataset_stats.json
 src-tauri/binaries/*.gguf
 src-tauri/binaries/llama-server*
 .env
