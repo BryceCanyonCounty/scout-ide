@@ -439,7 +439,7 @@ const updateHeadline = computed(() => {
     case 'current':
       return 'You have the newest version.';
     case 'error':
-      return appUpdate.error;
+      return updateError.value.headline;
     default:
       return 'Scout IDE checks for updates by itself when it starts.';
   }
@@ -447,10 +447,23 @@ const updateHeadline = computed(() => {
 const updatePercent = computed(() =>
   appUpdate.total > 0 ? Math.min(100, Math.round((appUpdate.received / appUpdate.total) * 100)) : 0
 );
-const updateLastChecked = computed(() =>
-  appUpdate.lastChecked
-    ? `Last checked ${new Date(appUpdate.lastChecked).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
-    : ''
+/** An error's first sentence is the headline; the rest explains it on the line below. */
+const updateError = computed(() => {
+  const text = appUpdate.error;
+  const end = text.indexOf('. ');
+  return end > 0 ? { headline: text.slice(0, end + 1), detail: text.slice(end + 2) } : { headline: text, detail: '' };
+});
+
+/** "You have version 0.1.0 · Last checked 10:41 PM": the installed version sits with the update controls. */
+const updateDetail = computed(() =>
+  [
+    appUpdate.currentVersion ? `You have version ${appUpdate.currentVersion}` : '',
+    appUpdate.lastChecked
+      ? `Last checked ${new Date(appUpdate.lastChecked).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
 );
 
 watch(
@@ -1711,14 +1724,14 @@ onMounted(() => {
               <h1>Updates</h1>
               <p>Scout IDE keeps itself up to date. You choose when it restarts.</p>
             </div>
-            <span v-if="appUpdate.currentVersion" class="pill">Version {{ appUpdate.currentVersion }}</span>
           </div>
 
           <section class="card" :class="{ highlighted: appUpdate.status === 'available' || appUpdate.status === 'ready' }">
             <div class="card-head">
               <div>
                 <h3 role="status">{{ updateHeadline }}</h3>
-                <div v-if="updateLastChecked" class="sub">{{ updateLastChecked }}</div>
+                <div v-if="appUpdate.status === 'error' && updateError.detail" class="sub">{{ updateError.detail }}</div>
+                <div v-if="updateDetail" class="sub">{{ updateDetail }}</div>
               </div>
               <!-- This page stands in for the popup while it is open, so every step has its button here too.
                    Restart Now goes through installAppUpdate(), which settles unsaved work first. -->
