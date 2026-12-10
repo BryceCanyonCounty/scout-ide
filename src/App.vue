@@ -3957,6 +3957,7 @@ const bootMessage = ref('Starting Scout IDE…');
 
 let hmrPollInterval: number | null = null;
 let unlistenRedlookup: UnlistenFn | null = null;
+let unlistenOpenFolder: UnlistenFn | null = null;
 let unlistenDragDrop: UnlistenFn | null = null;
 let unlistenCloseRequested: UnlistenFn | null = null;
 const osDragHover = ref(false);
@@ -4020,6 +4021,10 @@ onMounted(async () => {
       inspectActiveTab();
       showToast(`RedLookup data is ready (${ev.payload.total.toLocaleString()} entries).`);
     });
+    // Scout IDE was started again with a folder (for example from Explorer): open it here.
+    unlistenOpenFolder = await listen<string>('scout-open-folder', (ev) => {
+      if (ev.payload) void openWorkspace(ev.payload);
+    });
     try {
       unlistenDragDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
         if (event.payload.type === 'enter' || event.payload.type === 'over') {
@@ -4053,7 +4058,11 @@ onMounted(async () => {
   ]);
   if (st) stats.value = st;
   detectedServers.value = servers;
-  if (isTauriRuntime() && prefs.reopenLastWorkspace && !workspaceRoot.value) {
+  // A folder named when Scout IDE was started wins over reopening the last one.
+  const launchFolder = await backend.launchFolder().catch(() => null);
+  if (launchFolder) {
+    await openWorkspace(launchFolder);
+  } else if (isTauriRuntime() && prefs.reopenLastWorkspace && !workspaceRoot.value) {
     const last = getLastWorkspacePath();
     if (last) {
       await openWorkspace(last, { silent: true });
@@ -4070,6 +4079,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown);
   window.removeEventListener('click', onGlobalClick);
   unlistenRedlookup?.();
+  unlistenOpenFolder?.();
   unlistenDragDrop?.();
   unlistenCloseRequested?.();
   window.removeEventListener('beforeunload', warnBeforeBrowserUnload);

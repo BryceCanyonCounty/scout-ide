@@ -466,6 +466,14 @@ const updateDetail = computed(() =>
     .join(' · ')
 );
 
+async function openLogsFolder() {
+  try {
+    await backend.openLogsFolder();
+  } catch (err) {
+    emit('toast', `Could not open the logs folder. ${friendlyError(err)}`);
+  }
+}
+
 watch(
   () => section.value === 'updates',
   (open) => (appUpdate.pageOpen = open),
@@ -1731,7 +1739,17 @@ onMounted(() => {
               <div>
                 <h3 role="status">{{ updateHeadline }}</h3>
                 <div v-if="appUpdate.status === 'error' && updateError.detail" class="sub">{{ updateError.detail }}</div>
-                <div v-if="updateDetail" class="sub">{{ updateDetail }}</div>
+                <div v-if="updateDetail" class="sub">
+                  {{ updateDetail }} ·
+                  <button
+                    type="button"
+                    class="link-btn"
+                    title="Scout IDE's log files, to attach to a bug report. They stay on this computer."
+                    @click="openLogsFolder"
+                  >
+                    Open Logs Folder
+                  </button>
+                </div>
               </div>
               <!-- This page stands in for the popup while it is open, so every step has its button here too.
                    Restart Now goes through installAppUpdate(), which settles unsaved work first. -->

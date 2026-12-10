@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod harness;
 pub mod procguard;
 pub mod hmr;
+pub mod logging;
 pub mod preview;
 pub mod redlookup;
 pub mod release;
@@ -239,6 +240,52 @@ fn delete_path_cmd(path: String, permanent: Option<bool>) -> Result<(), String> 
 #[tauri::command(async)]
 fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
     reveal_in_os_explorer(&PathBuf::from(path)).map_err(|e| format!("{e:#}"))
+}
+
+/// Opens the folder that holds Scout IDE's log files, with the current log selected.
+#[tauri::command(async)]
+fn open_logs_folder_cmd() -> Result<(), String> {
+    let dir = logging::logs_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create the logs folder. {e}"))?;
+    let file = logging::log_file();
+    let target = if file.is_file() { file } else { dir };
+    reveal_in_os_explorer(&target).map_err(|e| format!("{e:#}"))
+}
+
+/// Writes an error the app's page did not handle to the log (see `logging::page_error_line`).
+#[tauri::command]
+fn log_page_error_cmd(message: String, stack: Option<String>, context: Option<String>) {
+    log::error!(target: "page", "{}", logging::page_error_line(&message, stack.as_deref(), context.as_deref()));
+}
+
+/// A folder passed on the command line when Scout IDE was started, if there is one.
+#[tauri::command(async)]
+fn launch_folder_cmd() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir().ok()?;
+    launch_folder(&args, &cwd).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// The first argument after the program name that names an existing folder. A relative path is
+/// taken from `cwd`, the folder the launch came from.
+fn launch_folder(args: &[String], cwd: &Path) -> Option<PathBuf> {
+    args.iter()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .map(|a| {
+            let p = PathBuf::from(a.trim_matches('"'));
+            if p.is_absolute() { p } else { cwd.join(p) }
+        })
+        .find(|p| p.is_dir())
+}
+
+/// Brings the main window back when Scout IDE is started a second time.
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }
 
 #[tauri::command(async)]
@@ -1011,6 +1058,7 @@ fn redlookup_data_to_load(engine: &RedLookupEngine, app: &AppHandle) -> Option<(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    logging::install_panic_hook();
     let data_root = app_data_root();
     let _ = std::fs::create_dir_all(&data_root);
 
@@ -1032,7 +1080,29 @@ pub fn run() {
         agent_approvals: Arc::new(ApprovalBroker::new()),
     };
 
-    tauri::Builder::default()
+    let mut context = tauri::generate_context!();
+    // The single-instance lock is named after the app identifier. A development build gets its own
+    // identifier so it runs beside an installed Scout IDE instead of handing off to it.
+    if cfg!(debug_assertions) {
+        context.config_mut().identifier.push_str(".dev");
+    }
+
+    let mut builder = tauri::Builder::default();
+    // First, so a second launch is caught before anything else starts: it hands its arguments to
+    // this instance and exits.
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            log::info!("Scout IDE was started again; showing the open window.");
+            show_main_window(app);
+            if let Some(folder) = launch_folder(&args, Path::new(&cwd)) {
+                let _ = app.emit("scout-open-folder", folder.to_string_lossy().into_owned());
+            }
+        }));
+    }
+
+    builder
+        .plugin(logging::plugin())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
@@ -1045,6 +1115,12 @@ pub fn run() {
             preview::handle_request(&state, &request)
         })
         .setup(move |app| {
+            log::info!(
+                "Scout IDE {} started on {} {}",
+                app.package_info().version,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
             // App updates: signed installers from the project's GitHub releases.
             #[cfg(desktop)]
             app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
@@ -1082,6 +1158,9 @@ pub fn run() {
             rename_path_cmd,
             delete_path_cmd,
             reveal_in_explorer_cmd,
+            open_logs_folder_cmd,
+            log_page_error_cmd,
+            launch_folder_cmd,
             search_workspace_text,
             replace_workspace_text_cmd,
             scaffold_resource_cmd,
@@ -1146,12 +1225,13 @@ pub fn run() {
             package_resource_zip_cmd,
             preview::set_interface_preview_cmd,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running Scout IDE")
         .run(|app, event| {
             // Tauri ends the process without dropping app state, so the built-in model and a
             // server started from the IDE have to be stopped here or they are left running.
             if let tauri::RunEvent::Exit = event {
+                log::info!("Scout IDE is closing.");
                 if let Some(state) = app.try_state::<AppState>() {
                     state.agent_runs.stop_all();
                     state.slm.stop_local_slm();
@@ -1159,4 +1239,33 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_folder_picks_the_first_existing_folder() {
+        let base = std::env::temp_dir().join(format!("scout-ide-launch-test-{}", std::process::id()));
+        let folder = base.join("my_script");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = base.join("fxmanifest.lua");
+        std::fs::write(&file, "").unwrap();
+        let args = |rest: &[&str]| {
+            std::iter::once("scout-ide.exe").chain(rest.iter().copied()).map(String::from).collect::<Vec<_>>()
+        };
+
+        // No arguments, only flags, or only a file: nothing to open.
+        assert_eq!(launch_folder(&args(&[]), &base), None);
+        assert_eq!(launch_folder(&args(&["--flag"]), &base), None);
+        assert_eq!(launch_folder(&args(&[file.to_str().unwrap()]), &base), None);
+        // The program path itself is never taken as the folder.
+        assert_eq!(launch_folder(&[base.to_string_lossy().into_owned()], &base), None);
+        // An absolute folder, and a relative one taken from the launch folder.
+        assert_eq!(launch_folder(&args(&[folder.to_str().unwrap()]), Path::new("C:\\")), Some(folder.clone()));
+        assert_eq!(launch_folder(&args(&["--flag", "my_script"]), &base), Some(base.join("my_script")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

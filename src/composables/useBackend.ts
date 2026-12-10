@@ -830,6 +830,26 @@ export const backend = {
     return invoke<void>('reveal_in_explorer_cmd', { path });
   },
 
+  /** Opens the folder with Scout IDE's own log files, to attach to a bug report. */
+  async openLogsFolder(): Promise<void> {
+    return invoke<void>('open_logs_folder_cmd');
+  },
+
+  /**
+   * Writes an error the page did not handle to Scout IDE's log file. The backend leaves out long
+   * quoted text and anything shaped like a key, so pass the error as it is.
+   */
+  async logPageError(message: string, stack: string | null, context: string | null): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>('log_page_error_cmd', { message, stack, context });
+  },
+
+  /** A folder passed on the command line when Scout IDE was started, if there is one. */
+  async launchFolder(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string | null>('launch_folder_cmd');
+  },
+
   async searchWorkspaceText(
     rootPath: string,
     query: string,
