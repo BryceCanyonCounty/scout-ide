@@ -1,61 +1,66 @@
-# Contributing to Scout IDE *(by BCC Scripts)*
+# Contributing to Scout IDE
 
-Thank you for helping build the open-source RedM (`rdr3`) IDE & Agent Harness!
+Scout is built for people who develop RedM resources. Contributions can be as small as correcting a native lookup example, improving a template, or documenting a behavior that surprised you.
 
-## Development Setup (Windows)
+## Find something to work on
 
-### Prerequisites
-- **Node.js 20+**
-- **Rust (stable)** + **Visual Studio 2022 Build Tools** (`Desktop development with C++`)
-- **WebView2 Runtime** (pre-installed on Windows 10/11)
+- Check [open issues](https://github.com/BryceCanyonCounty/scout-ide/issues) and look for [good first issues](https://github.com/BryceCanyonCounty/scout-ide/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+- Open a [bug, feature, or documentation issue](https://github.com/BryceCanyonCounty/scout-ide/issues/new/choose) if the work needs discussion. For a larger change, outline the problem and your proposed approach before investing in implementation.
+- Small corrections can go straight to a pull request. Check the [Code of Conduct](CODE_OF_CONDUCT.md) and use the [security policy](SECURITY.md) for sensitive reports.
 
-### Run Locally
+## Set up on Windows
+
+Install these once:
+
+- [Git](https://git-scm.com/install/windows) and GitHub access to the repository.
+- [Node.js 22](https://nodejs.org/), which matches the Windows CI runner.
+- [Stable Rust](https://rustup.rs/) with the x64 MSVC toolchain.
+- Visual Studio 2022 Build Tools with **Desktop development with C++** and a Windows SDK, plus the WebView2 Runtime. See the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows).
+
+Fork the repository if GitHub offers that option. If you're collaborating in the shared repository, create a branch there. From your clone:
+
 ```powershell
-npm.cmd install
+git switch -c docs/clarify-first-resource
+npm.cmd ci
 .\dev.ps1
 ```
 
-### Run Tests & Production Builds
+The app opens in a native Tauri window. If Windows blocks the launcher script or Cargo cannot find MSVC, open **Developer PowerShell for VS 2022** and run `npm.cmd run tauri dev` from the repository root. If the dev server can't start, check whether another Scout dev session is using port `1420`.
+
+Use the [first-resource walkthrough](docs/first-resource.md) as a smoke test. You can edit the docs, build the frontend, use offline native search, and run the Lua simulator without an FXServer instance or AI credentials.
+
+## Find your way around
+
+| If you’re changing… | Start here |
+| --- | --- |
+| Desktop window, editor, or shortcuts | [`src/App.vue`](src/App.vue), [`src/components/editor/`](src/components/editor/), [`useKeybindings.ts`](src/composables/useKeybindings.ts) |
+| Resource Studio templates and tools | [`src/components/studio/`](src/components/studio/), [logic and SQL](src/components/flow/), [NUI](src/components/nui/), [map and zones](src/components/map/) |
+| Tauri commands and frontend bindings | [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs) and [`useBackend.ts`](src/composables/useBackend.ts) |
+| RedLookup and Lua diagnostics | [`src-tauri/src/redlookup/`](src-tauri/src/redlookup/) and [`src-tauri/src/analyzer/`](src-tauri/src/analyzer/) |
+| Lua simulation and Live Reload | [`src-tauri/src/hmr/`](src-tauri/src/hmr/) and [the RedM companion resource](packages/scout-hmr/) |
+| Scout agent and bundled framework skills | [`src-tauri/src/harness/`](src-tauri/src/harness/) and [`src/components/agent/`](src/components/agent/) |
+| Model training and evaluation | [`packages/slm-training/`](packages/slm-training/) |
+
+Vue components use `<script setup lang="ts">`. Follow nearby code for component structure and keep frontend bindings in sync with the Rust command whenever you change its arguments or return type.
+
+## Run the checks
+
+From the repository root:
+
 ```powershell
-# Frontend TypeScript & Vite bundle check
+npm.cmd run version:check
 npm.cmd run build
-
-# Rust backend unit tests
-cd src-tauri
-cargo test
-
-# Full standalone .exe + Windows NSIS & MSI installers
-npx tauri build --bundles nsis,msi -- --features custom-protocol
+cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 
-## Releasing a New Version
+The [Checks workflow](.github/workflows/ci.yml) runs version validation, the frontend build, and Rust tests on Windows. For a desktop UI change, launch the app and test the affected path with a small resource. For Live Reload, record the FXServer build and test against a development server.
 
-Installed copies of Scout IDE update themselves from this repository's GitHub releases, so a release is what users actually receive.
+## Open a pull request
 
-1. Set the version everywhere it lives (`package.json`, `package-lock.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`):
-   ```powershell
-   npm.cmd run version:set 0.2.0
-   ```
-2. Commit, merge to `main`, then tag and push the tag:
-   ```powershell
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-3. The **Release** workflow tests, builds and signs the installers and creates a **draft** release with `latest.json` attached.
-4. Edit the draft's description (users see it as "What's new" in the update popup), then **Publish** it. Updates reach users only after publishing.
+1. Push your branch and open a pull request against `main`. Link the issue if there is one.
+2. Describe what changed and give reviewers the steps and results needed to verify it. Add a screenshot for a visual change or a minimal Lua resource for a reproduction when it helps.
+3. Check attachments and diffs for provider keys, `.env` files, server credentials, private resources, and machine-specific paths. Leave generated databases and model weights out of commits.
 
-One-time setup, and things to know:
-- The workflow needs the repository secret `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if the key has one). The matching public key is in `src-tauri/tauri.conf.json`. Keep the private key backed up and never replace it: installed copies only accept updates signed with it.
-- Release files must be publicly downloadable, because the app reads `releases/latest/download/latest.json` without signing in.
-- To build installers on your own PC, point the build at the key first: `$env:TAURI_SIGNING_PRIVATE_KEY = "$HOME\.tauri\scout-ide.key"`. `.\dev.ps1` does not need it.
+## Releasing a new version
 
-## Great Ways to Contribute
-- **RedM Framework Skills:** Add or improve bundled `SKILL.md` guides in `src-tauri/src/harness/skills.rs` (VORP, Feather, BCC, RSG, RedEM:RP, `jo_libs`, `kibook`, `oxmysql`, `FeatherSQL`).
-- **Visual Flow & NUI Templates:** Add new RedM templates in `src/components/flow/flowModel.ts` and `src/components/nui/nuiDesignerModel.ts`.
-- **RedM Diagnostics & Linter Rules:** Add new static safety/resmon/hash rules in `src-tauri/src/analyzer/mod.rs` with unit tests.
-- **Map & PolyZone Enhancements:** Improve RDR3 coordinate tooling in `src/components/map/Rdr3WorldMapTab.vue`.
-
-## Pull Request Guidelines
-1. Keep PRs focused and include verification steps (`npm run build` and `cargo test`). The **Checks** workflow runs both on every pull request.
-2. Never commit API keys, `.env` files, personal filesystem paths, `.db` files, or `.gguf` weights.
-3. Follow the existing Vue 3 `<script setup lang="ts">` and Rust module structure.
+Maintainers can follow the [Windows release guide](docs/releasing.md) for version bumps, updater signing, and publishing.

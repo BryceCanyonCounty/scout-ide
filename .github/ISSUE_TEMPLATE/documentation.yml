@@ -1,0 +1,24 @@
+name: Documentation issue
+description: Flag a missing, confusing, or incorrect guide or example.
+title: "[Docs] "
+labels: [documentation]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Page or topic
+      description: Link the page or heading, or name the topic that's missing.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What should we clarify?
+      description: Tell us what you were trying to do and where the instructions fell short.
+    validations:
+      required: true
+  - type: textarea
+    id: correction
+    attributes:
+      label: Suggested wording or example
+      description: Include a corrected command or example if you have one.
