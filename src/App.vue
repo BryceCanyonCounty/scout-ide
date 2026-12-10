@@ -598,6 +598,7 @@ async function handleSaveStudioDiskFile(payload: { path: string; content: string
     const lower = payload.path.toLowerCase();
     if (lower.endsWith('.html')) {
       boundResourceHtml.value = payload.content;
+      boundResourceHtmlPath.value = payload.path;
     } else if (lower.endsWith('.lua')) {
       const tNorm = payload.path.replace(/\\/g, '/').toLowerCase();
       const kept = mapFeatures.value.filter(
@@ -819,6 +820,9 @@ function jumpToOutlineSymbol(sym: FileSymbol) {
 }
 
 function openNuiSplitSideBySide() {
+  // "Preview" next to an HTML file means that file, not the designer's layout.
+  nuiStudioState.designDirty = false;
+  nuiStudioState.studioMode = 'preview';
   const existing = tabs.value.find((t) => t.kind === 'nui-preview');
   if (existing) {
     splitTabId.value = existing.id;
@@ -1018,17 +1022,23 @@ function isHtmlCodeTab(t: OpenTab): boolean {
  * edited most recently, then the scratch page the designer writes to, then any open HTML file.
  */
 const boundResourceHtml = ref('');
+/** Where `boundResourceHtml` was read from, so the preview can load the files next to it. */
+const boundResourceHtmlPath = ref<string | null>(null);
 
-const liveNuiHtml = computed(() => {
+const liveNuiPage = computed<{ html: string; path: string | null }>(() => {
+  const fromTab = (t: OpenTab) => ({ html: t.content, path: t.path });
   const active = activeTab.value;
-  if (active && isHtmlCodeTab(active)) return active.content;
+  if (active && isHtmlCodeTab(active)) return fromTab(active);
   const recent = lastActiveHtmlTab.value;
-  if (recent && isHtmlCodeTab(recent) && tabs.value.includes(recent)) return recent.content;
-  if (boundResourceHtml.value) return boundResourceHtml.value;
+  if (recent && isHtmlCodeTab(recent) && tabs.value.includes(recent)) return fromTab(recent);
+  if (boundResourceHtml.value) return { html: boundResourceHtml.value, path: boundResourceHtmlPath.value };
   const scratch = tabs.value.find((t) => t.kind === 'code' && t.path === 'playground/web/index.html');
-  if (scratch) return scratch.content;
-  return tabs.value.find(isHtmlCodeTab)?.content ?? '';
+  if (scratch) return fromTab(scratch);
+  const any = tabs.value.find(isHtmlCodeTab);
+  return any ? fromTab(any) : { html: '', path: null };
 });
+const liveNuiHtml = computed(() => liveNuiPage.value.html);
+const liveNuiHtmlPath = computed(() => liveNuiPage.value.path);
 
 let toastTimer: number | null = null;
 const toastIsError = ref(false);
@@ -2065,6 +2075,7 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
   }
   const savedFeatures = designLoaded ? [...mapFeatures.value] : [];
   boundResourceHtml.value = '';
+  boundResourceHtmlPath.value = null;
   // Pull this resource's real blips, zones & HTML UI into Studio — visual studio edits the same files as code.
   let imported: MapFeature[] = [];
   let importedLogic: ReturnType<typeof buildFlowFromResource> | null = null;
@@ -2104,7 +2115,10 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
       if (htmlFile) {
         try {
           boundResourceHtml.value = await backend.readFile(htmlFile.path);
+          boundResourceHtmlPath.value = htmlFile.path;
           nuiStudioState.studioMode = 'preview';
+          // Show the resource's own page, not the designer's starter layout.
+          nuiStudioState.designDirty = false;
           nuiReloadNonce.value++;
         } catch {
           // ignore unreadable html
@@ -2851,6 +2865,7 @@ async function saveTab(tab: OpenTab | null | undefined, opts: { quiet?: boolean 
       if (tNorm.startsWith(rPrefix)) {
         if (tNorm.endsWith('.html')) {
           boundResourceHtml.value = text;
+          boundResourceHtmlPath.value = tab.path;
         } else if (tNorm.endsWith('.lua') && !studioHasUnsavedChanges.value) {
           const kept = mapFeatures.value.filter(
             (f) => f.source?.filePath.replace(/\\/g, '/').toLowerCase() !== tNorm
@@ -5383,6 +5398,8 @@ onBeforeUnmount(() => {
                   v-else-if="splitTab.kind === 'nui-preview'"
                   :resource-name="splitTab.nuiResource ?? 'scout_preview'"
                   :html-content="liveNuiHtml"
+                  :html-path="liveNuiHtmlPath"
+                  :workspace-root="workspaceRoot"
                   :reload-nonce="nuiReloadNonce"
                   @sync-html="handleSyncVisualNuiHtml"
                   @generate-lua="handleGenerateVisualNuiLua"
@@ -5409,6 +5426,8 @@ onBeforeUnmount(() => {
             v-else-if="activeTab?.kind === 'nui-preview'"
             :resource-name="activeTab.nuiResource ?? 'scout_preview'"
             :html-content="liveNuiHtml"
+            :html-path="liveNuiHtmlPath"
+            :workspace-root="workspaceRoot"
             :reload-nonce="nuiReloadNonce"
             @sync-html="handleSyncVisualNuiHtml"
             @generate-lua="handleGenerateVisualNuiLua"
@@ -5473,6 +5492,8 @@ onBeforeUnmount(() => {
               v-else
               :resource-name="resourceName || 'scout_resource'"
               :html-content="liveNuiHtml"
+              :html-path="liveNuiHtmlPath"
+              :workspace-root="workspaceRoot"
               :reload-nonce="nuiReloadNonce"
               @sync-html="handleSyncVisualNuiHtml"
               @generate-lua="handleGenerateVisualNuiLua"

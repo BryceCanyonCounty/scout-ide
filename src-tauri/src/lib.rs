@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod harness;
 pub mod procguard;
 pub mod hmr;
+pub mod preview;
 pub mod redlookup;
 pub mod release;
 pub mod slm;
@@ -1000,6 +1001,13 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .manage(state)
+        .manage(preview::PreviewState::default())
+        // The Interface preview's own address, so the user's page is not held to the main
+        // window's Content Security Policy (see preview.rs).
+        .register_uri_scheme_protocol(preview::SCHEME, |ctx, request| {
+            let state = ctx.app_handle().state::<preview::PreviewState>();
+            preview::handle_request(&state, &request)
+        })
         .setup(move |app| {
             // App updates: signed installers from the project's GitHub releases.
             #[cfg(desktop)]
@@ -1095,6 +1103,7 @@ pub fn run() {
             git_pull_cmd,
             audit_release_cmd,
             package_resource_zip_cmd,
+            preview::set_interface_preview_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Scout IDE")
