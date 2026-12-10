@@ -63,6 +63,9 @@ import {
   installLocalModel,
   loadSlmInstallPlan,
   providerHasKey,
+  savedKeyProviders,
+  keySaveError,
+  forgetSavedKey,
   selectByokProvider,
   localModelInstalled,
   memories,
@@ -1042,12 +1045,18 @@ onMounted(() => {
               <div>
                 <h3 id="st-provider-label">Cloud model</h3>
                 <div class="sub">
-                  Uses your own API key. Each provider keeps its own key. Keys are kept only until you close Scout
-                  IDE and are never written to disk or git.
+                  Uses your own API key. Each provider keeps its own key, encrypted by Windows so only your
+                  Windows account on this computer can read it. It is never saved in plain text, in settings or in git.
                 </div>
               </div>
-              <span class="pill" :class="{ ok: agentConfig.apiKey.trim().length > 0 }">
-                {{ agentConfig.apiKey.trim() ? 'Key added' : 'No key yet' }}
+              <span class="pill" :class="{ ok: providerHasKey(agentConfig.byokProvider) }">
+                {{
+                  savedKeyProviders.has(agentConfig.byokProvider)
+                    ? 'Key saved'
+                    : agentConfig.apiKey.trim()
+                      ? 'Saving key…'
+                      : 'No key yet'
+                }}
               </span>
             </div>
 
@@ -1059,7 +1068,7 @@ onMounted(() => {
                 class="prov-chip"
                 :class="{ active: agentConfig.byokProvider === id }"
                 :aria-pressed="agentConfig.byokProvider === id"
-                :title="providerHasKey(id as ByokProvider) ? 'Key added. It is kept until you close Scout IDE.' : undefined"
+                :title="providerHasKey(id as ByokProvider) ? 'Key saved, encrypted to your Windows account.' : undefined"
                 @click="selectByokProvider(id as ByokProvider); agentConfig.mode = 'byok'"
               >
                 <Check
@@ -1097,6 +1106,18 @@ onMounted(() => {
                     <EyeOff v-if="showKey" :size="14" aria-hidden="true" />
                     <Eye v-else :size="14" aria-hidden="true" />
                   </button>
+                </div>
+                <div class="model-note" :class="{ warn: keySaveError }" role="status">
+                  <template v-if="keySaveError">{{ keySaveError }}</template>
+                  <template v-else-if="savedKeyProviders.has(agentConfig.byokProvider)">
+                    {{ agentConfig.apiKey.trim() ? 'Saved' : 'A key is saved' }} for
+                    {{ BYOK_PRESETS[agentConfig.byokProvider].shortLabel }}. Scout reads it only to call
+                    {{ BYOK_PRESETS[agentConfig.byokProvider].shortLabel }}.
+                    {{ agentConfig.apiKey.trim() ? '' : 'Type a new key to replace it.' }}
+                    <button type="button" class="link-btn" @click="forgetSavedKey(agentConfig.byokProvider)">
+                      Remove Key
+                    </button>
+                  </template>
                 </div>
               </div>
 

@@ -1,5 +1,5 @@
 import { computed, ref, watch } from 'vue';
-import { mapFeatures, formatSingleFeatureForCode, escapeLuaString, type MapFeature } from '@/components/map/mapStudioModel';
+import { mapFeatures, escapeLuaString, pointRole, type MapFeature } from '@/components/map/mapStudioModel';
 import {
   flowStudioState,
   flowNodes,
@@ -32,6 +32,34 @@ export const description = ref('Assembled end-to-end with Scout IDE (Map + Flow/
 // Feather is the house default: anything that has to pick a framework picks Feather.
 export const framework = ref<'vorp' | 'feather' | 'bcc' | 'rsg' | 'standalone'>('feather');
 export const includeMap = ref(true);
+
+/**
+ * Puts every blip in Config.Locations on the in-game map and removes them when the resource
+ * stops. The same natives hand-written RedM blips use: BlipAddForCoords and the name setter.
+ */
+const STUDIO_BLIPS_LUA = [
+  'local scoutMapBlips = {}',
+  '',
+  'CreateThread(function()',
+  '    for _, loc in ipairs(Config.Locations or {}) do',
+  "        if loc.type == 'blip' then",
+  '            local blip = Citizen.InvokeNative(0x554D9D53F696D002, 1664425300, loc.coords.x, loc.coords.y, loc.coords.z)',
+  '            if blip and blip ~= 0 then',
+  '                SetBlipSprite(blip, GetHashKey(loc.sprite), true)',
+  '                Citizen.InvokeNative(0x9CB1A1623062F402, blip, loc.label)',
+  '                scoutMapBlips[#scoutMapBlips + 1] = blip',
+  '            end',
+  '        end',
+  '    end',
+  'end)',
+  '',
+  "AddEventHandler('onResourceStop', function(res)",
+  '    if res ~= GetCurrentResourceName() then return end',
+  '    for _, blip in ipairs(scoutMapBlips) do',
+  '        if DoesBlipExist(blip) then RemoveBlip(blip) end',
+  '    end',
+  'end)',
+].join('\n');
 export const includeFlowSql = ref(true);
 export const includeNui = ref(true);
 export const includePrompts = ref(true);
@@ -261,6 +289,11 @@ export const assembledFiles = computed(() => {
     '',
   ].join('\n');
 
+  // Only what was placed in Studio. Anything read from the resource's own code is already
+  // created by that code; listing it here too would put a second copy in the game.
+  const placedFeatures = mapFeatures.value.filter((f) => !f.source);
+  const placedBlips = placedFeatures.filter((f) => f.kind === 'blip' && pointRole(f) === 'blip');
+
   const configLua = [
     'Config = {}',
     `Config.ResourceName = '${res}'`,
@@ -268,9 +301,9 @@ export const assembledFiles = computed(() => {
     `Config.DatabaseDriver = '${dbDriver.value}'`,
     'Config.Debug = false',
     '',
-    `-- Map features synced from RDR3 World Map (${mapFeatures.value.length} items)`,
+    `-- Map features synced from RDR3 World Map (${placedFeatures.length} items)`,
     'Config.Locations = {',
-    ...mapFeatures.value.map((f) => {
+    ...placedFeatures.map((f) => {
       if (f.kind === 'blip') {
         return `    { type = 'blip', label = '${escapeLuaString(f.label)}', sprite = '${f.sprite}', coords = vector3(${f.x.toFixed(2)}, ${f.y.toFixed(2)}, ${f.z.toFixed(2)}), heading = ${f.heading.toFixed(1)} },`;
       }
@@ -292,11 +325,9 @@ export const assembledFiles = computed(() => {
     '-- Verified Lua 5.4 · Adaptive 0.00ms Resmon · Full onResourceStop Cleanup',
     '',
   ];
-  if (includeMap.value && mapFeatures.value.length > 0) {
-    clientParts.push('-- [1/4] World Map Blips & PolyZones');
-    clientParts.push(
-      mapFeatures.value.map((feat) => formatSingleFeatureForCode(feat, 'polyzone')).join('\n\n')
-    );
+  if (includeMap.value && placedBlips.length > 0) {
+    clientParts.push('-- [1/4] World Map Blips');
+    clientParts.push(STUDIO_BLIPS_LUA);
     clientParts.push('');
   }
   if (includeFlowSql.value) {
@@ -371,7 +402,7 @@ export interface ResourcePartDef {
 
 export const RESOURCE_PARTS: ResourcePartDef[] = [
   { id: 'overview', label: 'Overview', hint: 'Name, framework & files', compilesTo: 'fxmanifest.lua' },
-  { id: 'map', label: 'Map & Zones', hint: 'Blips & zones on the map', compilesTo: 'config.lua · client/main.lua' },
+  { id: 'map', label: 'Map & Zones', hint: 'Blips, zones, peds & props', compilesTo: 'config.lua · client/main.lua' },
   { id: 'logic', label: 'Logic', hint: 'Events, conditions & actions', compilesTo: 'client/main.lua · server/main.lua' },
   { id: 'database', label: 'Database', hint: 'Tables & saved data', compilesTo: 'sql/install.sql · server/main.lua' },
   { id: 'interface', label: 'Interface', hint: 'In-game menus & HUD', compilesTo: 'html/index.html · client/main.lua' },
@@ -403,11 +434,15 @@ export const partEnabled = computed<Record<ResourcePartId, boolean>>(() => ({
 export function partCode(part: ResourcePartId): { file: string; code: string } {
   const f = assembledFiles.value;
   if (part === 'map') {
+    const placed = mapFeatures.value.filter((feat) => !feat.source);
+    const locations = f.configLua.slice(f.configLua.indexOf('Config.Locations')).trim();
     return {
-      file: 'client/main.lua · map section',
-      code: mapFeatures.value.length
-        ? mapFeatures.value.map((feat) => formatSingleFeatureForCode(feat, 'polyzone')).join('\n\n')
-        : '-- No map features yet. Place a blip or draw a zone on the map.',
+      file: 'config.lua · Config.Locations, and the blip code in client/main.lua',
+      code: placed.length
+        ? `${locations}\n\n${STUDIO_BLIPS_LUA}`
+        : mapFeatures.value.length
+          ? '-- Everything on the map comes from your own code and is edited in place there.\n-- Place a blip or draw a zone here to have Studio write code for it.'
+          : '-- No map features yet. Place a blip or draw a zone on the map.',
     };
   }
   if (part === 'logic') {

@@ -75,6 +75,8 @@ import {
 
 const props = defineProps<{
   workspaceRoot: string | null;
+  /** The server Scout starts when it tests in game: the open server, or one linked to a script. */
+  serverRoot?: string | null;
   activeFilePath: string | null;
   activeFileContent: string | null;
   selectedText: string;
@@ -727,6 +729,12 @@ const TOOL_LABELS: Record<string, string> = {
   lint_lua_file: 'Checked for problems',
   simulate_lua: 'Ran it in the simulator',
   trigger_hmr_reload: 'Reloaded it in game',
+  game_status: 'Checked the game',
+  start_server: 'Started the server',
+  launch_redm: 'Opened RedM',
+  run_server_command: 'Ran a server command',
+  read_server_console: 'Read the server console',
+  read_game_log: 'Read the game log',
   spawn_subagent: 'Explored your folder',
   redlookup_search: 'Searched RedLookup',
   redlookup_verify_hash: 'Checked a hash',
@@ -746,6 +754,12 @@ const TOOL_DOING: Record<string, string> = {
   lint_lua_file: 'Checking for problems',
   simulate_lua: 'Running it in the simulator',
   trigger_hmr_reload: 'Reloading it in game',
+  game_status: 'Checking the game',
+  start_server: 'Starting the server',
+  launch_redm: 'Opening RedM',
+  run_server_command: 'Running a server command',
+  read_server_console: 'Reading the server console',
+  read_game_log: 'Reading the game log',
   spawn_subagent: 'Exploring your folder',
   redlookup_search: 'Searching RedLookup',
   redlookup_verify_hash: 'Checking a hash',
@@ -974,6 +988,24 @@ function reloadablePaths(item: ChatItem): string[] {
   });
 }
 
+/** Steps that really run or check a script. */
+const CHECKING_TOOLS = new Set([
+  'simulate_lua',
+  'trigger_hmr_reload',
+  'run_server_command',
+  'read_server_console',
+  'read_game_log',
+]);
+
+/**
+ * The reply says something ran, was tested or works, but no step in it ran or checked anything.
+ * Small models do this; the note keeps the user from trusting an unchecked "it works".
+ */
+function claimsUncheckedRun(item: ChatItem): boolean {
+  if (!/\b(executed|ran|tested|verified|succeeded|works in game|worked in game)\b/i.test(item.content)) return false;
+  return !item.traces?.some((t) => CHECKING_TOOLS.has(t.tool) && t.ok);
+}
+
 /** The reply talks about reloading or restarting, though no reload step succeeded. */
 function claimsReload(item: ChatItem): boolean {
   return /\b(reload|reloaded|restart|restarted)\b/i.test(item.content);
@@ -1161,6 +1193,7 @@ async function sendPrompt(overrideText?: string) {
       model: activeModelId.value,
       api_key: agentConfig.mode === 'byok' ? agentConfig.apiKey || null : null,
       workspace_root: props.workspaceRoot,
+      server_root: props.serverRoot ?? null,
       active_file_path: props.activeFilePath,
       active_file_content: props.activeFileContent,
       selected_text: props.selectedText || null,
@@ -1518,6 +1551,9 @@ onBeforeUnmount(() => {
                 <Undo2 :size="11" /> Undo
               </button>
             </div>
+            <p v-if="!sending && claimsUncheckedRun(item)" class="reload-note">
+              No step in this reply ran or tested anything, so this has not been checked yet.
+            </p>
             <!-- Scout changed a script but did not reload it: one click shows the change in game. -->
             <p v-if="props.liveReloadReady && reloadablePaths(item).length && claimsReload(item)" class="reload-note">
               Scout has not reloaded anything yet. Use Reload in Game to see the change in game.

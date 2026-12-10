@@ -1,3 +1,4 @@
+pub mod game_log;
 pub mod simulator;
 
 use anyhow::{Context, Result};
@@ -82,6 +83,9 @@ pub struct HmrJob {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HmrLogLine {
+    /// Rises by one with every line this app logs, so a reader can ask for "everything after N".
+    #[serde(default)]
+    pub seq: u64,
     pub timestamp: String,
     pub source: String, // "fxserver" | "scout-hmr" | "client" | "server" | "ide"
     pub level: String,  // "info" | "hmr" | "warn" | "error"
@@ -252,6 +256,16 @@ impl HmrManager {
 
     pub fn recent_logs(&self) -> Vec<HmrLogLine> {
         self.logs.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Console lines logged after line number `seq` (0 for everything still kept).
+    pub fn logs_after(&self, seq: u64) -> Vec<HmrLogLine> {
+        self.logs.lock().unwrap().iter().filter(|l| l.seq > seq).cloned().collect()
+    }
+
+    /// The number of the newest console line, or 0 when none has been logged.
+    pub fn last_log_seq(&self) -> u64 {
+        LOG_SEQ.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn clear_logs(&self) {
@@ -534,8 +548,19 @@ impl HmrManager {
         Ok(message)
     }
 
+    /// Closes every RedM process (the launcher, the game and its helpers) and opens RedM
+    /// again, joining the server this app started. For a RedM that froze while starting.
+    pub fn restart_redm(&self) -> Result<String> {
+        close_redm()?;
+        let started = self.launch_redm()?;
+        let rest = started.strip_prefix("Starting RedM. ").unwrap_or(&started);
+        let message = format!("Closed RedM and started it again. {rest}");
+        self.push_log("ide", "hmr", message.clone());
+        Ok(message)
+    }
+
     /// `127.0.0.1:<port>` of the server this app started, from its server.cfg.
-    fn running_server_address(&self) -> Option<String> {
+    pub fn running_server_address(&self) -> Option<String> {
         if !self.status().fxserver_running {
             return None;
         }
@@ -1445,6 +1470,87 @@ pub fn find_owning_resource(file_path: &Path) -> Option<String> {
     None
 }
 
+/// Where RedM is: open or not, on a server or not, and how long it has been frozen while
+/// starting, if it has.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RedmState {
+    pub open: bool,
+    pub joined: bool,
+    pub frozen_for_secs: Option<u64>,
+    /// It was on a server and lost it (the server stopped, restarted or dropped the player).
+    pub left_server: bool,
+}
+
+impl RedmState {
+    pub fn left_note(&self) -> Option<&'static str> {
+        self.left_server
+            .then_some("RedM lost the server: it was on it, then the connection dropped (the server stopped or restarted).")
+    }
+
+    /// "RedM looks frozen: nothing new in its log for 6 minutes, and it has not joined a server."
+    pub fn frozen_note(&self) -> Option<String> {
+        self.frozen_for_secs.map(|secs| {
+            format!(
+                "RedM looks frozen while starting: nothing new in its log for {}, and it has not joined a server.",
+                game_log::spoken_duration(secs)
+            )
+        })
+    }
+}
+
+pub fn redm_state() -> RedmState {
+    let open = redm_open();
+    let dir = game_log::redm_logs_dir();
+    let session = if open { dir.as_deref().map(game_log::session).unwrap_or_default() } else { Default::default() };
+    let joined = session.on_server;
+    let frozen_for_secs = if open && !joined {
+        dir.as_deref().and_then(game_log::frozen_while_starting)
+    } else {
+        None
+    };
+    RedmState { open, joined, frozen_for_secs, left_server: session.joined_once && !joined }
+}
+
+/// RedM's processes all start with "RedM": RedM.exe, RedM_b1491_GTAProcess.exe and its helpers.
+fn redm_open() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/NH", "/FI", "IMAGENAME eq RedM*"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Ok(out) = cmd.output() {
+            return String::from_utf8_lossy(&out.stdout).to_ascii_lowercase().contains("redm");
+        }
+    }
+    false
+}
+
+/// Ends every RedM process and waits up to 15 seconds for them to be gone.
+fn close_redm() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/IM", "RedM*"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..30 {
+            if !redm_open() {
+                // Give Windows a moment to free the game's files and ports.
+                thread::sleep(std::time::Duration::from_secs(2));
+                return Ok(());
+            }
+            thread::sleep(std::time::Duration::from_millis(500));
+        }
+        anyhow::bail!("RedM did not close. Close it from Task Manager, then try again.")
+    }
+    #[cfg(not(target_os = "windows"))]
+    anyhow::bail!("Closing RedM is only supported on Windows.")
+}
+
 /// The port players join on: the first `endpoint_add_tcp` line, or the default 30120.
 fn server_port_from_cfg(cfg: &str) -> u16 {
     cfg.lines()
@@ -1572,12 +1678,15 @@ fn classify_fx_log_level(line: &str) -> &'static str {
     }
 }
 
+static LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn push_log_shared(logs: &Arc<Mutex<VecDeque<HmrLogLine>>>, source: &str, level: &str, message: String) {
     let mut guard = logs.lock().unwrap();
     if guard.len() >= 400 {
         guard.pop_front();
     }
     guard.push_back(HmrLogLine {
+        seq: LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
         timestamp: Local::now().format("%H:%M:%S").to_string(),
         source: source.to_string(),
         level: level.to_string(),

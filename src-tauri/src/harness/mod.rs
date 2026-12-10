@@ -21,9 +21,18 @@ use crate::harness::paths::{protected_write_reason, resolve_in_workspace, Access
 use crate::harness::runs::{Approval, ApprovalBroker};
 use crate::harness::skills::{build_skills_prompt_index, load_skill_by_name};
 use crate::hmr::{
+    game_log, redm_state,
     simulator::{check_lua_syntax, run_headless_lua},
     HmrManager,
 };
+
+/// What Scout should do about a RedM that froze while starting.
+const FROZEN_REDM_NEXT: &str =
+    "Close it and open it again with launch_redm and restart set to true (the user is asked first), then read_game_log with wait_for \"connectOK\".";
+
+/// What Scout should do about a RedM that was on the server and lost it.
+const LEFT_SERVER_NEXT: &str =
+    "With the test server running, close RedM and open it again with launch_redm and restart set to true (the user is asked first) so it joins again, then read_game_log with wait_for \"connectOK\".";
 use crate::redlookup::RedLookupEngine;
 use crate::workspace::{
     is_non_utf8_file, read_dir_tree, read_text_file, search_in_workspace, write_text_file,
@@ -49,9 +58,11 @@ Strict Engineering Rules:
 3. Persistent Memory: When you learn an important server convention, user preference, schema detail, or resolved pitfall, call `memory_save` so future sessions remember it.
 4. Prefer surgical `edit_file` patches over full-file `write_file` rewrites. Every Lua edit is automatically syntax-checked and RedM-linted in the tool output — fix any reported diagnostics immediately!
 5. Always enforce `rdr3_warning` + `lua54 'yes'`, server-authoritative `RegisterNetEvent` validation, parameterized `oxmysql` `?` queries, 0.00ms adaptive `Wait(sleep)` loops, invisible-ped outfit variation (`0x283978A15512B2FE`), and full `onResourceStop` cleanup for zero-relog HMR.
+5b. In multiplayer the server's clock and weather overwrite local changes: set the time with `_NETWORK_CLOCK_TIME_OVERRIDE` (`0x669E223E64B1903C`, clear it with `NETWORK_CLEAR_CLOCK_TIME_OVERRIDE` on stop), not `SetClockTime`.
 6. For large multi-resource server audits, delegate read-only reconnaissance via `spawn_subagent` to keep the main context clean.
 7. Keep answers concise, clear, and actionable.
-8. Only say you changed, reloaded, ran, tested or verified something when a step in this turn actually did it and succeeded. If a step failed, say so plainly."#;
+8. Only say you changed, reloaded, ran, tested or verified something when a step in this turn actually did it and succeeded. If a step failed, say so plainly.
+9. Test in game yourself. When the user asks you to test, try or prove a script in game, do the whole loop: `game_status`; `start_server` and `launch_redm` if they are not running (then wait for "connectOK" with `read_game_log`); `trigger_hmr_reload` after saving changes; set the script off (for a command it registered with `RegisterCommand(name, fn, true)`, use `run_server_command`); then read what happened with `read_server_console` (server side) and `read_game_log` (client side), passing the `after` cursors you got before. Have the script print a short line such as `print('[my_script] spawned horse=' .. tostring(DoesEntityExist(horse)))` so you can read the result back. On SCRIPT ERROR, fix it and run the loop again. A test passed only when you have read the expected line."#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMessage {
@@ -132,6 +143,10 @@ pub struct AgentTurnRequest {
     /// Send the whole open file, uncut (an inline edit of the whole file).
     #[serde(default)]
     pub full_file: Option<bool>,
+    /// The server folder to start when testing in game: the open folder, or the test server
+    /// linked to a single script.
+    #[serde(default)]
+    pub server_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +198,89 @@ pub(crate) fn run_cancellable<T: Send + 'static>(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
         }
+    }
+}
+
+/// How long to wait before each new try of a model call that failed for a passing reason.
+const RETRY_WAITS_SECS: [u64; 3] = [2, 5, 10];
+
+/// Failures worth another try: no answer at all (a dropped connection or a timeout), rate
+/// limits, and busy or failing servers. A rejected request (bad key, unknown model, request
+/// too long) fails the same way every time, so it is not retried.
+fn is_passing_failure(err: &ProviderHttpError) -> bool {
+    matches!(err.status, 0 | 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 520..=529)
+}
+
+fn provider_display_name(provider: &str) -> &str {
+    match provider {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "openrouter" => "OpenRouter",
+        "gemini" => "Gemini",
+        "custom" => "Your model server",
+        other => other,
+    }
+}
+
+/// The status line shown while Scout waits to try a model call again.
+fn retry_notice(provider: &str, err: &ProviderHttpError, wait_secs: u64, attempt: usize) -> String {
+    let name = provider_display_name(provider);
+    let what = match err.status {
+        0 => format!("Lost the connection to {name}"),
+        429 => format!("{name} is busy"),
+        code => format!("{name} had a problem ({code})"),
+    };
+    format!("{what}. Trying again in {wait_secs} s ({attempt} of {})…", RETRY_WAITS_SECS.len())
+}
+
+/// Waits `total`, checking for Stop. False when the user stopped the run.
+fn wait_unless_stopped(cancel: &AtomicBool, total: Duration) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < total {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
+/// One model call that survives a dropped connection or a busy provider, so a long run does
+/// not end on a single network hiccup. It is tried up to three more times, 2, 5 and 10
+/// seconds apart, with a status line each time; Stop ends the wait at once. Any other error
+/// comes back from the first try.
+fn call_with_retries(
+    cancel: &AtomicBool,
+    provider: &str,
+    on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
+    mut call: impl FnMut() -> std::result::Result<Value, ProviderHttpError>,
+) -> std::result::Result<Value, ProviderHttpError> {
+    let mut attempt = 0;
+    loop {
+        match call() {
+            Err(err) if attempt < RETRY_WAITS_SECS.len() && is_passing_failure(&err) && !cancel.load(Ordering::Relaxed) => {
+                let wait = RETRY_WAITS_SECS[attempt];
+                attempt += 1;
+                on_event(AgentStreamEvent {
+                    kind: "status".into(),
+                    message: retry_notice(provider, &err, wait, attempt),
+                    tool: None,
+                    ok: None,
+                });
+                if !wait_unless_stopped(cancel, Duration::from_secs(wait)) {
+                    return Err(err);
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The error a model call reports when the user pressed Stop while it was running.
+fn stopped_mid_reply() -> ProviderHttpError {
+    ProviderHttpError {
+        status: 0,
+        message: "The model stopped answering part-way through.".into(),
     }
 }
 
@@ -377,7 +475,7 @@ fn run_agent_loop(
     }
 
     let system_prompt = build_system_prompt(&req, services, is_subagent);
-    let max_steps = if is_subagent { 5 } else { 12 };
+    let max_steps = step_budget(is_subagent, req.execution_mode.as_deref());
 
     let res = if req.provider == "anthropic" {
         run_anthropic_loop(
@@ -511,14 +609,11 @@ fn run_anthropic_loop(
     }
 
     let post = |payload: &Value, fallbacks: bool| -> std::result::Result<Value, ProviderHttpError> {
-        let (endpoint, key, body) = (endpoint.clone(), api_key.clone(), payload.clone());
-        run_cancellable(&services.cancel, move || post_anthropic(&endpoint, &key, &body, fallbacks))
-            .unwrap_or_else(|| {
-                Err(ProviderHttpError {
-                    status: 0,
-                    message: "The model stopped answering part-way through.".into(),
-                })
-            })
+        call_with_retries(&services.cancel, "anthropic", on_event, || {
+            let (endpoint, key, body) = (endpoint.clone(), api_key.clone(), payload.clone());
+            run_cancellable(&services.cancel, move || post_anthropic(&endpoint, &key, &body, fallbacks))
+                .unwrap_or_else(|| Err(stopped_mid_reply()))
+        })
     };
 
     for step in 0..max_steps {
@@ -907,16 +1002,23 @@ fn run_openai_compat_loop(
         payload
     };
     let send = |payload: Value| -> std::result::Result<Value, String> {
-        let (endpoint, provider, key) = (endpoint.clone(), req.provider.clone(), req.api_key.clone());
-        let cancel = services.cancel.clone();
-        run_cancellable(&services.cancel, move || match local_http_target(&endpoint) {
+        if let Some(target) = local_http_target(&endpoint) {
             // A model on this computer works on one request at a time. Stop must close the
             // connection, or the model keeps writing the stopped reply and the next
             // message waits behind it.
-            Some(target) => post_local_cancellable(&target, &provider, key.as_deref(), &payload, &cancel),
-            None => post_openai_compat(&endpoint, &provider, key.as_deref(), payload),
+            let (provider, key) = (req.provider.clone(), req.api_key.clone());
+            let cancel = services.cancel.clone();
+            return run_cancellable(&services.cancel, move || {
+                post_local_cancellable(&target, &provider, key.as_deref(), &payload, &cancel)
+            })
+            .unwrap_or_else(|| Err(stopped_mid_reply().message));
+        }
+        call_with_retries(&services.cancel, &req.provider, on_event, || {
+            let (endpoint, provider, key, body) = (endpoint.clone(), req.provider.clone(), req.api_key.clone(), payload.clone());
+            run_cancellable(&services.cancel, move || post_openai_compat(&endpoint, &provider, key.as_deref(), body))
+                .unwrap_or_else(|| Err(stopped_mid_reply()))
         })
-        .unwrap_or_else(|| Err("The model stopped answering part-way through.".into()))
+        .map_err(|err| err.message)
     };
 
     for step in 0..max_steps {
@@ -1086,7 +1188,7 @@ fn post_openai_compat(
     provider: &str,
     api_key: Option<&str>,
     payload: Value,
-) -> std::result::Result<Value, String> {
+) -> std::result::Result<Value, ProviderHttpError> {
     let mut http_req = ureq::post(endpoint)
         .timeout(Duration::from_secs(90))
         .set("Content-Type", "application/json");
@@ -1100,9 +1202,11 @@ fn post_openai_compat(
     }
     let resp = http_req
         .send_json(payload)
-        .map_err(|e| provider_http_error(provider, endpoint, e).message)?;
-    resp.into_json::<Value>()
-        .map_err(|e| format!("{} sent a reply Scout could not read: {}", provider, e))
+        .map_err(|e| provider_http_error(provider, endpoint, e))?;
+    resp.into_json::<Value>().map_err(|e| ProviderHttpError {
+        status: 0,
+        message: format!("{} sent a reply Scout could not read: {}", provider, e),
+    })
 }
 
 /// Where to send a request for a model running on this computer (`http://127.0.0.1:port/path`
@@ -1462,6 +1566,19 @@ fn render_file_view(text: &str, start: Option<usize>, end: Option<usize>, cap: u
 /// Replace the one place `target` appears in `existing` with `replacement`.
 ///
 /// What Scout says when a turn used every step it is allowed without finishing.
+/// Rounds with the model one turn may take. Building and testing a script in game takes about
+/// 15 to 20 (set up, write, reload, run, read the logs, fix, run again), so Build mode gets room
+/// for that; the repeat guard still stops a run that goes in circles. Planning only reads.
+fn step_budget(is_subagent: bool, execution_mode: Option<&str>) -> usize {
+    if is_subagent {
+        5
+    } else if execution_mode == Some("plan") {
+        12
+    } else {
+        30
+    }
+}
+
 fn step_limit_reply(max_steps: usize, files_changed: usize) -> String {
     let changed = match files_changed {
         0 => "No files were changed.".to_string(),
@@ -2073,6 +2190,71 @@ fn ask_user(
     }
 }
 
+// ---------- Testing in game: helpers ----------
+
+/// Checks twice a second, for up to `seconds`, until `check` gives a value. Stop ends it early.
+fn wait_until<T>(cancel: &AtomicBool, seconds: u64, mut check: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Some(found) = check() {
+            return Some(found);
+        }
+        if cancel.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn opt_text(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// A whole-number argument, kept between `min` and `max`; also accepts it written as text.
+fn clamp_arg(args: &Value, key: &str, default: u64, min: u64, max: u64) -> u64 {
+    let v = args.get(key);
+    v.and_then(|v| v.as_u64())
+        .or_else(|| v.and_then(|v| v.as_str()).and_then(|s| s.trim().parse().ok()))
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn last_n(mut lines: Vec<String>, n: usize) -> Vec<String> {
+    let cut = lines.len().saturating_sub(n);
+    lines.drain(..cut);
+    lines
+}
+
+fn lines_len(result: &Value) -> usize {
+    result.get("lines").and_then(|l| l.as_array()).map(Vec::len).unwrap_or(0)
+}
+
+fn wait_summary(what: &str, wait_for: Option<&str>, found: bool, count: usize) -> String {
+    match wait_for {
+        Some(text) if found => format!("Saw \"{}\" in {}", printable_text(text, 40), what),
+        Some(text) => format!("Did not see \"{}\" in {}", printable_text(text, 40), what),
+        None => format!("Read {} ({} {})", what, count, if count == 1 { "line" } else { "lines" }),
+    }
+}
+
+/// One line of at most `max` characters, for summaries and approval questions.
+fn printable_text(text: &str, max: usize) -> String {
+    let one: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if one.chars().count() > max {
+        format!("{}…", one.chars().take(max).collect::<String>())
+    } else {
+        one
+    }
+}
+
 // ---------- glob_files ----------
 
 /// Does `path` (relative to the open folder, with `/`) match the glob `pattern`?
@@ -2618,6 +2800,270 @@ fn execute_agent_tool(
             };
             (serde_json::to_string(&sim).unwrap_or_default(), ok, summary)
         }
+        // ---------- Testing in game ----------
+        "game_status" => {
+            let status = services.hmr.status();
+            let logs_dir = game_log::redm_logs_dir();
+            let redm = redm_state();
+            let (redm_open, joined) = (redm.open, redm.joined);
+            let frozen = redm.frozen_note();
+            let game_after = logs_dir
+                .as_deref()
+                .map(|d| game_log::read(d, None, 1).cursor)
+                .unwrap_or_default();
+            let next = if !status.fxserver_running {
+                "The test server is not running: start it with start_server."
+            } else if !status.companion_connected {
+                "Live Reload is not connected yet: read_server_console with wait_for \"Live Reload connected\"."
+            } else if !redm_open {
+                "RedM is not open: open it with launch_redm."
+            } else if frozen.is_some() {
+                FROZEN_REDM_NEXT
+            } else if redm.left_server {
+                LEFT_SERVER_NEXT
+            } else if !joined {
+                "RedM is open but has not joined the server yet: read_game_log with wait_for \"connectOK\" and wait_seconds 90."
+            } else {
+                "Ready: reload scripts, run server commands and read both logs."
+            };
+            let result = json!({
+                "server_running": status.fxserver_running,
+                "server_address": services.hmr.running_server_address(),
+                "live_reload_connected": status.companion_connected,
+                "redm_open": redm_open,
+                "joined_server": joined,
+                "redm_frozen": frozen,
+                "redm_lost_server": redm.left_note(),
+                "console_after": services.hmr.last_log_seq(),
+                "game_log_after": game_after,
+                "next": next,
+            });
+            let summary = if joined {
+                "Checked the game: on the server".to_string()
+            } else if frozen.is_some() {
+                "Checked the game: RedM looks frozen while starting".to_string()
+            } else if redm.left_server {
+                "Checked the game: RedM lost the server".to_string()
+            } else {
+                format!("Checked the game: {}", next.split(':').next().unwrap_or(next))
+            };
+            (result.to_string(), true, summary)
+        }
+
+        "read_server_console" => {
+            let after = args.get("after").and_then(|v| v.as_u64()).unwrap_or(0);
+            let wait_for = opt_text(&args, "wait_for");
+            let filter = opt_text(&args, "filter");
+            let max = clamp_arg(&args, "max_lines", 60, 1, 200) as usize;
+            let seconds = clamp_arg(&args, "wait_seconds", 10, 1, 60);
+            let hmr = &services.hmr;
+            let found = match &wait_for {
+                Some(text) => wait_until(&services.cancel, seconds, || {
+                    hmr.logs_after(after).iter().any(|l| contains_ci(&l.message, text)).then_some(())
+                })
+                .is_some(),
+                None => true,
+            };
+            let lines: Vec<String> = hmr
+                .logs_after(after)
+                .iter()
+                .filter(|l| filter.as_deref().is_none_or(|f| contains_ci(&l.message, f)))
+                .map(|l| format!("[{}] {}", l.level, l.message))
+                .collect();
+            let lines = last_n(lines, max);
+            let result = json!({
+                "lines": lines,
+                "after": hmr.last_log_seq(),
+                "found": wait_for.as_ref().map(|_| found),
+                "note": (!found).then(|| format!("No console line contained {:?} within {} seconds.", wait_for.as_deref().unwrap_or_default(), seconds)),
+            });
+            (result.to_string(), true, wait_summary("the server console", wait_for.as_deref(), found, lines_len(&result)))
+        }
+
+        "read_game_log" => {
+            let Some(dir) = game_log::redm_logs_dir() else {
+                return tool_err("RedM has no log on this computer yet. Open it with launch_redm first.");
+            };
+            let after = opt_text(&args, "after");
+            let wait_for = opt_text(&args, "wait_for");
+            let filter = opt_text(&args, "filter");
+            let max = clamp_arg(&args, "max_lines", 60, 1, 200) as usize;
+            let seconds = clamp_arg(&args, "wait_seconds", 10, 1, 90);
+            let mut read = game_log::read(&dir, after.as_deref(), 2000);
+            let found = match &wait_for {
+                Some(text) => {
+                    let start = after.clone();
+                    match wait_until(&services.cancel, seconds, || {
+                        let r = game_log::read(&dir, start.as_deref(), 2000);
+                        r.lines.iter().any(|l| contains_ci(l, text)).then_some(r)
+                    }) {
+                        Some(r) => {
+                            read = r;
+                            true
+                        }
+                        None => {
+                            read = game_log::read(&dir, after.as_deref(), 2000);
+                            false
+                        }
+                    }
+                }
+                None => true,
+            };
+            let lines: Vec<String> = read
+                .lines
+                .into_iter()
+                .filter(|l| filter.as_deref().is_none_or(|f| contains_ci(l, f)))
+                .collect();
+            let lines = last_n(lines, max);
+            let result = json!({
+                "lines": lines,
+                "after": read.cursor,
+                "log_file": read.file,
+                "found": wait_for.as_ref().map(|_| found),
+                "note": (!found).then(|| {
+                    let missing = format!("No game log line contained {:?} within {} seconds.", wait_for.as_deref().unwrap_or_default(), seconds);
+                    match redm_state().frozen_note() {
+                        Some(frozen) => format!("{missing} {frozen} {FROZEN_REDM_NEXT}"),
+                        None => missing,
+                    }
+                }),
+            });
+            (result.to_string(), true, wait_summary("the game log", wait_for.as_deref(), found, lines_len(&result)))
+        }
+
+        "start_server" => {
+            if read_only {
+                return tool_err("Plan Mode cannot start the server.");
+            }
+            let Some(server_root) = req.server_root.as_deref().or(root) else {
+                return tool_err("No server folder is open. Ask the user to open their server folder.");
+            };
+            if services.hmr.status().fxserver_running {
+                return (
+                    json!({ "message": "The test server is already running.", "console_after": services.hmr.last_log_seq() }).to_string(),
+                    true,
+                    "The server was already running".into(),
+                );
+            }
+            if let Some(refused) = ask_user(services.approvals.as_deref(), &services.cancel, on_event, "Scout wants to start your test server.") {
+                return refused;
+            }
+            let before = services.hmr.last_log_seq();
+            if let Err(err) = services.hmr.start_fxserver(std::path::Path::new(server_root), None) {
+                return tool_err(format!("Could not start the server. {err:#}"));
+            }
+            let hmr = &services.hmr;
+            let connected = wait_until(&services.cancel, 60, || hmr.status().companion_connected.then_some(())).is_some();
+            let errors: Vec<String> = hmr
+                .logs_after(before)
+                .iter()
+                .filter(|l| l.level == "error")
+                .map(|l| l.message.clone())
+                .collect();
+            let result = json!({
+                "message": if connected { "The server is running and Live Reload is connected." } else { "The server started, but Live Reload did not connect within 60 seconds. Read the server console to see why." },
+                "live_reload_connected": connected,
+                "errors": last_n(errors, 20),
+                "console_after": hmr.last_log_seq(),
+            });
+            (result.to_string(), true, if connected { "Started the server".into() } else { "Started the server; Live Reload did not connect".into() })
+        }
+
+        "launch_redm" => {
+            if read_only {
+                return tool_err("Plan Mode cannot open RedM.");
+            }
+            let restart = args.get("restart").and_then(|v| v.as_bool()).unwrap_or(false);
+            let redm = redm_state();
+            let frozen = redm.frozen_note();
+            if crate::slm::SlmManager::detect_rdr2_or_redm_running() && !(restart && redm.open) {
+                let message = match (redm.joined, frozen, services.hmr.running_server_address()) {
+                    (true, _, _) => "RedM is already open and on the server.".to_string(),
+                    (false, Some(frozen), _) => format!("{frozen} {FROZEN_REDM_NEXT}"),
+                    (false, None, _) if redm.left_server => format!("{} {LEFT_SERVER_NEXT}", redm.left_note().unwrap_or_default()),
+                    (false, None, Some(addr)) => format!(
+                        "RedM is open but not on your server. If it is still loading, read_game_log with wait_for \"connectOK\". Otherwise ask the user to press F8 in game and type: connect {addr}, or close it and open it again with restart set to true."
+                    ),
+                    (false, None, None) => "RedM is open. Start the server with start_server, then ask the user to press F8 in game and type: connect 127.0.0.1:30120.".to_string(),
+                };
+                return (json!({ "message": message }).to_string(), true, "RedM was already open".into());
+            }
+            let question = match (redm.open, &frozen) {
+                (true, Some(_)) => "Scout wants to close RedM and open it again. It looks frozen while starting.",
+                (true, None) if redm.left_server => "Scout wants to close RedM and open it again. It lost your test server.",
+                (true, None) => "Scout wants to close RedM and open it again on your test server.",
+                (false, _) => "Scout wants to open RedM and join your test server.",
+            };
+            if let Some(refused) = ask_user(services.approvals.as_deref(), &services.cancel, on_event, question) {
+                return refused;
+            }
+            let game_after = game_log::redm_logs_dir().map(|d| game_log::read(&d, None, 1).cursor).unwrap_or_default();
+            let opened = if redm.open { services.hmr.restart_redm() } else { services.hmr.launch_redm() };
+            match opened {
+                Ok(message) => (
+                    json!({
+                        "message": message,
+                        "game_log_after": game_after,
+                        "next": "Wait for it to join: read_game_log with after set to game_log_after, wait_for \"connectOK\" and wait_seconds 90. Loading can take a minute or two; read again if it has not joined yet.",
+                    })
+                    .to_string(),
+                    true,
+                    if redm.open { "Restarted RedM".into() } else { "Opened RedM".into() },
+                ),
+                Err(err) => tool_err(format!("Could not open RedM. {err:#}")),
+            }
+        }
+
+        "run_server_command" => {
+            if read_only {
+                return tool_err("Plan Mode cannot run server commands.");
+            }
+            let command = need!("command").trim().to_string();
+            let line = command.lines().next().unwrap_or_default().trim().to_string();
+            if line.is_empty() {
+                return tool_err("command is required");
+            }
+            if !services.hmr.status().fxserver_running {
+                return tool_err("The test server is not running. Start it with start_server first.");
+            }
+            if let Some(refused) = ask_user(
+                services.approvals.as_deref(),
+                &services.cancel,
+                on_event,
+                &format!("Scout wants to run this on your server console: {}", printable_text(&line, 120)),
+            ) {
+                return refused;
+            }
+            let before = services.hmr.last_log_seq();
+            if let Err(err) = services.hmr.send_fxserver_command(&line) {
+                return tool_err(format!("Could not run it. {err:#}"));
+            }
+            let wait_for = opt_text(&args, "wait_for");
+            let seconds = clamp_arg(&args, "wait_seconds", 3, 1, 60);
+            let hmr = &services.hmr;
+            let found = match &wait_for {
+                Some(text) => wait_until(&services.cancel, seconds, || {
+                    hmr.logs_after(before).iter().any(|l| contains_ci(&l.message, text)).then_some(())
+                })
+                .is_some(),
+                None => {
+                    wait_until(&services.cancel, seconds.min(3), || None::<()>);
+                    true
+                }
+            };
+            let lines: Vec<String> = hmr
+                .logs_after(before)
+                .iter()
+                .map(|l| format!("[{}] {}", l.level, l.message))
+                .collect();
+            let result = json!({
+                "lines": last_n(lines, 80),
+                "console_after": hmr.last_log_seq(),
+                "found": wait_for.as_ref().map(|_| found),
+            });
+            (result.to_string(), true, format!("Ran `{}` on the server", printable_text(&line, 60)))
+        }
+
         "trigger_hmr_reload" => {
             if read_only {
                 return (
@@ -2638,6 +3084,7 @@ fn execute_agent_tool(
             if let Some(refused) = ask_user(services.approvals.as_deref(), &services.cancel, on_event, &format!("Scout wants to reload {} on your server.", res)) {
                 return refused;
             }
+            let before = services.hmr.last_log_seq();
             let job = services.hmr.queue_reload(res.to_string(), Vec::new());
             if job.kind == "rejected" {
                 return tool_err(
@@ -2646,11 +3093,34 @@ fn execute_agent_tool(
                         .unwrap_or_else(|| format!("{} is not a valid resource name.", res)),
                 );
             }
-            (
-                serde_json::to_string(&job).unwrap_or_default(),
-                true,
-                format!("Asked the server to reload {}", res),
-            )
+            // Wait for the server's answer, so the model knows whether the script really started.
+            let hmr = &services.hmr;
+            let reported = format!("reloaded {}", res.to_lowercase());
+            let answer = wait_until(&services.cancel, 15, || {
+                hmr.logs_after(before)
+                    .into_iter()
+                    .find(|l| l.message.to_lowercase().starts_with(&reported))
+                    .map(|l| l.message)
+            });
+            let errors: Vec<String> = hmr
+                .logs_after(before)
+                .into_iter()
+                .filter(|l| l.level == "error" || contains_ci(&l.message, "script error"))
+                .map(|l| l.message)
+                .collect();
+            let problem = answer.as_deref().is_some_and(|a| a.contains(", but ")) || !errors.is_empty();
+            let result = json!({
+                "job": job,
+                "server_said": answer.clone().unwrap_or_else(|| "No answer from the server within 15 seconds. Read the server console to see what happened.".into()),
+                "errors": last_n(errors, 20),
+                "console_after": hmr.last_log_seq(),
+            });
+            let summary = match (&answer, problem) {
+                (Some(_), false) => format!("Reloaded {} in game", res),
+                (Some(_), true) => format!("Reloaded {}, with errors", res),
+                (None, _) => format!("Asked the server to reload {}", res),
+            };
+            (result.to_string(), !problem, summary)
         }
 
         // ---------- Isolated Read-Only Subagent Delegation ----------
@@ -2693,6 +3163,7 @@ fn execute_agent_tool(
                 run_id: None,
                 origin: None,
                 full_file: None,
+                server_root: req.server_root.clone(),
             };
             match run_agent_loop(sub_req, services, on_event, true) {
                 Ok(sub_res) => (
@@ -2898,7 +3369,70 @@ fn tool_specs(read_only: bool, allow_subagent: bool) -> Vec<(&'static str, &'sta
                 "required": ["resource"]
             }),
         ));
+        specs.push((
+            "start_server",
+            "Start the user's test server (FXServer) from the open server folder, with Live Reload. The user is asked to allow it first. Waits until Live Reload connects.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        specs.push((
+            "launch_redm",
+            "Open RedM on this computer. If the test server is running, RedM joins it by itself once the game has loaded (about a minute or two): then use read_game_log with wait_for \"connectOK\" and wait_seconds 90. Set restart to true to close a RedM that is open but frozen or not on the server, and open it again. The user is asked to allow it first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "restart": { "type": "boolean", "description": "Close RedM first if it is open, then open it again. Default false." }
+                }
+            }),
+        ));
+        specs.push((
+            "run_server_command",
+            "Run one console command on the test server, such as a command your script registered with RegisterCommand(..., true), or `ensure my_script`. The user is asked to allow it first. Returns the console lines printed after it; pass `wait_for` to wait for a specific line.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "wait_for": { "type": "string", "description": "Wait until a console line containing this text appears." },
+                    "wait_seconds": { "type": "integer", "description": "1 to 60. Default 3." }
+                },
+                "required": ["command"]
+            }),
+        ));
     }
+
+    // Seeing the game: allowed in every mode, they change nothing.
+    specs.push((
+        "game_status",
+        "Check whether the test server is running, Live Reload is connected, RedM is open and has joined the server. Also returns the `after` cursors for read_server_console and read_game_log. Call this first when you want to test a script in game.",
+        json!({ "type": "object", "properties": {} }),
+    ));
+    specs.push((
+        "read_server_console",
+        "Read the test server's console: server script print output, SCRIPT ERROR lines, resources starting, and Live Reload messages. Pass `after` (from game_status or an earlier read) to see only new lines. Pass `wait_for` with text to wait up to `wait_seconds` (max 60) until a line containing it appears.",
+        json!({
+            "type": "object",
+            "properties": {
+                "after": { "type": "integer", "description": "Only lines after this cursor." },
+                "wait_for": { "type": "string", "description": "Wait until a line containing this text appears." },
+                "wait_seconds": { "type": "integer", "description": "How long to wait for `wait_for`, 1 to 60. Default 10." },
+                "filter": { "type": "string", "description": "Only return lines containing this text." },
+                "max_lines": { "type": "integer", "description": "Default 60, at most 200." }
+            }
+        }),
+    ));
+    specs.push((
+        "read_game_log",
+        "Read RedM's own log on this computer: what client scripts print in game, client SCRIPT ERROR lines, and connection progress. This is how you check that client code really ran in game: add a print to the script, reload it, then read this. Pass `after` to see only new lines and `wait_for` to wait for a line.",
+        json!({
+            "type": "object",
+            "properties": {
+                "after": { "type": "string", "description": "Only lines after this cursor." },
+                "wait_for": { "type": "string", "description": "Wait until a line containing this text appears." },
+                "wait_seconds": { "type": "integer", "description": "How long to wait for `wait_for`, 1 to 90. Default 10." },
+                "filter": { "type": "string", "description": "Only return lines containing this text." },
+                "max_lines": { "type": "integer", "description": "Default 60, at most 200." }
+            }
+        }),
+    ));
 
     if allow_subagent {
         specs.push((
@@ -2955,6 +3489,110 @@ fn build_anthropic_tool_definitions(read_only: bool, allow_subagent: bool) -> Va
         })
         .collect();
     Value::Array(arr)
+}
+
+#[cfg(test)]
+mod game_tool_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn failure(status: u16) -> ProviderHttpError {
+        ProviderHttpError { status, message: format!("failed ({status})") }
+    }
+
+    #[test]
+    fn a_dropped_connection_is_tried_again_and_the_user_is_told() {
+        let cancel = AtomicBool::new(false);
+        let notices = Mutex::new(Vec::new());
+        let on_event = |e: AgentStreamEvent| notices.lock().unwrap().push(e.message);
+        let mut calls = 0;
+        let started = std::time::Instant::now();
+        let result = call_with_retries(&cancel, "openrouter", &on_event, || {
+            calls += 1;
+            if calls == 1 { Err(failure(0)) } else { Ok(json!({ "ok": true })) }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+        assert!(started.elapsed() >= Duration::from_secs(RETRY_WAITS_SECS[0]));
+        assert_eq!(
+            notices.lock().unwrap().as_slice(),
+            ["Lost the connection to OpenRouter. Trying again in 2 s (1 of 3)…"]
+        );
+    }
+
+    #[test]
+    fn a_rejected_request_is_not_tried_again() {
+        let cancel = AtomicBool::new(false);
+        let on_event = |_: AgentStreamEvent| {};
+        for status in [400, 401, 403, 404, 413] {
+            let mut calls = 0;
+            let result = call_with_retries(&cancel, "anthropic", &on_event, || {
+                calls += 1;
+                Err::<Value, _>(failure(status))
+            });
+            assert_eq!(result.err().map(|e| e.status), Some(status));
+            assert_eq!(calls, 1, "{status} must fail at once");
+        }
+    }
+
+    #[test]
+    fn stop_ends_the_wait_without_another_try() {
+        let cancel = AtomicBool::new(true);
+        let on_event = |_: AgentStreamEvent| {};
+        let mut calls = 0;
+        let result = call_with_retries(&cancel, "openai", &on_event, || {
+            calls += 1;
+            Err::<Value, _>(failure(503))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn busy_and_failing_providers_count_as_passing() {
+        for status in [0, 408, 429, 500, 502, 503, 504, 529] {
+            assert!(is_passing_failure(&failure(status)), "{status}");
+        }
+        assert_eq!(retry_notice("openrouter", &failure(429), 5, 2), "OpenRouter is busy. Trying again in 5 s (2 of 3)…");
+    }
+
+    #[test]
+    fn plan_mode_can_look_at_the_game_but_not_act_on_it() {
+        let names = |read_only| -> Vec<&'static str> { tool_specs(read_only, false).into_iter().map(|(n, _, _)| n).collect() };
+        let plan = names(true);
+        for look in ["game_status", "read_server_console", "read_game_log"] {
+            assert!(plan.contains(&look), "{look} missing in Plan mode");
+        }
+        for act in ["start_server", "launch_redm", "run_server_command", "trigger_hmr_reload"] {
+            assert!(!plan.contains(&act), "{act} must not be offered in Plan mode");
+        }
+        let build = names(false);
+        for tool in ["game_status", "read_server_console", "read_game_log", "start_server", "launch_redm", "run_server_command"] {
+            assert!(build.contains(&tool), "{tool} missing in Build mode");
+        }
+    }
+
+    #[test]
+    fn build_mode_has_room_to_test_in_game() {
+        assert_eq!(step_budget(false, Some("build")), 30);
+        assert_eq!(step_budget(false, None), 30);
+        assert_eq!(step_budget(false, Some("plan")), 12);
+        assert_eq!(step_budget(true, Some("build")), 5);
+    }
+
+    #[test]
+    fn game_tool_arguments_are_kept_in_range() {
+        let args = json!({ "wait_seconds": "500", "max_lines": 0 });
+        assert_eq!(clamp_arg(&args, "wait_seconds", 10, 1, 60), 60);
+        assert_eq!(clamp_arg(&args, "max_lines", 60, 1, 200), 1);
+        assert_eq!(clamp_arg(&args, "missing", 7, 1, 60), 7);
+        assert_eq!(last_n(vec!["a".into(), "b".into(), "c".into()], 2), vec!["b", "c"]);
+        assert!(contains_ci("[Scout-Lantern] horse=TRUE", "horse=true"));
+        // Stop ends a wait at once.
+        let cancel = AtomicBool::new(true);
+        assert_eq!(wait_until(&cancel, 60, || None::<()>), None);
+        assert_eq!(wait_summary("the game log", Some("connectOK"), false, 0), "Did not see \"connectOK\" in the game log");
+    }
 }
 
 #[cfg(test)]

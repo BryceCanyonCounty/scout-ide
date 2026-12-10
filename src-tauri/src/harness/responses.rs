@@ -186,12 +186,9 @@ pub(super) fn run_openai_responses_loop(
     }
 
     let send = |payload: &Value| -> std::result::Result<Value, ProviderHttpError> {
-        let (key, body) = (api_key.to_string(), payload.clone());
-        run_cancellable(&services.cancel, move || post(&key, &body)).unwrap_or_else(|| {
-            Err(ProviderHttpError {
-                status: 0,
-                message: "The model stopped answering part-way through.".into(),
-            })
+        call_with_retries(&services.cancel, "openai", on_event, || {
+            let (key, body) = (api_key.to_string(), payload.clone());
+            run_cancellable(&services.cancel, move || post(&key, &body)).unwrap_or_else(|| Err(stopped_mid_reply()))
         })
     };
 

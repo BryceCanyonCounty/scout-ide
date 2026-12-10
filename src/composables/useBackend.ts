@@ -189,6 +189,15 @@ export interface HmrJob {
   outcome: HmrReloadOutcome;
 }
 
+/** Where RedM is. `frozen_for_secs` is set when it stopped loading before joining a server. */
+export interface RedmState {
+  open: boolean;
+  joined: boolean;
+  frozen_for_secs: number | null;
+  /** It was on a server and lost it (the server stopped, restarted or dropped the player). */
+  left_server: boolean;
+}
+
 export interface HmrLogLine {
   timestamp: string;
   source: string;
@@ -378,6 +387,8 @@ export interface AgentTurnRequest {
   model: string;
   api_key?: string | null;
   workspace_root?: string | null;
+  /** The server Scout starts when it tests in game. */
+  server_root?: string | null;
   active_file_path?: string | null;
   active_file_content?: string | null;
   selected_text?: string | null;
@@ -1051,6 +1062,12 @@ export const backend = {
   async launchRedm(): Promise<string> {
     return invoke<string>('launch_redm_cmd');
   },
+  async redmState(): Promise<RedmState> {
+    return invoke<RedmState>('redm_state_cmd');
+  },
+  async restartRedm(): Promise<string> {
+    return invoke<string>('restart_redm_cmd');
+  },
 
   async sendFxServerCmd(command: string): Promise<void> {
     return invoke<void>('send_fxserver_cmd', { command });
@@ -1184,6 +1201,20 @@ export const backend = {
       };
     }
     return invoke<ProviderHealth>('check_ai_providers_cmd', { mcpUrl: mcpUrl || null });
+  },
+
+  /** Save a cloud model key, encrypted to this Windows account (see secrets.rs). */
+  async saveApiKey(provider: string, key: string): Promise<void> {
+    await invoke('save_api_key_cmd', { provider, key });
+  },
+
+  async forgetApiKey(provider: string): Promise<void> {
+    await invoke('forget_api_key_cmd', { provider });
+  },
+
+  /** Which providers have a saved key. The keys themselves never come back to the page. */
+  async savedApiKeys(): Promise<string[]> {
+    return invoke<string[]>('saved_api_keys_cmd');
   },
 
   /** Ask the provider which models this key can use. Desktop only: the call is made by the Rust side. */
