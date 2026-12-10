@@ -37,6 +37,8 @@ sha2 = "0.11.3"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 tauri-plugin-process = "2.4.0"
 trash = "5"
+tauri-plugin-log = "2"
+log = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -64,4 +66,5 @@ strip = "symbols"
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-updater = "2.14.1"
+tauri-plugin-single-instance = "2"
 

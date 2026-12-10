@@ -45,4 +45,4 @@ body:
     id: evidence
     attributes:
       label: Logs or screenshots
-      description: Add relevant, redacted output or a screenshot if it helps reproduce the problem.
+      description: Add relevant, redacted output or a screenshot if it helps reproduce the problem. Scout's own log is in Settings → Updates → Open Logs Folder (`scout-ide.log`); if Scout closed unexpectedly, the error is at the end of it.

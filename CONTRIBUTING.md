@@ -6,6 +6,7 @@ Scout is built for people who develop RedM resources. Contributions can be as sm
 
 - Check [open issues](https://github.com/BryceCanyonCounty/scout-ide/issues) and look for [good first issues](https://github.com/BryceCanyonCounty/scout-ide/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 - Open a [bug, feature, or documentation issue](https://github.com/BryceCanyonCounty/scout-ide/issues/new/choose) if the work needs discussion. For a larger change, outline the problem and your proposed approach before investing in implementation.
+- For a bug, attach Scout's log file if you can: **Settings → Updates → Open Logs Folder** opens `%LOCALAPPDATA%\scout-ide\logs`, and `scout-ide.log` is the current one. If Scout closed unexpectedly, the error and where it happened are at the end of that file. Look it over before you attach it, since it can include folder paths.
 - Small corrections can go straight to a pull request. Check the [Code of Conduct](CODE_OF_CONDUCT.md) and use the [security policy](SECURITY.md) for sensitive reports.
 
 ## Set up on Windows
