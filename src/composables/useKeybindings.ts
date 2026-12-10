@@ -46,7 +46,8 @@ export const SHORTCUT_CATALOG: ShortcutDef[] = [
   { id: 'flowStudio', category: 'RedM Tools', label: 'Open Logic', defaultKeys: 'Ctrl+Shift+L' },
   { id: 'splitEditor', category: 'View', label: 'Split Editor', defaultKeys: 'Ctrl+\\' },
   { id: 'visualDiff', category: 'View', label: 'Show Changes in This File', defaultKeys: 'Ctrl+Shift+D' },
-  { id: 'zenMode', category: 'View', label: 'Focus Mode', defaultKeys: 'Ctrl+Shift+Z' },
+  // Not Ctrl+Shift+Z: that is Redo. F11 is the usual key for hiding everything but the work.
+  { id: 'zenMode', category: 'View', label: 'Focus Mode', defaultKeys: 'F11' },
   { id: 'toggleSidebar', category: 'View', label: 'Show or Hide the Side Panel', defaultKeys: 'Ctrl+B' },
   { id: 'toggleConsole', category: 'View', label: 'Show or Hide the Bottom Panel', defaultKeys: 'Ctrl+J' },
   { id: 'openSettings', category: 'View', label: 'Open Settings', defaultKeys: 'Ctrl+,' },
@@ -172,12 +173,8 @@ export function eventToShortcutString(ev: KeyboardEvent): string | null {
   if (ev.ctrlKey || ev.metaKey) parts.push('Ctrl');
   if (ev.shiftKey) parts.push('Shift');
   if (ev.altKey) parts.push('Alt');
-  const normKey =
-    k.length === 1
-      ? k.toUpperCase()
-      : k === ' '
-        ? 'Space'
-        : k;
+  // The space bar reports ' ', which is one character long: name it before the letter case.
+  const normKey = k === ' ' ? 'Space' : k.length === 1 ? k.toUpperCase() : k;
   parts.push(normKey);
   return parts.join('+');
 }

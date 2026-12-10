@@ -42,8 +42,11 @@ function lineAt(src: string, offset: number): number {
 
 function sideFromPath(filePath: string, src: string): 'client' | 'server' {
   const p = filePath.replace(/\\/g, '/').toLowerCase();
-  if (/(^|\/)server(\/|_|\.)/.test(p) || p.includes('/sv_') || p.endsWith('server.lua')) return 'server';
-  if (/(^|\/)client(\/|_|\.)/.test(p) || p.includes('/cl_') || p.endsWith('client.lua')) return 'client';
+  // The marker nearest the file decides, so C:/server/resources/shop/client/main.lua is client code.
+  const lastAt = (re: RegExp) => Math.max(-1, ...Array.from(p.matchAll(re), (m) => m.index ?? -1));
+  const server = lastAt(/(?:^|\/)(?:server(?:\/|_|\.)|sv_)|server\.lua$/g);
+  const client = lastAt(/(?:^|\/)(?:client(?:\/|_|\.)|cl_)|client\.lua$/g);
+  if (server !== client) return server > client ? 'server' : 'client';
   return /MySQL\.|exports\.oxmysql|RegisterServerEvent|GetPlayerName\(/.test(src) ? 'server' : 'client';
 }
 
@@ -119,6 +122,8 @@ function scanTriggers(src: string, side: 'client' | 'server'): Found[] {
   while ((m = ev.exec(src))) {
     const name = m[1];
     if (/^(onResourceStop|onResourceStart|onClientResourceStart|onClientResourceStop|playerDropped)$/.test(name)) continue;
+    // RegisterNetEvent('x') with no handler: the function after it belongs to the next call.
+    if (/^\s*\)/.test(src.slice(m.index + m[0].length))) continue;
     const body = functionBody(src, m.index);
     if (!body.text) continue; // a bare RegisterNetEvent('x') without a handler
     out.push({
@@ -263,7 +268,7 @@ function scanActions(
     acts.push({ kind: 'act_nui', title: lit ? `Interface: ${action}` : 'Update Interface', config: { action, message: '' }, anchors, at: base + m.index });
   }
 
-  const notify = /(?:TriggerClientEvent|TriggerEvent)\s*\(\s*['"]([^'"]*(?:notify|chat:addMessage|Notify|tip)[^'"]*)['"]/g;
+  const notify = /(?:TriggerClientEvent|TriggerEvent)\s*\(\s*['"]([^'"]*(?:notify|chat:addMessage|Notify|tip|Tip)[^'"]*)['"]/g;
   while ((m = notify.exec(text))) {
     const seg = text.slice(m.index, m.index + 300);
     const anchors: Record<string, SourceAnchor> = {};
@@ -501,9 +506,9 @@ export async function patchLogicSources(
 
 function mapSqlType(raw: string): SqlColumn['type'] {
   const t = raw.toUpperCase();
+  if (/BOOL|TINYINT\s*\(\s*1\s*\)/.test(t)) return 'BOOLEAN';
   if (/INT/.test(t)) return 'INT';
   if (/DECIMAL|FLOAT|DOUBLE|NUMERIC/.test(t)) return 'DECIMAL(10,2)';
-  if (/BOOL|TINYINT\(1\)/.test(t)) return 'BOOLEAN';
   if (/JSON/.test(t)) return 'JSON';
   if (/TIME|DATE/.test(t)) return 'TIMESTAMP';
   if (/TEXT|LONGTEXT/.test(t)) return 'TEXT';
@@ -515,7 +520,8 @@ function mapSqlType(raw: string): SqlColumn['type'] {
 /** Reads `CREATE TABLE` statements from .sql files or Lua strings into Database tables. */
 export function parseSqlTables(src: string): SqlTableDef[] {
   const out: SqlTableDef[] = [];
-  const re = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?(\w+)`?\s*\(([\s\S]*?)\)\s*(?:ENGINE|DEFAULT|;|\]\]|$)/gi;
+  // The table ends at the `)` before its options. A column's own `DECIMAL(10,2) DEFAULT 0` is not that `)`.
+  const re = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?(\w+)`?\s*\(([\s\S]*?)\)\s*(?:ENGINE|DEFAULT\s+(?:CHARSET|CHARACTER\s+SET|COLLATE)|;|\]\]|$)/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(src))) {
     const name = m[1];

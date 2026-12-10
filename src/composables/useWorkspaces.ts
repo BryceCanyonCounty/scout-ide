@@ -28,10 +28,9 @@ export function friendlyWorkspaceName(path: string, fallback?: string): string {
     parts.length >= 2
   ) {
     const parent = parts[parts.length - 2];
-    if (parent.toLowerCase() === 'txdata' && parts.length >= 3) {
-      return parts[parts.length - 3];
-    }
-    return parent;
+    const named = parent.toLowerCase() === 'txdata' && parts.length >= 3 ? parts[parts.length - 3] : parent;
+    // A drive letter is not a name: C:\server-data stays "server-data".
+    if (!/^[A-Za-z]:$/.test(named)) return named;
   }
   return leaf || fallback || path;
 }

@@ -112,9 +112,28 @@ function loadConfig(): PersistedConfig {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...defaultPersisted };
-    const cfg: PersistedConfig = { ...defaultPersisted, ...JSON.parse(raw) };
-    if (RETIRED_DEFAULTS.has(cfg.byokModel)) {
-      cfg.byokModel = (BYOK_PRESETS[cfg.byokProvider] ?? BYOK_PRESETS.anthropic).defaultModel;
+    const saved: unknown = JSON.parse(raw);
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return { ...defaultPersisted };
+    const cfg: PersistedConfig = { ...defaultPersisted, ...saved };
+    // Whatever an earlier version or a hand edit left there: a value this version cannot use goes
+    // back to its default, so the settings page always opens.
+    const fallBack = <K extends keyof PersistedConfig>(key: K, usable: boolean) => {
+      if (!usable) cfg[key] = defaultPersisted[key];
+    };
+    fallBack('mode', cfg.mode === 'slm' || cfg.mode === 'byok');
+    fallBack('slmModel', cfg.slmModel === 'scout-1' || cfg.slmModel === 'scout-1-lite');
+    fallBack('executionMode', cfg.executionMode === 'build' || cfg.executionMode === 'plan');
+    fallBack('thinkingMode', cfg.thinkingMode === 'fast' || cfg.thinkingMode === 'deep');
+    fallBack('customBaseUrl', typeof cfg.customBaseUrl === 'string');
+    fallBack('mcpUrl', typeof cfg.mcpUrl === 'string');
+    fallBack('disabledSkills', Array.isArray(cfg.disabledSkills) && cfg.disabledSkills.every((s) => typeof s === 'string'));
+    fallBack('byokModels', Boolean(cfg.byokModels) && typeof cfg.byokModels === 'object' && !Array.isArray(cfg.byokModels));
+    if (typeof cfg.byokProvider !== 'string' || !Object.hasOwn(BYOK_PRESETS, cfg.byokProvider)) {
+      cfg.byokProvider = defaultPersisted.byokProvider;
+      cfg.byokModel = defaultPersisted.byokModel;
+    }
+    if (typeof cfg.byokModel !== 'string' || RETIRED_DEFAULTS.has(cfg.byokModel)) {
+      cfg.byokModel = BYOK_PRESETS[cfg.byokProvider].defaultModel;
     }
     return cfg;
   } catch {
@@ -145,47 +164,87 @@ async function loadSavedKeyProviders() {
 void loadSavedKeyProviders();
 
 let keySaveTimer: ReturnType<typeof setTimeout> | undefined;
-/** Bumped by Remove Key, so a save that was already on its way cannot bring the key back. */
-let keySaveGeneration = 0;
-let keySaveInFlight: Promise<void> | null = null;
+/** The key the timer is waiting to save, with the provider it was typed for. */
+let keySaveWaiting: { provider: ByokProvider; key: string } | null = null;
+/** Bumped for a provider by Remove Key, so a save of its key that was already on its way cannot bring the key back. */
+const keySaveGeneration: Partial<Record<ByokProvider, number>> = {};
+/** Saves and removals run one after another. This is the end of that line; it never rejects. */
+let keySaveInFlight: Promise<void> = Promise.resolve();
+/** The key last saved for each provider, so coming back to a provider does not save the same key again. */
+const lastSavedKey: Partial<Record<ByokProvider, string>> = {};
+
+/** Send the waiting key to be saved now, behind anything already on its way. */
+function saveWaitingKey() {
+  clearTimeout(keySaveTimer);
+  const waiting = keySaveWaiting;
+  keySaveWaiting = null;
+  if (!waiting) return;
+  const { provider, key } = waiting;
+  const generation = keySaveGeneration[provider] ?? 0;
+  const removed = () => generation !== (keySaveGeneration[provider] ?? 0);
+  keySaveInFlight = keySaveInFlight.then(async () => {
+    // Removed while this save waited its turn or was on its way: the removal wins.
+    if (removed()) return;
+    try {
+      await backend.saveApiKey(provider, key);
+      if (removed()) return;
+      lastSavedKey[provider] = key;
+      savedKeyProviders.value = new Set([...savedKeyProviders.value, provider]);
+      keySaveError.value = '';
+    } catch (err) {
+      if (removed()) return;
+      // The user may have moved on to another provider: say whose key it was.
+      const whose = provider === agentConfig.byokProvider ? 'the key' : `the ${BYOK_PRESETS[provider].shortLabel} key`;
+      keySaveError.value = `Could not save ${whose}. ${friendlyError(err)}`;
+    }
+  });
+}
 
 // Save a typed key once typing stops. Provider and key are read together, so a key is only
 // ever saved under the provider it was typed for.
 watch(
   () => [agentConfig.byokProvider, agentConfig.apiKey.trim()] as const,
-  ([provider, key]) => {
+  ([provider, key], [previousProvider]) => {
+    // Switching provider must not lose the key just typed for the one being left: save it now.
+    if (provider !== previousProvider) saveWaitingKey();
     clearTimeout(keySaveTimer);
-    if (!key || !isTauriRuntime()) return;
-    keySaveTimer = setTimeout(() => {
-      const generation = keySaveGeneration;
-      keySaveInFlight = (async () => {
-        try {
-          await backend.saveApiKey(provider, key);
-          // Removed while this save was on its way: the removal wins.
-          if (generation !== keySaveGeneration) return;
-          savedKeyProviders.value = new Set([...savedKeyProviders.value, provider]);
-          keySaveError.value = '';
-        } catch (err) {
-          if (generation === keySaveGeneration) keySaveError.value = `Could not save the key. ${friendlyError(err)}`;
-        }
-      })();
-    }, 800);
+    keySaveWaiting = null;
+    if (!key || key === lastSavedKey[provider] || !isTauriRuntime()) return;
+    keySaveWaiting = { provider, key };
+    keySaveTimer = setTimeout(saveWaitingKey, 800);
   }
 );
 
-/** Remove a provider's saved key, and the copy typed this session. */
-export async function forgetSavedKey(provider: ByokProvider) {
-  clearTimeout(keySaveTimer);
-  keySaveGeneration += 1;
-  // Let a save already sent finish first, so the removal is the last word on the key.
-  await keySaveInFlight?.catch(() => undefined);
-  await backend.forgetApiKey(provider);
+/**
+ * Remove a provider's saved key, and the copy typed this session. Returns false, with the
+ * reason in `keySaveError`, when the saved key could not be removed.
+ */
+export async function forgetSavedKey(provider: ByokProvider): Promise<boolean> {
+  if (keySaveWaiting?.provider === provider) {
+    clearTimeout(keySaveTimer);
+    keySaveWaiting = null;
+  }
+  keySaveGeneration[provider] = (keySaveGeneration[provider] ?? 0) + 1;
+  delete lastSavedKey[provider];
+  sessionKeys[provider] = '';
+  if (agentConfig.byokProvider === provider) agentConfig.apiKey = '';
+  // Take a place in the line: a save already sent finishes first, so the removal is the last
+  // word on that key, and a key typed after this is saved after it.
+  const removal = keySaveInFlight.then(() => backend.forgetApiKey(provider));
+  keySaveInFlight = removal.catch(() => undefined);
+  try {
+    await removal;
+  } catch (err) {
+    // The key may still be saved: show what really is, then say why.
+    await loadSavedKeyProviders();
+    keySaveError.value = `Could not remove the key. ${friendlyError(err)}`;
+    return false;
+  }
   const next = new Set(savedKeyProviders.value);
   next.delete(provider);
   savedKeyProviders.value = next;
-  sessionKeys[provider] = '';
-  if (agentConfig.byokProvider === provider) agentConfig.apiKey = '';
   keySaveError.value = '';
+  return true;
 }
 
 // Each provider's key, for this session only. `agentConfig.apiKey` is always the key of
