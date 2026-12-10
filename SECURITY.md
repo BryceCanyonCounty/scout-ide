@@ -22,5 +22,6 @@ Security fixes are applied to the latest release on the `main` branch of `BryceC
 - A script stuck inside a single built-in Lua call (for example a text pattern that backtracks for minutes) cannot be interrupted. The simulator stops waiting and reports it; the stuck work ends when the app closes.
 
 ## Reporting a Vulnerability
-Please **do not** open a public GitHub issue for security vulnerabilities.
-Instead, use GitHub's **Private Vulnerability Reporting** on `BryceCanyonCounty/scout-ide` (Security → Advisories → Report a vulnerability) and include reproduction steps and affected version.
+Use [GitHub private vulnerability reporting](https://github.com/BryceCanyonCounty/scout-ide/security/advisories/new) when it is available. If GitHub does not offer the reporting form, contact a BCC Scripts maintainer privately through the [official Discord](https://discord.gg/bNDpwruqwX). Keep vulnerability details out of issues and public Discord channels.
+
+Include the Scout version or commit, the affected feature, reproduction steps, and the impact you observed. Redact credentials and private server information.

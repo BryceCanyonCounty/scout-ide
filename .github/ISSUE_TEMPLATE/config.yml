@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Help and usage questions
+    url: https://discord.gg/bNDpwruqwX
+    about: Ask BCC Scripts and other RedM developers for help using Scout.
+  - name: Report a security vulnerability
+    url: https://github.com/BryceCanyonCounty/scout-ide/security/policy
+    about: Follow the private reporting instructions in the security policy.

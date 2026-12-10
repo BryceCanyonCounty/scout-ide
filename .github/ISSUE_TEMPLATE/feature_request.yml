@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest an improvement to a RedM development workflow.
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do?
+      description: Describe where you get stuck in your current RedM workflow.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What would a good result look like?
+      description: Explain the behavior you would like Scout to support.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Existing approaches or examples
+      description: Share current workarounds, relevant frameworks, or examples if you have them.
