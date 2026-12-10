@@ -24,3 +24,5 @@ npm.cmd run tauri build -- --bundles nsis,msi -- --features custom-protocol
 ```
 
 For normal development, run `.\dev.ps1` without a signing key.
+
+For merge rules and public launch settings, see [GitHub repository settings](repository-settings.md).
