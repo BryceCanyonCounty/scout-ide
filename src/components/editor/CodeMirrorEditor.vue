@@ -28,6 +28,7 @@ import {
   moveLineDown,
   copyLineDown,
   selectAll,
+  redo,
 } from '@codemirror/commands';
 import {
   searchKeymap,
@@ -919,6 +920,8 @@ onMounted(() => {
         ...defaultKeymap.filter((binding) => binding.key !== 'Mod-i'),
         ...searchKeymap,
         ...historyKeymap,
+        // Settings lists Ctrl+Shift+Z as the second Redo key. CodeMirror binds it on Mac and Linux only.
+        { key: 'Mod-Shift-z', run: redo, preventDefault: true },
         ...foldKeymap,
       ]),
       EditorView.updateListener.of((update) => {

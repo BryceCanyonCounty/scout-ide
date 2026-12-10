@@ -46,7 +46,8 @@ export const SHORTCUT_CATALOG: ShortcutDef[] = [
   { id: 'flowStudio', category: 'RedM Tools', label: 'Open Logic', defaultKeys: 'Ctrl+Shift+L' },
   { id: 'splitEditor', category: 'View', label: 'Split Editor', defaultKeys: 'Ctrl+\\' },
   { id: 'visualDiff', category: 'View', label: 'Show Changes in This File', defaultKeys: 'Ctrl+Shift+D' },
-  { id: 'zenMode', category: 'View', label: 'Focus Mode', defaultKeys: 'Ctrl+Shift+Z' },
+  // Not Ctrl+Shift+Z: that is Redo. F11 is the usual key for hiding everything but the work.
+  { id: 'zenMode', category: 'View', label: 'Focus Mode', defaultKeys: 'F11' },
   { id: 'toggleSidebar', category: 'View', label: 'Show or Hide the Side Panel', defaultKeys: 'Ctrl+B' },
   { id: 'toggleConsole', category: 'View', label: 'Show or Hide the Bottom Panel', defaultKeys: 'Ctrl+J' },
   { id: 'openSettings', category: 'View', label: 'Open Settings', defaultKeys: 'Ctrl+,' },

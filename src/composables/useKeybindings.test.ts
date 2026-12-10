@@ -134,7 +134,22 @@ describe('default shortcuts', () => {
     for (const s of kb.SHORTCUT_CATALOG) expect(kb.isSafeShortcut(s.defaultKeys), s.label).toBe(true);
   });
 
-  // Focus Mode's default, Ctrl+Shift+Z, is also the second Redo key listed in Settings.
-  // Which of the two moves is a product decision; this becomes a real check once it is made.
-  it.todo('never take one of the standard editing keys');
+  it('never take one of the standard editing keys', async () => {
+    const kb = await load();
+    const editing = kb.BUILTIN_CANVAS_SHORTCUTS.flatMap((b) => b.keys.split(' / ').map((k) => [k.toLowerCase(), b.label] as const));
+    for (const s of kb.SHORTCUT_CATALOG) {
+      const taken = editing.find(([k]) => k === s.defaultKeys.toLowerCase());
+      expect(taken?.[1], `${s.label} is on ${s.defaultKeys}`).toBeUndefined();
+      expect(kb.shortcutClash(s.id, s.defaultKeys), s.label).toBeNull();
+    }
+  });
+
+  it('leave Ctrl+Shift+Z to Redo', async () => {
+    const kb = await load();
+    const redo = new KeyboardEvent('keydown', { key: 'Z', ctrlKey: true, shiftKey: true });
+    expect(kb.SHORTCUT_CATALOG.filter((s) => kb.matchesShortcut(redo, s.id))).toEqual([]);
+    expect(kb.matchesShortcut(new KeyboardEvent('keydown', { key: 'F11' }), 'zenMode')).toBe(true);
+    // Nobody can put a command back on it by hand either.
+    expect(kb.shortcutClash('zenMode', 'Ctrl+Shift+Z')).toBe('Redo');
+  });
 });
