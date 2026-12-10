@@ -1501,8 +1501,11 @@ onBeforeUnmount(() => {
           <div class="md-body">
             <template v-for="(blk, bi) in parseMarkdownBlocks(item.content)" :key="bi">
               <h4 v-if="blk.type === 'heading'" class="md-h">{{ blk.text }}</h4>
+              <!-- formatInlineHtml escapes the text before adding only <code> and <strong>. -->
+              <!-- eslint-disable-next-line vue/no-v-html -->
               <p v-else-if="blk.type === 'paragraph'" class="md-p" v-html="formatInlineHtml(blk.text)"></p>
               <ul v-else-if="blk.type === 'list'" class="md-ul">
+                <!-- eslint-disable-next-line vue/no-v-html -->
                 <li v-for="(li, lidx) in blk.items" :key="lidx" v-html="formatInlineHtml(li)"></li>
               </ul>
               <div v-else-if="blk.type === 'code'" class="code-card">

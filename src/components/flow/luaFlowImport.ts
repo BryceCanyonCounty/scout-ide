@@ -419,7 +419,7 @@ const NUMBER_KEYS = new Set(['distance', 'amount', 'limit']);
 function safeValue(key: string, value: string): string | null {
   const v = String(value ?? '').trim();
   if (!v) return null;
-  if (NAME_KEYS.has(key)) return /^[A-Za-z0-9_:.\-]+$/.test(v) ? v : null;
+  if (NAME_KEYS.has(key)) return /^[A-Za-z0-9_:.-]+$/.test(v) ? v : null;
   if (NUMBER_KEYS.has(key)) return /^-?\d+(\.\d+)?$/.test(v) ? v : null;
   if (key === 'controlHash') return /^0x[0-9A-Fa-f]{1,16}$/.test(v) ? v : null;
   if (key === 'coords') {

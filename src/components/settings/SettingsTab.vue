@@ -7,7 +7,6 @@ import {
   Sparkles,
   Palette,
   BookOpenText,
-  ShieldCheck,
   Play,
   Square,
   RefreshCw,

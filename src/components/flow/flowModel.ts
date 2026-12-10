@@ -6,7 +6,7 @@ const lstr = (v: unknown, fallback = ''): string => escapeLuaString(String(v ?? 
 /** A table, column, command or sprite name: letters, digits and underscores only. */
 const ident = (v: unknown, fallback: string): string => String(v ?? '').trim().replace(/[^A-Za-z0-9_]/g, '') || fallback;
 /** An event or callback name: also allows `:`, `-` and `.`. */
-const eventName = (v: unknown, fallback: string): string => String(v ?? '').trim().replace(/[^A-Za-z0-9_:.\-]/g, '') || fallback;
+const eventName = (v: unknown, fallback: string): string => String(v ?? '').trim().replace(/[^A-Za-z0-9_:.-]/g, '') || fallback;
 /** "x, y, z" coordinates: numbers only, exactly three of them. */
 const coords3 = (v: unknown, fallback: string): string => {
   const parts = String(v ?? '').split(',').map((p) => Number(p.trim()));

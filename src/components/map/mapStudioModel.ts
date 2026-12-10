@@ -258,6 +258,8 @@ export function escapeLuaString(raw: unknown): string {
     .replace(/"/g, '\\"')
     .replace(/\r/g, '\\r')
     .replace(/\n/g, '\\n')
+    // Control characters are exactly what this escapes, so the pattern has to name them.
+    // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f]/g, (ch) => `\\${String(ch.charCodeAt(0)).padStart(3, '0')}`);
 }
 

@@ -576,6 +576,8 @@ export function exportStudioDesign(written: Array<{ rel: string; content: string
  * version understands.
  */
 export function importStudioDesign(raw: string): boolean {
+  // Untrusted JSON from disk: every field below is checked for its type before it is used.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let d: any;
   try {
     d = JSON.parse(raw);

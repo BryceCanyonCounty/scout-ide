@@ -40,6 +40,9 @@ jobs:
       - name: App version is the same everywhere
         run: node scripts/set-version.mjs --check
 
+      - name: Lint the frontend
+        run: npm run lint
+
       - name: Type-check and build the frontend
         run: npm run build
 

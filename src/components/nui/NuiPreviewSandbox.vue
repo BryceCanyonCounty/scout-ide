@@ -110,6 +110,7 @@ const mockRules = nuiMockRules;
 
 const newMockEndpoint = ref('');
 
+/* eslint-disable no-useless-escape -- a bare closing script tag here would end this Vue file's own script block */
 const DEFAULT_DEMO_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -208,6 +209,7 @@ const DEFAULT_DEMO_HTML = `<!doctype html>
   <\/script>
 </body>
 </html>`;
+/* eslint-enable no-useless-escape */
 
 const compiledDesignHtml = computed(() =>
   compileVisualNuiHtml(designWidgets.value, props.resourceName)
@@ -285,6 +287,7 @@ const srcDoc = computed(() => {
     ? props.htmlContent
     : compiledDesignHtml.value || DEFAULT_DEMO_HTML;
   const safeRes = props.resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_preview';
+  /* eslint-disable no-useless-escape -- a bare closing script tag here would end this Vue file's own script block */
   const shim = `<script>
     window.GetParentResourceName = () => '${safeRes}';
     const __pendingCbs = new Map();
@@ -325,6 +328,7 @@ const srcDoc = computed(() => {
       return __origFetch(url, opts);
     };
   <\/script>`;
+  /* eslint-enable no-useless-escape */
   return injectShim(base, shim);
 });
 
@@ -392,8 +396,17 @@ function pushNetworkEntry(entry: NuiNetworkEntry) {
   if (networkLog.value.length > 60) networkLog.value.pop();
 }
 
+/** The `action` a NUI message names, for the network log; "payload" when it names none. */
+function messageAction(msg: unknown): string {
+  if (msg && typeof msg === 'object' && 'action' in msg) {
+    const action = (msg as { action: unknown }).action;
+    if (typeof action === 'string' || typeof action === 'number') return String(action);
+  }
+  return 'payload';
+}
+
 function dispatchPayload(rawJson: string, label?: string) {
-  let parsed: any;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
   } catch (err) {
@@ -408,7 +421,7 @@ function dispatchPayload(rawJson: string, label?: string) {
     id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     dir: 'lua-to-nui',
     time: new Date().toLocaleTimeString(),
-    endpoint: label || `SendNUIMessage(${parsed?.action ?? 'payload'})`,
+    endpoint: label || `SendNUIMessage(${messageAction(parsed)})`,
     payload: pretty,
     status: 200,
     latencyMs: 1,

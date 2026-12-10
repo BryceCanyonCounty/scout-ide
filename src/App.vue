@@ -14,7 +14,6 @@ import {
   X,
   Check,
   Save,
-  Zap,
   Sparkles,
   PanelRight,
   PanelLeft,
@@ -42,7 +41,6 @@ import {
   WrapText,
   Download,
   Send,
-  Command as CommandIcon,
   Map as MapIcon,
   Workflow,
   Replace,
@@ -51,7 +49,6 @@ import {
   Package,
   Blocks,
   Radio,
-  Braces,
   Settings as SettingsIcon,
   Diff as DiffIcon,
   Lightbulb,
@@ -3011,10 +3008,6 @@ function openGitReleaseTab() {
     context: 'shared',
   });
   activeTabId.value = id;
-}
-
-function openResourceAssemblerTab() {
-  openStudio('overview');
 }
 
 async function simulateCustomSnippet(payload: { name: string; content: string }) {

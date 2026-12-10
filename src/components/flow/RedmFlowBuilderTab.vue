@@ -12,7 +12,6 @@ import {
   Sparkles,
   Table2,
   KeyRound,
-  Cpu,
   Search,
   ZoomIn,
   ZoomOut,
@@ -26,7 +25,6 @@ import {
   Redo2,
   ChevronRight,
 } from 'lucide-vue-next';
-import { ctxShort, ctxTitle } from '@/composables/useContextBadge';
 import { askUser } from '@/composables/useConfirm';
 import {
   compileFlowToLua,
