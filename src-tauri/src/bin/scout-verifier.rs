@@ -1,13 +1,15 @@
 //! Scout-RedM Deterministic RLVR / GRPO Reward Oracle CLI (`scout-verifier`)
 //! Reads JSON `{ "code": "...", "file_path": "client/main.lua" }` on stdin
 //! and outputs a deterministic reward score in [-1.0, 1.0] using Scout's
-//! vendored mlua Lua 5.4 parser, 29,967-entry RedLookup SQLite DB, RedM linter,
-//! and headless Cfx/RedM Mock VM.
+//! Lua 5.4 parser, RedLookup native index, linter, and mock VM.
+//! REDLOOKUP_DATA seeds an empty index. SCOUT_VERIFIER_DB sets its path.
 
+use anyhow::{bail, Context, Result};
 use scout_ide_lib::analyzer::{classify_file_context, lint_lua_content};
 use scout_ide_lib::hmr::simulator::{check_lua_syntax, run_headless_lua};
 use scout_ide_lib::redlookup::RedLookupEngine;
 use serde::{Deserialize, Serialize};
+use std::env;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,25 +30,25 @@ struct VerifyResponse {
     reward: f64,
 }
 
-fn open_redlookup() -> Option<Arc<RedLookupEngine>> {
-    let db_path = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("scout-ide")
-        .join("redlookup.db");
-    let eng = RedLookupEngine::open(db_path).ok()?;
-    if eng.stats().map(|s| s.total).unwrap_or(0) == 0 {
-        if let Some(home) = dirs::home_dir() {
-            let data_dir = home
-                .join("Development")
-                .join("redlookup")
-                .join("public")
-                .join("data");
-            if data_dir.is_dir() {
-                let _ = eng.ingest_from_data_dir(&data_dir);
-            }
+fn open_redlookup() -> Result<Arc<RedLookupEngine>> {
+    let db_path = env::var_os("SCOUT_VERIFIER_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("scout-ide")
+                .join("redlookup.db")
+        });
+    let engine = RedLookupEngine::open(db_path)?;
+    if engine.stats()?.natives == 0 {
+        let data_dir = env::var_os("REDLOOKUP_DATA").map(PathBuf::from).context(
+            "RedLookup index is empty. Set REDLOOKUP_DATA to a RedLookup data directory.",
+        )?;
+        if engine.ingest_from_data_dir(&data_dir)?.natives == 0 {
+            bail!("RedLookup dataset at {} has no natives", data_dir.display());
         }
     }
-    Some(Arc::new(eng))
+    Ok(Arc::new(engine))
 }
 
 fn main() {
@@ -68,20 +70,23 @@ fn main() {
         .file_path
         .unwrap_or_else(|| "client/main.lua".to_string());
     let ctx = classify_file_context(&file_path);
-    let redlookup = open_redlookup();
+    let redlookup = open_redlookup().unwrap_or_else(|err| {
+        eprintln!("{err:#}");
+        std::process::exit(1);
+    });
 
     // 1. Real Lua 5.4 syntax check
     let syntax_ok = check_lua_syntax(&file_path, &req.code).is_none();
 
     // 2. Deterministic RedM Linter (hashes, manifest, resmon, security, lifecycle)
-    let diags = lint_lua_content(&file_path, &req.code, &ctx, redlookup.as_deref());
+    let diags = lint_lua_content(&file_path, &req.code, &ctx, Some(redlookup.as_ref()));
     let unverified_hashes = diags.iter().filter(|d| d.code == "REDM003").count();
     let lint_errors = diags.iter().filter(|d| d.severity == "error").count();
     let lint_warnings = diags.iter().filter(|d| d.severity == "warning").count();
 
     // 3. Headless Cfx/RedM Lua 5.4 Simulator execution
     let sim_ok = if syntax_ok {
-        run_headless_lua("rlvr_eval", &file_path, &req.code, redlookup.as_ref()).ok
+        run_headless_lua("rlvr_eval", &file_path, &req.code, Some(&redlookup)).ok
     } else {
         false
     };
