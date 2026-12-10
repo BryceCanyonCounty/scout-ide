@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import {
+  GitFork,
+  FolderGit2,
   GitBranch,
   RefreshCw,
   Check,
@@ -24,10 +26,13 @@ import {
 import {
   backend,
   friendlyError,
+  gitRemoteState,
   isTauriRuntime,
+  markRemoteMine,
   type GitFileChange,
   type GitSetupInfo,
   type GitStatusSummary,
+  type ScriptRepoList,
   type PackageZipResult,
   type ReleaseAuditReport,
   type ResourceInfo,
@@ -51,9 +56,11 @@ const emit = defineEmits<{
   (e: 'toast', msg: string): void;
   /** A pull from GitHub finished, so files on disk may differ from what is open in tabs. */
   (e: 'pulled'): void;
+  /** Open this folder (a script) as its own workspace, on the GitHub setup page. */
+  (e: 'open-workspace', path: string): void;
 }>();
 
-export type GitView = 'git' | 'release' | 'setup';
+export type GitView = 'git' | 'release' | 'setup' | 'scripts';
 // Which view is showing. Parents can bind it (v-model:view) to deep-link straight to GitHub setup.
 const activeSubTab = defineModel<GitView>('view', { default: 'git' });
 
@@ -70,7 +77,7 @@ const draftingMsg = ref(false);
 const draftNote = ref<string | null>(null);
 
 // ---------- Git & GitHub setup ----------
-type SetupStep = 'init' | 'identity' | 'remote' | 'push' | 'pull';
+type SetupStep = 'init' | 'identity' | 'remote' | 'push' | 'pull' | 'makeown' | 'untrack';
 const desktop = isTauriRuntime();
 const setup = ref<GitSetupInfo | null>(null);
 const setupBusy = ref<SetupStep | null>(null);
@@ -84,6 +91,8 @@ const SETUP_FAILED: Record<SetupStep, string> = {
   remote: 'Could not connect to that repository.',
   push: 'Could not push to GitHub.',
   pull: 'Could not pull from GitHub.',
+  makeown: 'Could not make this folder your own.',
+  untrack: "Could not stop your server's repository from tracking this script.",
 };
 
 function baseName(path: string): string {
@@ -100,7 +109,8 @@ async function loadSetup() {
     setup.value = info;
     if (!idName.value) idName.value = info.user_name;
     if (!idEmail.value) idEmail.value = info.user_email;
-    if (!remoteInput.value) remoteInput.value = info.remote_url;
+    // Only a real repository address of the user's own is worth showing as the starting value.
+    if (!remoteInput.value && gitRemoteState(info, props.workspaceRoot).connected) remoteInput.value = info.remote_url;
   } catch (err) {
     emit('toast', `Could not check how Git is set up for this folder. ${friendlyError(err)}`);
   }
@@ -110,17 +120,36 @@ const identityDone = computed(() => Boolean(setup.value?.user_name && setup.valu
 const identityChanged = computed(
   () => idName.value.trim() !== (setup.value?.user_name ?? '') || idEmail.value.trim() !== (setup.value?.user_email ?? '')
 );
-const remoteDone = computed(() => Boolean(setup.value?.remote_url));
+// Bumped when the user says "It's Actually Mine", so the shared state below is read again.
+const mineMarks = ref(0);
+const remoteState = computed(() => {
+  void mineMarks.value;
+  return gitRemoteState(setup.value, props.workspaceRoot);
+});
+/** Connected to a real repository of the user's own, so Push and Pull can work. */
+const remoteDone = computed(() => remoteState.value.connected);
+/** Connected to someone else's repository (a copy of Cfx's or a framework's). */
+const foreignActive = computed(() => remoteState.value.foreign);
+/** Part of a repository whose top is a folder above this one (a script inside the server's repository). */
+const insideOtherRepo = computed(() => Boolean(setup.value?.is_git_repo && !setup.value.workspace_is_repo_root));
+/** This folder has its own history, but the repository around it still tracks it. */
+const enclosingTracks = computed(() =>
+  Boolean(setup.value?.workspace_is_repo_root && setup.value.enclosing_repo && !setup.value.enclosing_repo_ignores)
+);
 const remoteChanged = computed(() => remoteInput.value.trim() !== (setup.value?.remote_url ?? ''));
 const setupComplete = computed(() =>
   Boolean(setup.value?.git_installed && setup.value.is_git_repo && identityDone.value && remoteDone.value)
 );
-/** "owner/repo" from either an https or an ssh remote. */
-const repoShortName = computed(() => {
-  const url = setup.value?.remote_url ?? '';
-  const m = url.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?$/);
-  return m ? m[1] : url;
-});
+/** "owner/repo" of the connected repository. */
+const repoShortName = computed(() => remoteState.value.shortName || setup.value?.remote_url || '');
+const folderName = computed(() => (props.workspaceRoot ? baseName(props.workspaceRoot) : ''));
+const foreignSentence = computed(() =>
+  insideOtherRepo.value
+    ? `This folder is inside a copy of ${remoteState.value.foreignName}. You can't publish your changes there.`
+    : `This folder is a copy of ${remoteState.value.foreignName}. You can't publish your changes there.`
+);
+const untrackSentence = (name: string) =>
+  `Your server's repository will stop tracking ${name}; the script keeps its own history.`;
 const repoWebUrl = computed(() => {
   const url = setup.value?.remote_url ?? '';
   if (url.startsWith('https://')) return url.replace(/\.git$/, '');
@@ -164,6 +193,112 @@ const pullFromGithub = () =>
     emit('pulled');
     return msg;
   });
+
+// ---------- Someone else's repository: make it your own, or one repository per script ----------
+const remoteInputEl = ref<HTMLInputElement | null>(null);
+/** Which "stop tracking in the server" question is open: a script path, or this folder. */
+const confirmUntrack = ref<string | null>(null);
+
+const makeItYourOwn = () =>
+  runSetupStep('makeown', async (root) => {
+    await backend.gitMakeOwn(root);
+    remoteInput.value = '';
+    activeSubTab.value = 'setup';
+    await loadSetup();
+    await nextTick();
+    remoteInputEl.value?.focus();
+    return "Done. Their history stays here, so you can still get their updates. Now connect your own repository.";
+  });
+
+function markItsMine() {
+  if (!props.workspaceRoot || !setup.value?.remote_url) return;
+  markRemoteMine(props.workspaceRoot, setup.value.remote_url);
+  mineMarks.value++;
+  if (!remoteInput.value) remoteInput.value = setup.value.remote_url;
+}
+
+/** A name GitHub accepts for a new repository, from this folder's name. */
+const suggestedRepoName = computed(
+  () => folderName.value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|-+$/g, '') || 'my-redm-server'
+);
+function createOnGithub() {
+  void backend.openExternal(
+    `https://github.com/new?name=${encodeURIComponent(suggestedRepoName.value)}&visibility=private`
+  );
+}
+
+/** Give a folder inside the server's repository its own history: leave it out of the server's, then start one here. */
+const startOwnHistory = () =>
+  runSetupStep('init', async (root) => {
+    const left = await backend.gitIgnoreInParentRepo(root);
+    await backend.gitInit(root);
+    confirmUntrack.value = null;
+    return `${left} ${baseName(root)} now has its own history.`;
+  });
+
+const untrackThisFolder = () =>
+  runSetupStep('untrack', async (root) => {
+    const msg = await backend.gitIgnoreInParentRepo(root);
+    confirmUntrack.value = null;
+    return msg;
+  });
+
+// The list of scripts and their repositories.
+const scriptList = ref<ScriptRepoList | null>(null);
+const scriptsLoading = ref(false);
+const scriptsError = ref<string | null>(null);
+const scriptsHeading = ref<HTMLElement | null>(null);
+
+async function loadScripts() {
+  if (!props.workspaceRoot || !desktop) return;
+  scriptsLoading.value = true;
+  scriptsError.value = null;
+  try {
+    scriptList.value = await backend.gitListScripts(props.workspaceRoot);
+  } catch (err) {
+    scriptList.value = null;
+    scriptsError.value = `Could not list the scripts in this folder. ${friendlyError(err)}`;
+  } finally {
+    scriptsLoading.value = false;
+  }
+}
+
+async function showScripts() {
+  activeSubTab.value = 'scripts';
+  await nextTick();
+  scriptsHeading.value?.focus();
+}
+
+function openScriptRepo(path: string) {
+  emit('open-workspace', path);
+}
+
+async function untrackScript(path: string, name: string) {
+  if (setupBusy.value) return;
+  setupBusy.value = 'untrack';
+  try {
+    emit('toast', await backend.gitIgnoreInParentRepo(path));
+    confirmUntrack.value = null;
+  } catch (err) {
+    emit('toast', `Could not stop your server's repository from tracking ${name}. ${friendlyError(err)}`);
+  } finally {
+    setupBusy.value = null;
+    await loadScripts();
+  }
+}
+
+/** Puts keyboard focus on the first button of a question as soon as it shows. */
+const vFocusFirst = {
+  mounted: (el: HTMLElement) => el.querySelector<HTMLButtonElement>('button')?.focus(),
+};
+
+watch(
+  () => activeSubTab.value === 'scripts' && props.workspaceRoot,
+  (show) => {
+    if (show) void loadScripts();
+  },
+  { immediate: true }
+);
 
 async function loadGit() {
   if (!props.workspaceRoot) {
@@ -493,7 +628,18 @@ const CATEGORY_WORDS: Record<string, string> = {
   hygiene: 'Cleanup',
 };
 
-watch(() => props.workspaceRoot, loadGit);
+watch(
+  () => props.workspaceRoot,
+  () => {
+    // A different folder has its own name, email and repository: start the forms from its values.
+    idName.value = '';
+    idEmail.value = '';
+    remoteInput.value = '';
+    confirmUntrack.value = null;
+    scriptList.value = null;
+    void loadGit();
+  }
+);
 onMounted(() => {
   loadGit();
   if (selectedTargetDir.value) runAudit();
@@ -553,17 +699,50 @@ onMounted(() => {
         </button>
         <button
           type="button"
-          :class="{ active: activeSubTab === 'setup' }"
-          :aria-pressed="activeSubTab === 'setup'"
+          :class="{ active: activeSubTab === 'setup' || activeSubTab === 'scripts' }"
+          :aria-pressed="activeSubTab === 'setup' || activeSubTab === 'scripts'"
           :title="setupComplete ? `Connected to ${repoShortName}` : 'Set up Git and connect this folder to GitHub'"
           @click="activeSubTab = 'setup'"
         >
-          <Github :size="12" aria-hidden="true" /> {{ setupComplete ? repoShortName : 'Connect GitHub' }}
+          <Github :size="12" aria-hidden="true" />
+          <span class="tab-name">{{ setupComplete ? repoShortName : 'Connect GitHub' }}</span>
           <span class="setup-dot" :class="{ ok: setupComplete }" aria-hidden="true"></span>
           <span class="sr-only">{{ setupComplete ? 'Connected' : 'Not connected yet' }}</span>
         </button>
       </div>
     </header>
+
+    <!-- Someone else's repository: say so plainly and offer the two ways out -->
+    <div v-if="foreignActive && activeSubTab !== 'release'" class="gr-foreign" role="status">
+      <GitFork :size="15" class="gf-ico" aria-hidden="true" />
+      <p :title="foreignSentence">{{ foreignSentence }}</p>
+      <div class="gr-foreign-actions">
+        <template v-if="insideOtherRepo">
+          <button
+            type="button"
+            class="sm-btn primary"
+            :disabled="setupBusy !== null"
+            @click="activeSubTab = 'setup'; confirmUntrack = workspaceRoot"
+          >
+            Give It Its Own History
+          </button>
+        </template>
+        <template v-else>
+          <button type="button" class="sm-btn primary" :disabled="setupBusy !== null" @click="makeItYourOwn">
+            {{ setupBusy === 'makeown' ? 'Working…' : 'Make It Your Own' }}
+          </button>
+          <button type="button" class="sm-btn" @click="showScripts">One Repository per Script</button>
+        </template>
+        <button
+          type="button"
+          class="link-btn"
+          title="Hide this warning: the repository really is yours"
+          @click="markItsMine"
+        >
+          It's Actually Mine
+        </button>
+      </div>
+    </div>
 
     <!-- SUB-TAB 1: VISUAL GIT -->
     <div v-if="activeSubTab === 'git'" class="gr-git">
@@ -626,7 +805,7 @@ onMounted(() => {
           </button>
         </div>
         <div v-else class="git-files">
-          <button v-if="setup && !remoteDone" type="button" class="git-hint" @click="activeSubTab = 'setup'">
+          <button v-if="setup && !remoteDone && !foreignActive" type="button" class="git-hint" @click="activeSubTab = 'setup'">
             <Github :size="12" aria-hidden="true" />
             <span>Not on GitHub yet. Your commits only live on this PC.</span>
             <strong>Connect</strong>
@@ -691,7 +870,7 @@ onMounted(() => {
 
       <section class="git-diff-pane" aria-label="Changes in the selected file">
         <div class="gd-head">
-          <span>{{ selectedFile || 'Pick a changed file to see what changed' }}</span>
+          <span :title="selectedFile || undefined">{{ selectedFile || 'Pick a changed file to see what changed' }}</span>
         </div>
         <div v-if="diffError" class="gd-empty" role="alert">{{ diffError }}</div>
         <div v-else-if="selectedFile && !hasDiff" class="gd-empty">
@@ -739,14 +918,72 @@ onMounted(() => {
             </div>
           </li>
 
-          <li class="su-step" :class="{ done: setup?.is_git_repo }">
+          <li
+            class="su-step"
+            :class="{ done: setup?.is_git_repo && !insideOtherRepo, stacked: insideOtherRepo || enclosingTracks }"
+          >
             <span class="su-mark">
-              <Check v-if="setup?.is_git_repo" :size="12" aria-label="Done" /><template v-else>2</template>
+              <Check v-if="setup?.is_git_repo && !insideOtherRepo" :size="12" aria-label="Done" /><template v-else>2</template>
             </span>
             <div class="su-body">
               <strong>Track changes in this folder</strong>
-              <span v-if="setup?.is_git_repo">Git is tracking this folder on branch <code>{{ setup.branch || 'main' }}</code>.</span>
+              <template v-if="insideOtherRepo">
+                <span>
+                  Git tracks this folder as part of the repository in
+                  <code :title="setup?.enclosing_repo">{{ baseName(setup?.enclosing_repo || '') }}</code>. To publish it on
+                  its own, give it its own history.
+                </span>
+                <div v-if="confirmUntrack !== workspaceRoot" class="su-inline-actions">
+                  <button
+                    type="button"
+                    class="sm-btn primary"
+                    :disabled="setupBusy !== null"
+                    @click="confirmUntrack = workspaceRoot"
+                  >
+                    Give It Its Own History
+                  </button>
+                </div>
+              </template>
+              <template v-else-if="setup?.is_git_repo">
+                <span>Git is tracking this folder on branch <code>{{ setup.branch || 'main' }}</code>.</span>
+                <template v-if="enclosingTracks">
+                  <span>
+                    The repository in <code :title="setup?.enclosing_repo">{{ baseName(setup?.enclosing_repo || '') }}</code>
+                    still tracks this script too.
+                  </span>
+                  <div v-if="confirmUntrack !== workspaceRoot" class="su-inline-actions">
+                    <button
+                      type="button"
+                      class="sm-btn"
+                      :disabled="setupBusy !== null"
+                      @click="confirmUntrack = workspaceRoot"
+                    >
+                      Stop Tracking in Server
+                    </button>
+                  </div>
+                </template>
+              </template>
               <span v-else>Lets you save snapshots of your work, called commits, and undo mistakes.</span>
+              <div
+                v-if="confirmUntrack && confirmUntrack === workspaceRoot && (insideOtherRepo || enclosingTracks)"
+                v-focus-first
+                class="su-confirm"
+                role="group"
+                aria-label="Confirm"
+              >
+                <p>{{ untrackSentence(folderName) }}</p>
+                <div class="su-inline-actions">
+                  <button
+                    type="button"
+                    class="sm-btn primary"
+                    :disabled="setupBusy !== null"
+                    @click="insideOtherRepo ? startOwnHistory() : untrackThisFolder()"
+                  >
+                    {{ setupBusy === 'init' || setupBusy === 'untrack' ? 'Working…' : 'Continue' }}
+                  </button>
+                  <button type="button" class="sm-btn" @click="confirmUntrack = null">Cancel</button>
+                </div>
+              </div>
             </div>
             <div v-if="!setup?.is_git_repo" class="su-actions">
               <button
@@ -802,51 +1039,77 @@ onMounted(() => {
               <Check v-if="remoteDone" :size="12" aria-label="Done" /><template v-else>4</template>
             </span>
             <div class="su-body">
-              <strong>Your GitHub repository</strong>
-              <span v-if="remoteDone">Connected to <code>{{ repoShortName }}</code>.</span>
-              <span v-else>Paste the repository's address, or just type <code>you/your-repo</code>.</span>
-              <div class="su-form">
-                <input
-                  v-model="remoteInput"
-                  type="text"
-                  class="wide"
-                  aria-label="Repository address"
-                  placeholder="you/your-repo  or  https://github.com/you/your-repo.git"
-                  :disabled="!setup?.is_git_repo"
-                  autocomplete="off"
-                  spellcheck="false"
-                  @keydown.enter="connectRemote"
-                />
-                <button
-                  type="button"
-                  class="sm-btn"
-                  :class="{ primary: !remoteDone }"
-                  :disabled="!setup?.is_git_repo || !remoteChanged || !remoteInput.trim() || setupBusy !== null"
-                  @click="connectRemote"
-                >
-                  {{ setupBusy === 'remote' ? 'Connecting…' : remoteDone ? 'Change' : 'Connect' }}
-                </button>
-              </div>
-              <div class="su-links">
-                <button type="button" @click="backend.openExternal('https://github.com/new')">
-                  <ExternalLink :size="11" aria-hidden="true" /> Create a new repository on GitHub
-                </button>
-                <button v-if="repoWebUrl" type="button" @click="backend.openExternal(repoWebUrl)">
-                  <ExternalLink :size="11" aria-hidden="true" /> Open {{ repoShortName }}
-                </button>
-              </div>
+              <strong>Your own repository</strong>
+              <template v-if="foreignActive">
+                <span>
+                  This folder is connected to <code class="ellip" :title="remoteState.foreignName">{{ remoteState.foreignName }}</code>,
+                  which isn't yours. Make it your own first. Their history stays, so you can still get their updates.
+                </span>
+                <div v-if="!insideOtherRepo" class="su-inline-actions">
+                  <button type="button" class="sm-btn primary" :disabled="setupBusy !== null" @click="makeItYourOwn">
+                    {{ setupBusy === 'makeown' ? 'Working…' : 'Make It Your Own' }}
+                  </button>
+                </div>
+              </template>
+              <template v-else>
+                <span v-if="remoteDone">Connected to <code class="ellip" :title="repoShortName">{{ repoShortName }}</code>.</span>
+                <span v-else-if="remoteState.unusable">
+                  The saved address, <code class="ellip" :title="setup?.remote_url">{{ setup?.remote_url }}</code>, isn't a
+                  full repository address. Enter your own repository.
+                </span>
+                <span v-else>Paste your repository's address, or just type <code>you/your-repo</code>.</span>
+                <span v-if="!remoteDone && setup?.kept_upstream">
+                  The project you copied, <code class="ellip" :title="setup.kept_upstream">{{ setup.kept_upstream }}</code>,
+                  stays saved here so you can still get its updates.
+                </span>
+                <div class="su-form">
+                  <input
+                    ref="remoteInputEl"
+                    v-model="remoteInput"
+                    type="text"
+                    class="wide"
+                    aria-label="Your repository's address"
+                    placeholder="you/your-repo  or  https://github.com/you/your-repo.git"
+                    :disabled="!setup?.is_git_repo"
+                    autocomplete="off"
+                    spellcheck="false"
+                    @keydown.enter="connectRemote"
+                  />
+                  <button
+                    type="button"
+                    class="sm-btn"
+                    :class="{ primary: !remoteDone }"
+                    :disabled="!setup?.is_git_repo || !remoteChanged || !remoteInput.trim() || setupBusy !== null"
+                    @click="connectRemote"
+                  >
+                    {{ setupBusy === 'remote' ? 'Connecting…' : remoteDone ? 'Change' : 'Connect' }}
+                  </button>
+                </div>
+                <div v-if="!remoteDone" class="su-create">
+                  <button type="button" class="sm-btn" :disabled="!setup?.is_git_repo" @click="createOnGithub">
+                    <ExternalLink :size="11" aria-hidden="true" /> Create on GitHub
+                  </button>
+                  <span>Create it there with no README, then paste its address here.</span>
+                </div>
+                <div v-else-if="repoWebUrl" class="su-links">
+                  <button type="button" @click="backend.openExternal(repoWebUrl)">
+                    <ExternalLink :size="11" aria-hidden="true" /> Open <span class="ellip">{{ repoShortName }}</span>
+                  </button>
+                </div>
+              </template>
             </div>
           </li>
 
-          <li class="su-step" :class="{ done: setup?.has_upstream }">
+          <li class="su-step" :class="{ done: remoteDone && setup?.has_upstream }">
             <span class="su-mark">
-              <Check v-if="setup?.has_upstream" :size="12" aria-label="Done" /><template v-else>5</template>
+              <Check v-if="remoteDone && setup?.has_upstream" :size="12" aria-label="Done" /><template v-else>5</template>
             </span>
             <div class="su-body">
               <strong>Send your work to GitHub</strong>
-              <span v-if="setup?.has_upstream">
+              <span v-if="remoteDone && setup?.has_upstream">
                 In sync with GitHub{{ setup.ahead ? ` · ${setup.ahead} to push` : '' }}{{ setup.behind ? ` · ${setup.behind} to pull` : '' }}.
               </span>
+              <span v-else-if="foreignActive">Push and Pull stay off until this folder is connected to your own repository.</span>
               <span v-else-if="remoteDone && !setup?.has_commits">Make your first commit on the Changes tab, then push it here.</span>
               <span v-else>The first push opens a GitHub sign-in window from Git itself. After that it's one click.</span>
             </div>
@@ -865,6 +1128,91 @@ onMounted(() => {
             </div>
           </li>
         </ol>
+
+        <section v-if="desktop && workspaceRoot && (resources.length > 1 || foreignActive)" class="su-more">
+          <FolderGit2 :size="16" class="su-more-ico" aria-hidden="true" />
+          <div class="su-body">
+            <strong>One repository per script</strong>
+            <span>Publish each script on its own, with its own history and its own page on GitHub.</span>
+          </div>
+          <button type="button" class="sm-btn" @click="showScripts">One Repository per Script</button>
+        </section>
+      </div>
+    </div>
+
+    <!-- SUB-PAGE OF SETUP: ONE REPOSITORY PER SCRIPT -->
+    <div v-else-if="activeSubTab === 'scripts'" class="gr-setup">
+      <div class="su-col">
+        <header class="su-head">
+          <button type="button" class="link-btn back" @click="activeSubTab = 'setup'">Back to GitHub Setup</button>
+          <h2 ref="scriptsHeading" tabindex="-1">One repository per script</h2>
+          <p>
+            Each script below can have its own repository. Pick one to open it on its own, then connect it to GitHub
+            the same way as a folder.
+          </p>
+        </header>
+
+        <div v-if="!desktop" class="su-note">Git runs inside the Scout IDE desktop app. Open this page there.</div>
+        <div v-else-if="!workspaceRoot" class="su-note">Open your server folder first.</div>
+        <div v-else-if="scriptsError" class="su-note" role="alert">{{ scriptsError }}</div>
+        <div v-else-if="scriptsLoading && !scriptList" class="su-note" role="status">Looking for scripts…</div>
+        <div v-else-if="scriptList && scriptList.scripts.length === 0" class="su-note">
+          There are no scripts in this folder. A script is a folder with an fxmanifest.lua file.
+        </div>
+
+        <ul v-if="scriptList?.scripts.length" class="sr-list" :aria-busy="scriptsLoading">
+          <li v-for="s in scriptList.scripts" :key="s.path" class="sr-row">
+            <div class="sr-main">
+              <div class="sr-name" :title="s.rel_path || s.path">{{ s.name }}</div>
+              <div class="sr-sub">
+                <template v-if="s.is_workspace_root">This is the folder you have open.</template>
+                <template v-else-if="s.has_own_repo && s.remote_owner">
+                  Has its own repository:
+                  <span class="ellip" :title="`${s.remote_owner}/${s.remote_repo}`">{{ s.remote_owner }}/{{ s.remote_repo }}</span>
+                </template>
+                <template v-else-if="s.has_own_repo">Has its own history, not on GitHub yet.</template>
+                <template v-else-if="scriptList.workspace_is_repo">Part of your server's repository.</template>
+                <template v-else>No history yet.</template>
+                <span v-if="s.parent_tracks" class="sr-warn"> Your server's repository still tracks it too.</span>
+              </div>
+              <div v-if="confirmUntrack === s.path" v-focus-first class="su-confirm" role="group" aria-label="Confirm">
+                <p>{{ untrackSentence(s.name) }}</p>
+                <div class="su-inline-actions">
+                  <button
+                    type="button"
+                    class="sm-btn primary"
+                    :disabled="setupBusy !== null"
+                    @click="untrackScript(s.path, s.name)"
+                  >
+                    {{ setupBusy === 'untrack' ? 'Working…' : 'Continue' }}
+                  </button>
+                  <button type="button" class="sm-btn" @click="confirmUntrack = null">Cancel</button>
+                </div>
+              </div>
+            </div>
+            <div v-if="!s.is_workspace_root" class="sr-actions">
+              <button
+                v-if="s.parent_tracks && confirmUntrack !== s.path"
+                type="button"
+                class="sm-btn"
+                :disabled="setupBusy !== null"
+                :aria-label="`Stop tracking ${s.name} in your server's repository`"
+                @click="confirmUntrack = s.path"
+              >
+                Stop Tracking in Server
+              </button>
+              <button
+                type="button"
+                class="sm-btn"
+                :class="{ primary: !s.has_own_repo }"
+                :aria-label="`${s.has_own_repo ? 'Open the repository of' : 'Set up its own repository for'} ${s.name}`"
+                @click="openScriptRepo(s.path)"
+              >
+                {{ s.has_own_repo ? 'Open Its Repository' : 'Set Up Its Own Repository' }}
+              </button>
+            </div>
+          </li>
+        </ul>
       </div>
     </div>
 
@@ -1113,6 +1461,98 @@ onMounted(() => {
   cursor: pointer;
 }
 .su-links button:hover { text-decoration: underline; }
+
+/* ---------- Someone else's repository / one repository per script ---------- */
+.gr-header { flex-wrap: wrap; gap: 6px 12px; }
+.tab-name { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ellip {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+.su-body code.ellip { max-width: min(100%, 320px); }
+.gr-foreign {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 14px;
+  border-bottom: 1px solid rgba(224, 164, 74, 0.4);
+  background: rgba(224, 164, 74, 0.1);
+}
+.gr-foreign .gf-ico { color: var(--warn); flex-shrink: 0; }
+.gr-foreign p {
+  flex: 1 1 280px;
+  min-width: 0;
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.gr-foreign-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+.link-btn {
+  padding: 2px 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.link-btn:hover { color: var(--text-1); }
+.link-btn.back { margin: 0 0 8px -4px; color: var(--accent); text-decoration: none; }
+.link-btn.back:hover { text-decoration: underline; }
+.su-head h2:focus { outline: none; }
+.su-head h2:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; border-radius: 4px; }
+.su-inline-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.su-confirm {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(224, 164, 74, 0.4);
+  background: rgba(224, 164, 74, 0.08);
+}
+.su-confirm p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-1); }
+.su-create { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 8px; }
+.su-create span { font-size: 11.5px; color: var(--text-2); line-height: 1.45; }
+.su-more {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+}
+.su-more .su-body { flex: 1 1 240px; }
+.su-more-ico { color: var(--accent); flex-shrink: 0; }
+.sr-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.sr-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+}
+.sr-main { flex: 1 1 260px; min-width: 0; }
+.sr-name {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sr-sub { margin-top: 2px; font-size: 11.5px; line-height: 1.45; color: var(--text-2); min-width: 0; }
+.sr-sub .ellip { max-width: min(100%, 300px); font-family: var(--font-mono); }
+.sr-warn { color: var(--warn); }
+.sr-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0; }
 .gr-tabs button {
   display: inline-flex;
   align-items: center;
@@ -1273,7 +1713,15 @@ onMounted(() => {
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
 }
+/* Long paths keep their file name visible: the start of the path is cut instead of the end. */
+.gd-head > span { unicode-bidi: plaintext; }
 .gd-lines {
   flex: 1;
   overflow: auto;
@@ -1457,6 +1905,7 @@ onMounted(() => {
 .gf-act:focus-visible,
 .iss-row:focus-visible,
 .su-links button:focus-visible,
+.link-btn:focus-visible,
 .su-form input:focus-visible,
 .git-commit-box textarea:focus-visible,
 .rel-pick select:focus-visible {

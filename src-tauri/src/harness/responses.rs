@@ -157,8 +157,14 @@ pub(super) fn run_openai_responses_loop(
     let mut traces = Vec::new();
     let mut edited_files = Vec::new();
     let mut checkpoints = Vec::new();
-    let mut last_call_sig = String::new();
-    let mut repeat_count = 0usize;
+    let mut guard = RepeatGuard::default();
+    let mut budget = budget;
+    // Earlier turns sit before this turn's request, which is the last item so far.
+    let mut history_range = (0usize, input.len() - 1);
+    let fixed_tokens =
+        estimate_value_tokens(&Value::String(system_prompt.to_string())) + estimate_value_tokens(&tools);
+    let limit = request_limit(&req.provider, 0);
+    let mut overflow_retried = false;
     // Deep thinking asks for more reasoning. Not every model accepts the setting, so it is
     // dropped for the rest of the turn the first time a model turns it down.
     let mut send_effort = deep_think;
@@ -194,13 +200,12 @@ pub(super) fn run_openai_responses_loop(
             end_early!(String::new());
         }
         mask_old_outputs(&mut input, 4);
+        let fit = fit_request(&mut input, &mut history_range, fixed_tokens, limit, false);
+        note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
 
         on_event(AgentStreamEvent {
             kind: "status".into(),
-            message: {
-                let _ = deep_think;
-                if step == 0 { "Thinking…".to_string() } else { format!("Thinking… (step {})", step + 1) }
-            },
+            message: if step == 0 { "Thinking…".to_string() } else { format!("Thinking… (step {})", step + 1) },
             tool: None,
             ok: None,
         });
@@ -219,6 +224,19 @@ pub(super) fn run_openai_responses_loop(
 
         let response = match send(&payload) {
             Ok(v) => v,
+            // Too long for the model after all: make more room once and try again.
+            Err(err)
+                if !overflow_retried && is_context_overflow(&err.message) && !services.cancel.load(Ordering::Relaxed) =>
+            {
+                overflow_retried = true;
+                let fit = fit_request(&mut input, &mut history_range, fixed_tokens, limit * 3 / 4, true);
+                note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
+                payload["input"] = json!(input);
+                match send(&payload) {
+                    Ok(v) => v,
+                    Err(e) => end_early!(e.message),
+                }
+            }
             Err(err) if err.status == 400 && send_effort => {
                 send_effort = false;
                 payload.as_object_mut().map(|o| o.remove("reasoning"));
@@ -278,33 +296,18 @@ pub(super) fn run_openai_responses_loop(
                 ok: None,
             });
 
-            let sig = format!("{}:{}", fn_name, fn_args_raw);
-            if sig == last_call_sig {
-                repeat_count += 1;
-            } else {
-                last_call_sig = sig;
-                repeat_count = 0;
-            }
-
-            let (tool_out, ok, summary) = if repeat_count >= 3 {
-                (
-                    json!({ "error": "Loop guard triggered: repeated identical tool call." }).to_string(),
-                    false,
-                    "Stopped repeated tool loop".into(),
-                )
-            } else {
-                execute_agent_tool(
-                    &fn_name,
-                    &fn_args_raw,
-                    req,
-                    services,
-                    on_event,
-                    read_only,
-                    is_subagent,
-                    &mut edited_files,
-                    &mut checkpoints,
-                )
-            };
+            let (tool_out, ok, summary) = run_tool_step(
+                &mut guard,
+                &fn_name,
+                &fn_args_raw,
+                req,
+                services,
+                on_event,
+                read_only,
+                is_subagent,
+                &mut edited_files,
+                &mut checkpoints,
+            );
 
             on_event(AgentStreamEvent {
                 kind: "tool_done".into(),
@@ -329,10 +332,7 @@ pub(super) fn run_openai_responses_loop(
     }
 
     Ok(AgentTurnResponse {
-        reply: format!(
-            "Scout reached the {}-step tool limit for this turn. Review the tool trace above or ask Scout to continue.",
-            max_steps
-        ),
+        reply: step_limit_reply(max_steps, edited_files.len()),
         traces,
         edited_files,
         checkpoints,

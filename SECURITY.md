@@ -10,12 +10,15 @@ Security fixes are applied to the latest release on the `main` branch of `BryceC
 - **Scout stays inside your folder.** Every path the model asks to read or write is resolved against the folder you opened. Paths that leave it (including through `..`, absolute paths, links and junctions) are refused, and so are writes into `.git`.
 - **Every edit can be undone.** Before Scout or Replace in Files changes a file, an exact copy of the original bytes is kept, so the change can be reviewed and put back in one click.
 - **The simulator is a sandbox.** Scripts run in a Lua VM without `io`, `package` or `debug`, with a cut-down `os`, and with limits on time, memory and output. A script that will not stop is cut off.
-- **The Interface preview is isolated.** It runs in an iframe with `sandbox="allow-scripts"` only, so the previewed page cannot reach the app or your files.
+- **The main window has a strict Content Security Policy.** It runs only the app's own scripts (no `eval`), talks only to the app itself, and loads pictures only from the app, the map tile servers, redlookup.com and GitHub. A page that slipped markup into the window still could not run code or send your data anywhere.
+- **The Interface preview is isolated.** Your interface page is served from its own address (`scout-preview`), with its own relaxed rules so inline scripts, styles and CDN links work as they do in the game. It runs in an iframe with `sandbox="allow-scripts"` only, so it cannot reach the app. It can load only the files in its own resource folder, and nothing outside the folder you opened.
 - **Releases never ship secrets.** Packaging leaves out `.env` files, `.git`, `.scout` and other private folders, and the audit lists what was left out.
 - **Updates are signed.** Installed copies only accept updates signed with the project's key.
 
 ## Known Limitations
-- The main window does not yet set a Content Security Policy. Text from your files is always inserted as text, never as markup, but a policy would add a second line of defence. It needs the Interface preview moved to its own origin first.
+- The main window's policy allows inline styles (`style-src 'unsafe-inline'`), because the editor, the map and Vue set styles directly on elements. Scripts are not allowed inline.
+- The Interface preview runs your page under relaxed rules, as the game does: it can load scripts from any web address it links to. Only preview pages you trust, as you would only run resources you trust on your server.
+- The policy applies to the installed app. `npm run tauri dev` loads the page from the Vite dev server, where Tauri does not apply it.
 - A script stuck inside a single built-in Lua call (for example a text pattern that backtracks for minutes) cannot be interrupted. The simulator stops waiting and reports it; the stuck work ends when the app closes.
 
 ## Reporting a Vulnerability

@@ -116,6 +116,31 @@ function extractCodeFromReply(reply: string): string {
   return reply.trim();
 }
 
+/**
+ * The most file text (in characters) a model can rewrite in one go: the whole file goes in,
+ * and the whole file has to come back out. Mirrors max_context_for_provider in the backend;
+ * the built-in model is also limited by the length of one reply.
+ */
+function wholeFileLimitChars(provider: string): number {
+  const windowTokens: Record<string, number> = {
+    slm: 24_000,
+    anthropic: 160_000,
+    gemini: 180_000,
+    openai: 120_000,
+    openrouter: 120_000,
+  };
+  const tokens = provider === 'slm' ? 7_000 : Math.min((windowTokens[provider] ?? 32_000) * 0.35, 12_000);
+  return Math.floor(tokens * 3.5);
+}
+
+/** The run in flight, so closing the bar can stop it. */
+let currentRunId: string | null = null;
+
+function stopCurrentRun() {
+  if (currentRunId) void backend.stopScoutAgent(currentRunId).catch(() => {});
+  currentRunId = null;
+}
+
 const toLf = (s: string) => s.replace(/\r\n/g, '\n');
 const toCrlf = (s: string) => s.replace(/\r?\n/g, '\r\n');
 
@@ -181,9 +206,17 @@ async function runInlineEdit(overrideInstruction?: string) {
   const ask = (overrideInstruction ?? instruction.value).trim();
   if (!ask || running.value || noModel.value) return;
   instruction.value = ask;
+  // A whole-file edit sends the whole file and gets the whole file back. Too big for the
+  // chosen model, it would come back cut short, so ask for a selection instead.
+  if (!isSelection.value && props.fileContent.length > wholeFileLimitChars(activeProviderId.value)) {
+    errorMsg.value = `This file is too big for ${activeModelDisplayName.value} to rewrite in one go. Select the part you want changed, then try again.`;
+    return;
+  }
   running.value = true;
   errorMsg.value = null;
   const token = ++runToken;
+  const runId = `inline-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  currentRunId = runId;
 
   // Everything the answer will be applied to is fixed now. The file, the selection or even the
   // open tab can change while Scout is working, and the result must not land on any of those.
@@ -231,6 +264,10 @@ async function runInlineEdit(overrideInstruction?: string) {
       enabled_skills: enabledSkillNames.value,
       history: [],
       prompt: systemAsk,
+      run_id: runId,
+      origin: 'inline',
+      // The whole file, uncut, when the whole file is to be rewritten.
+      full_file: selected === null,
     });
     if (token !== runToken) return;
 
@@ -267,6 +304,7 @@ async function runInlineEdit(overrideInstruction?: string) {
     if (token !== runToken) return;
     errorMsg.value = `Scout could not make this edit. ${friendlyError(err)}`;
   } finally {
+    if (currentRunId === runId) currentRunId = null;
     if (token === runToken) running.value = false;
   }
 }
@@ -289,6 +327,7 @@ function acceptEdit() {
 
 function discardEdit() {
   runToken++;
+  stopCurrentRun();
   proposal.value = null;
   emit('close');
 }
@@ -309,6 +348,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   runToken++;
+  stopCurrentRun();
   // Hand the keyboard back, but only if it is still in the bar and the opener is still on screen.
   const active = document.activeElement;
   if (

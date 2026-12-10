@@ -1488,8 +1488,11 @@ onBeforeUnmount(() => {
                 <span>Amount</span>
                 <input v-model="selectedNode.config.amount" type="number" step="1" class="mono" />
               </label>
-              <p v-if="flowStudioState.framework !== 'vorp'" class="fld-hint" role="note">
-                Scout writes this step for VORP only. For your framework it leaves a marked note in the code where you add the call yourself.
+              <p v-if="flowStudioState.framework === 'feather'" class="fld-hint" role="note">
+                Feather handles money in feather-economy. The code Scout writes lists the lines to add to your server's Feather settings so this resource is allowed to change money.
+              </p>
+              <p v-else-if="flowStudioState.framework === 'bcc'" class="fld-hint" role="note">
+                Scout writes this step for VORP, RSG and Feather. Here it leaves a marked note in the code where you add the call.
               </p>
             </template>
 
@@ -1511,8 +1514,8 @@ onBeforeUnmount(() => {
                 <span>Item name, as your inventory knows it</span>
                 <input v-model="selectedNode.config.item" class="mono" />
               </label>
-              <p v-if="flowStudioState.framework !== 'vorp'" class="fld-hint" role="note">
-                Scout writes this step for VORP only. For your framework it leaves a marked note in the code where you add the call yourself.
+              <p v-if="flowStudioState.framework === 'bcc'" class="fld-hint" role="note">
+                Scout writes this step for VORP, RSG and Feather. Here it leaves a marked note in the code where you add the call.
               </p>
             </template>
 

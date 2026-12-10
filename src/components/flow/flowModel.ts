@@ -17,6 +17,11 @@ const num = (v: unknown, fallback: number): number => {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
 };
+/** A feather-jobs job key: lowercase letter first, then lowercase letters, digits and underscores, at most 48. */
+const featherJobKey = (v: unknown): string => {
+  const k = String(v ?? '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/^[^a-z]+/, '').slice(0, 48);
+  return k;
+};
 /** A control hash such as 0x760A9C6F. */
 const hexHash = (v: unknown, fallback: string): string => (/^0x[0-9A-Fa-f]{1,16}$/.test(String(v ?? '').trim()) ? String(v).trim() : fallback);
 
@@ -526,6 +531,66 @@ export function compileFlowToLua(
   } else if (framework === 'rsg') {
     serverLines.push(`local RSGCore = exports['rsg-core']:GetCoreObject()`);
   }
+  const usesItems = nodes.some((n) => n.kind === 'fw_item');
+  const usesMoney = nodes.some((n) => n.kind === 'fw_money');
+  const takesMoney = nodes.some((n) => n.kind === 'fw_money' && (n.config.mode || 'remove') === 'remove');
+  const givesMoney = nodes.some((n) => n.kind === 'fw_money' && n.config.mode === 'add');
+  const featherJob = featherJobKey(nodes.find((n) => n.kind === 'fw_session')?.config.requireJob);
+  // Reason codes in feather-economy are "<resource>.<why>", at most 64 characters.
+  const reasonBase = safeRes.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 48) || 'scout_flow';
+  if (framework === 'feather' && (usesItems || usesMoney || featherJob)) {
+    const setup: string[] = [];
+    if (usesMoney) {
+      setup.push(
+        `--   feather-economy, config.lua: Config.Access.trustedReaders['${safeRes}'] = true`
+      );
+      if (takesMoney) setup.push(`--   feather-economy, config.lua: Config.Access.trustedTransactors['${safeRes}'] = true`);
+      if (givesMoney) {
+        setup.push(
+          `--   feather-economy, config.lua: Config.IssueReasons['${safeRes}'] = { ['${reasonBase}.reward'] = true }`,
+          `--   feather-admin, configs/service_policy.lua: Config.servicePolicy['feather-economy']['${safeRes}'] = { ['economy.currency.issue'] = true }`
+        );
+      }
+    }
+    if (featherJob) setup.push(`--   feather-jobs, config.lua: Config.Access.trustedReaders['${safeRes}'] = true`);
+    if (setup.length) {
+      serverLines.push(
+        `-- Before this works, let this resource use Feather's services. Add to your server:`,
+        ...setup,
+        `-- Without these, Feather answers "authorization_denied" and the action is skipped.`,
+        ``
+      );
+    }
+    if (usesItems) serverLines.push(`local FeatherInventory = exports['feather-inventory'].initiate()`);
+    serverLines.push(
+      ``,
+      `-- Feather calls answer with a result table ({ ok = true, value = ... }).`,
+      `local function succeeded(result)`,
+      `    return result == true or (type(result) == 'table' and result.ok == true)`,
+      `end`
+    );
+    if (usesMoney) {
+      serverLines.push(
+        ``,
+        `-- The character's open wallet for 'dollars' or 'gold'.`,
+        `local function featherWallet(characterId, currency)`,
+        `    local found = exports['feather-economy']:FindAccountsByOwner({ ownerType = 'character', ownerId = characterId })`,
+        `    if not succeeded(found) then return nil end`,
+        `    for _, account in ipairs(found.value) do`,
+        `        if account.accountType == 'wallet' and account.currency == currency and account.status == 'open' then`,
+        `            return account.accountId`,
+        `        end`,
+        `    end`,
+        `    return nil`,
+        `end`,
+        ``,
+        `-- Every money change needs its own key, so a retried request is never paid twice.`,
+        `local function featherKey(characterId, why)`,
+        `    return ('%s.%s.%s.%d.%d'):format('${reasonBase}', why, characterId, GetGameTimer(), math.random(1, 999999999))`,
+        `end`
+      );
+    }
+  }
 
   serverLines.push(``, `RegisterNetEvent('${serverEvent}', function(data)`);
   serverLines.push(`    local src = source`);
@@ -562,6 +627,11 @@ export function compileFlowToLua(
       serverLines.push(`    if character.job ~= '${requiredJob}' then return end`);
     } else if (framework === 'rsg') {
       serverLines.push(`    if player.PlayerData.job.name ~= '${requiredJob}' then return end`);
+    } else if (framework === 'feather' && featherJobKey(requiredJob)) {
+      serverLines.push(
+        `    local job = exports['feather-jobs']:CheckAssignment({ characterId = charId, jobKey = '${featherJobKey(requiredJob)}' })`,
+        `    if not (succeeded(job) and job.value.matched == true) then return end`
+      );
     } else {
       serverLines.push(
         `    -- TODO: only let players with the job '${requiredJob}' continue.`,
@@ -581,15 +651,50 @@ export function compileFlowToLua(
     if (n.kind === 'fw_money') {
       const amt = Math.abs(num(n.config.amount, 25)) || 25;
       const mode = n.config.mode || 'remove';
-      const curIdx = n.config.currency === 'gold' ? 1 : 0;
+      const gold = n.config.currency === 'gold';
+      const curIdx = gold ? 1 : 0;
       if (framework === 'vorp') {
         if (mode === 'remove') {
           serverLines.push(
-            `    if character.money < ${amt} then return end`,
+            `    if character.${gold ? 'gold' : 'money'} < ${amt} then return end`,
             `    character.removeCurrency(${curIdx}, ${amt})`
           );
         } else {
           serverLines.push(`    character.addCurrency(${curIdx}, ${amt})`);
+        }
+      } else if (framework === 'rsg') {
+        const type = gold ? 'gold' : 'cash';
+        serverLines.push(
+          mode === 'remove'
+            ? `    if not player.Functions.RemoveMoney('${type}', ${amt}, '${safeRes}') then return end`
+            : `    player.Functions.AddMoney('${type}', ${amt}, '${safeRes}')`
+        );
+      } else if (framework === 'feather') {
+        // feather-economy counts in cents: 25 dollars is 2500.
+        const cur = gold ? 'gold' : 'dollars';
+        const units = Math.round(amt * 100);
+        const v = `${gold ? 'gold' : 'cash'}${mode === 'remove' ? 'Taken' : 'Given'}`;
+        serverLines.push(`    local ${v}Wallet = featherWallet(charId, '${cur}')`, `    if not ${v}Wallet then return end`);
+        if (mode === 'remove') {
+          serverLines.push(
+            `    local ${v}Sink = exports['feather-economy']:GetSystemAccount({ currency = '${cur}', accountType = 'system_sink' })`,
+            `    if not succeeded(${v}Sink) then return end`,
+            `    local ${v}Key = featherKey(charId, 'fee')`,
+            `    local ${v} = exports['feather-economy']:Transfer({`,
+            `        fromAccountId = ${v}Wallet, toAccountId = ${v}Sink.value.accountId, currency = '${cur}', amount = ${units},`,
+            `        reasonCode = '${reasonBase}.fee', idempotencyKey = ${v}Key,`,
+            `    }, { actorCharacterId = charId, correlationId = ${v}Key })`,
+            `    if not succeeded(${v}) then return end -- code 'insufficient_funds' when they cannot pay`
+          );
+        } else {
+          serverLines.push(
+            `    local ${v}Key = featherKey(charId, 'reward')`,
+            `    local ${v} = exports['feather-economy']:Issue({`,
+            `        accountId = ${v}Wallet, currency = '${cur}', amount = ${units},`,
+            `        reasonCode = '${reasonBase}.reward', idempotencyKey = ${v}Key,`,
+            `    }, { actorCharacterId = charId, correlationId = ${v}Key })`,
+            `    if not succeeded(${v}) then return end`
+          );
         }
       } else {
         serverLines.push(
@@ -604,6 +709,18 @@ export function compileFlowToLua(
       if (framework === 'vorp') {
         serverLines.push(
           `    exports.vorp_inventory:${mode === 'remove' ? 'subItem' : 'addItem'}(src, '${item}', ${count})`
+        );
+      } else if (framework === 'rsg') {
+        serverLines.push(
+          mode === 'remove'
+            ? `    if not exports['rsg-inventory']:RemoveItem(src, '${item}', ${count}, nil, '${safeRes}') then return end`
+            : `    exports['rsg-inventory']:AddItem(src, '${item}', ${count}, nil, nil, '${safeRes}')`
+        );
+      } else if (framework === 'feather') {
+        serverLines.push(
+          mode === 'remove'
+            ? `    if not succeeded(FeatherInventory.Items.RemoveItemByName('${item}', ${count}, src)) then return end`
+            : `    if not succeeded(FeatherInventory.Items.GrantItem('${item}', ${count}, src)) then return end`
         );
       } else {
         serverLines.push(

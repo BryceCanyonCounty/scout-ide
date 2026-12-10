@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { TREE_DRAG_TYPE } from '@/composables/useScoutAttach';
 import {
   ChevronRight,
   ChevronDown,
@@ -126,6 +127,13 @@ function onRowKeydown(ev: KeyboardEvent) {
     toggleFolder();
   }
 }
+
+/** Rows can be dragged into the Scout chat box to attach them to the next message. */
+function onRowDragStart(e: DragEvent) {
+  if (!e.dataTransfer) return;
+  e.dataTransfer.setData(TREE_DRAG_TYPE, JSON.stringify({ path: props.node.path, isDir: props.node.is_dir, name: props.node.name }));
+  e.dataTransfer.effectAllowed = 'copy';
+}
 </script>
 
 <template>
@@ -134,6 +142,8 @@ function onRowKeydown(ev: KeyboardEvent) {
       class="tree-row"
       :class="{ active: isActive }"
       :style="{ paddingLeft: `${8 + (depth ?? 0) * 14}px` }"
+      draggable="true"
+      @dragstart="onRowDragStart"
       @click="activate"
       @contextmenu.prevent.stop="emit('context-menu', { x: $event.clientX, y: $event.clientY, node })"
     >

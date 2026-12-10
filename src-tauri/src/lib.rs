@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod harness;
 pub mod procguard;
 pub mod hmr;
+pub mod preview;
 pub mod redlookup;
 pub mod release;
 pub mod slm;
@@ -13,8 +14,9 @@ use analyzer::{
 };
 use harness::{
     call_redlookup_mcp,
-    checkpoints::{CheckpointDiff, CheckpointStore, CheckpointSummary},
+    checkpoints::{CheckpointDiff, CheckpointStore, CheckpointSummary, RevertOutcome},
     check_providers_health,
+    runs::{AgentRuns, ApprovalBroker},
     compaction::{compact_chat_history, ContextBudgetInfo},
     memory::{MemoryEngine, MemoryEntry, SessionSummary},
     run_agent_turn,
@@ -28,14 +30,14 @@ use hmr::{
 };
 use redlookup::{RedLookupEngine, RedLookupEntry, RedLookupStats, SymbolResolution};
 use release::{
-    audit_release, git_commit, git_diff, git_init, git_pull, git_push, git_set_identity,
-    git_set_remote, git_setup_info, git_stage, git_status, package_resource_zip, GitSetupInfo,
-    GitStatusSummary, PackageZipResult, ReleaseAuditReport,
+    audit_release, git_commit, git_diff, git_ignore_in_parent_repo, git_init, git_list_scripts,
+    git_make_own, git_pull, git_push, git_set_identity, git_set_remote, git_setup_info, git_stage,
+    git_status, package_resource_zip, GitSetupInfo, GitStatusSummary, PackageZipResult,
+    ReleaseAuditReport, ScriptRepoList,
 };
 use serde::{Deserialize, Serialize};
 use slm::{SlmManager, SlmStatus};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use workspace::{
@@ -51,8 +53,18 @@ pub struct AppState {
     pub slm: Arc<SlmManager>,
     pub memory: Arc<MemoryEngine>,
     pub checkpoints: Arc<CheckpointStore>,
-    /// Set by the Stop button; the running Scout turn checks it between steps.
-    pub agent_cancel: Arc<AtomicBool>,
+    /// Every Scout run going now, each with its own Stop.
+    pub agent_runs: Arc<AgentRuns>,
+    /// Steps waiting for the user's Allow or Deny in the chat panel.
+    pub agent_approvals: Arc<ApprovalBroker>,
+}
+
+/// A Scout progress event, tagged with the run it belongs to.
+#[derive(Debug, Clone, Serialize)]
+struct RunEvent {
+    run_id: String,
+    #[serde(flatten)]
+    event: harness::AgentStreamEvent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +183,15 @@ fn list_directory(path: String, depth: Option<usize>) -> Result<Vec<FileNode>, S
 #[tauri::command(async)]
 fn list_workspace_files_cmd(root_path: String, limit: Option<usize>) -> Vec<QuickFileEntry> {
     list_all_workspace_files(&PathBuf::from(root_path), limit.unwrap_or(2500))
+}
+
+/// Size of an attachment before it is sent: how many files, how much text.
+#[tauri::command(async)]
+fn context_attachment_info_cmd(
+    workspace_root: Option<String>,
+    paths: Vec<String>,
+) -> Result<harness::context_pack::ContextPackInfo, String> {
+    harness::context_pack::context_pack_info(workspace_root.as_deref(), &paths)
 }
 
 #[tauri::command(async)]
@@ -470,27 +491,17 @@ fn send_fxserver_cmd(state: State<'_, AppState>, command: String) -> Result<(), 
 fn trigger_hmr_for_file(
     state: State<'_, AppState>,
     file_path: String,
-    content: String,
+    // Kept so older callers still match; Live Reload never sends file contents anywhere.
+    content: Option<String>,
     dependents: Option<Vec<String>>,
+    server_root: Option<String>,
 ) -> Result<Option<HmrJob>, String> {
-    let p = PathBuf::from(&file_path);
-    let Some(res_name) = find_owning_resource(&p) else {
-        return Ok(None);
-    };
-    let lower = p
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    if lower == "config.lua" && state.hmr.status().companion_connected {
-        let job = state.hmr.queue_hot_patch(res_name, lower, content);
-        return Ok(Some(job));
-    }
-
-    let job = state
-        .hmr
-        .queue_reload(res_name, dependents.unwrap_or_default());
-    Ok(Some(job))
+    let _ = content;
+    Ok(state.hmr.reload_for_saved_file(
+        &PathBuf::from(&file_path),
+        dependents.unwrap_or_default(),
+        server_root.as_deref().map(Path::new),
+    ))
 }
 
 #[tauri::command(async)]
@@ -536,27 +547,40 @@ async fn run_scout_agent_cmd(
     state: State<'_, AppState>,
     request: AgentTurnRequest,
 ) -> Result<AgentTurnResponse, String> {
+    // Only the chat panel can show Allow / Deny, and only one panel run goes at a time.
+    let from_panel = request.origin.as_deref() == Some("panel");
+    let (run_id, cancel) = state.agent_runs.start(request.run_id.as_deref(), from_panel)?;
     let services = HarnessServices {
         redlookup: state.redlookup.clone(),
         hmr: state.hmr.clone(),
         memory: state.memory.clone(),
         checkpoints: state.checkpoints.clone(),
-        cancel: state.agent_cancel.clone(),
+        cancel,
+        approvals: from_panel.then(|| state.agent_approvals.clone()),
     };
-    tokio::task::spawn_blocking(move || {
-        run_agent_turn(request, &services, &|ev| {
-            let _ = app.emit("scout-agent-event", ev);
+    let runs = state.agent_runs.clone();
+    let id = run_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        run_agent_turn(request, &services, &|event| {
+            let _ = app.emit("scout-agent-event", RunEvent { run_id: id.clone(), event });
         })
     })
-    .await
-    .map_err(|e| format!("{e:#}"))?
-    .map_err(|e| format!("{e:#}"))
+    .await;
+    runs.finish(&run_id);
+    result.map_err(|e| format!("{e:#}"))?.map_err(|e| format!("{e:#}"))
 }
 
-/// The Stop button. The running turn ends at its next check, keeping what it already did.
+/// The Stop button: stops the run named, or the chat panel's run when no id is given. The
+/// run ends at its next check, keeping what it already did.
 #[tauri::command]
-fn stop_scout_agent_cmd(state: State<'_, AppState>) {
-    state.agent_cancel.store(true, Ordering::Relaxed);
+fn stop_scout_agent_cmd(state: State<'_, AppState>, run_id: Option<String>) -> bool {
+    state.agent_runs.stop(run_id.as_deref())
+}
+
+/// The user's answer to a step that needed their OK.
+#[tauri::command]
+fn answer_scout_approval_cmd(state: State<'_, AppState>, approval_id: String, allow: bool) -> bool {
+    state.agent_approvals.answer(&approval_id, allow)
 }
 
 #[tauri::command(async)]
@@ -679,6 +703,19 @@ fn revert_checkpoint_cmd(
     state
         .checkpoints
         .revert(&checkpoint_id)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Undo one change and report every change that is undone with it (later changes to the
+/// same file are gone too once the file is put back).
+#[tauri::command(async)]
+fn undo_scout_change_cmd(
+    state: State<'_, AppState>,
+    checkpoint_id: String,
+) -> Result<RevertOutcome, String> {
+    state
+        .checkpoints
+        .revert_with_later(&checkpoint_id)
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -821,6 +858,21 @@ fn git_setup_info_cmd(workspace_root: String) -> Result<GitSetupInfo, String> {
 }
 
 #[tauri::command(async)]
+fn git_make_own_cmd(workspace_root: String) -> Result<String, String> {
+    git_make_own(Path::new(&workspace_root)).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command(async)]
+fn git_list_scripts_cmd(workspace_root: String) -> Result<ScriptRepoList, String> {
+    git_list_scripts(Path::new(&workspace_root)).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command(async)]
+fn git_ignore_in_parent_repo_cmd(folder: String) -> Result<String, String> {
+    git_ignore_in_parent_repo(Path::new(&folder)).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command(async)]
 fn git_init_cmd(workspace_root: String) -> Result<String, String> {
     git_init(Path::new(&workspace_root)).map_err(|e| format!("{e:#}"))
 }
@@ -940,7 +992,8 @@ pub fn run() {
         slm: Arc::new(SlmManager::new()),
         memory: Arc::new(memory),
         checkpoints: Arc::new(CheckpointStore::new()),
-        agent_cancel: Arc::new(AtomicBool::new(false)),
+        agent_runs: Arc::new(AgentRuns::new()),
+        agent_approvals: Arc::new(ApprovalBroker::new()),
     };
 
     tauri::Builder::default()
@@ -948,6 +1001,13 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .manage(state)
+        .manage(preview::PreviewState::default())
+        // The Interface preview's own address, so the user's page is not held to the main
+        // window's Content Security Policy (see preview.rs).
+        .register_uri_scheme_protocol(preview::SCHEME, |ctx, request| {
+            let state = ctx.app_handle().state::<preview::PreviewState>();
+            preview::handle_request(&state, &request)
+        })
         .setup(move |app| {
             // App updates: signed installers from the project's GitHub releases.
             #[cfg(desktop)]
@@ -974,6 +1034,7 @@ pub fn run() {
             generate_luals_definitions,
             list_directory,
             list_workspace_files_cmd,
+            context_attachment_info_cmd,
             read_file,
             read_file_as_data_url,
             save_file,
@@ -1016,6 +1077,8 @@ pub fn run() {
             list_checkpoints_cmd,
             get_checkpoint_diff_cmd,
             revert_checkpoint_cmd,
+            undo_scout_change_cmd,
+            answer_scout_approval_cmd,
             revert_checkpoints_cmd,
             list_redlookup_mcp_tools_cmd,
             get_slm_status_cmd,
@@ -1030,6 +1093,9 @@ pub fn run() {
             git_stage_cmd,
             git_commit_cmd,
             git_setup_info_cmd,
+            git_make_own_cmd,
+            git_list_scripts_cmd,
+            git_ignore_in_parent_repo_cmd,
             git_init_cmd,
             git_set_identity_cmd,
             git_set_remote_cmd,
@@ -1037,6 +1103,7 @@ pub fn run() {
             git_pull_cmd,
             audit_release_cmd,
             package_resource_zip_cmd,
+            preview::set_interface_preview_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Scout IDE")
@@ -1045,7 +1112,7 @@ pub fn run() {
             // server started from the IDE have to be stopped here or they are left running.
             if let tauri::RunEvent::Exit = event {
                 if let Some(state) = app.try_state::<AppState>() {
-                    state.agent_cancel.store(true, Ordering::Relaxed);
+                    state.agent_runs.stop_all();
                     state.slm.stop_local_slm();
                     let _ = state.hmr.stop_fxserver();
                 }

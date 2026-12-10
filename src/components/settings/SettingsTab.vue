@@ -81,6 +81,7 @@ import {
 import {
   backend,
   friendlyError,
+  gitRemoteState,
   type GitSetupInfo,
   type HmrStatus,
   type RedLookupStats,
@@ -111,7 +112,7 @@ const emit = defineEmits<{
   (e: 'stats-updated', stats: RedLookupStats): void;
   (e: 'toggle-auto-hmr', val: boolean): void;
   (e: 'install-hmr'): void;
-  (e: 'open-git-setup'): void;
+  (e: 'open-git-setup', view?: 'setup' | 'scripts'): void;
   (e: 'open-folder'): void;
   (e: 'toast', msg: string): void;
 }>();
@@ -148,11 +149,24 @@ watch(
 );
 
 const folderName = computed(() => props.workspaceRoot?.split(/[\\/]/).filter(Boolean).pop() ?? '');
-const gitRepoName = computed(() => {
-  const url = gitInfo.value?.remote_url ?? '';
-  const m = url.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?$/);
-  return m ? m[1] : url;
-});
+// Same reading as the Ship screen: a copy of someone else's repository, or an address with no owner/repo,
+// is not "connected".
+const gitRemote = computed(() => gitRemoteState(gitInfo.value, props.workspaceRoot));
+const gitMakingOwn = ref(false);
+async function makeGitRepoOwn() {
+  if (!props.workspaceRoot || gitMakingOwn.value) return;
+  gitMakingOwn.value = true;
+  try {
+    await backend.gitMakeOwn(props.workspaceRoot);
+    emit('toast', 'Done. Their history stays here, so you can still get their updates. Now connect your own repository.');
+    emit('open-git-setup');
+  } catch (err) {
+    emit('toast', `Could not make this folder your own. ${friendlyError(err)}`);
+  } finally {
+    gitMakingOwn.value = false;
+    void loadGitInfo();
+  }
+}
 const liveReloadConnected = computed(() => Boolean(props.hmrStatus?.companion_connected));
 const lookupTotal = computed(() => props.stats?.total ?? 0);
 
@@ -164,6 +178,8 @@ interface SetupItem {
   done: boolean;
   action: string;
   run: () => void;
+  /** A second, quieter action shown before the main one. */
+  extra?: { label: string; run: () => void };
 }
 
 const setupItems = computed<SetupItem[]>(() => {
@@ -176,14 +192,24 @@ const setupItems = computed<SetupItem[]>(() => {
 
   let gitStatus = 'Keep a history of your changes and back your work up to GitHub.';
   let gitAction = 'Set Up';
+  let gitRun: () => void = () => emit('open-git-setup');
+  let gitExtra: SetupItem['extra'];
+  const remote = gitRemote.value;
   if (!hasFolder) gitStatus = 'Open a folder first, then connect it to GitHub.';
   else if (git && !git.git_installed) gitStatus = 'Git is not installed on this PC yet. Setup shows you where to get it.';
-  else if (git?.remote_url) {
-    gitStatus = `Connected to ${gitRepoName.value}.`;
+  else if (remote.foreign) {
+    gitStatus = `This folder is a copy of ${remote.foreignName}. You can't publish your changes there.`;
+    if (git?.workspace_is_repo_root) {
+      gitAction = gitMakingOwn.value ? 'Working…' : 'Make It Your Own';
+      gitRun = makeGitRepoOwn;
+      gitExtra = { label: 'One Repository per Script', run: () => emit('open-git-setup', 'scripts') };
+    }
+  } else if (remote.connected) {
+    gitStatus = `Connected to ${remote.shortName}.`;
     gitAction = 'Open';
   } else if (git?.is_git_repo) {
     gitStatus = 'Changes are tracked on this PC, but not backed up to GitHub yet.';
-    gitAction = 'Connect';
+    gitAction = remote.unusable ? 'Set Up' : 'Connect';
   }
 
   let reloadStatus = 'See saved changes in game without relogging. Needs a small helper resource on your server.';
@@ -216,9 +242,10 @@ const setupItems = computed<SetupItem[]>(() => {
       icon: GitBranch,
       title: 'Git & GitHub',
       status: gitStatus,
-      done: Boolean(git?.remote_url),
+      done: remote.connected,
       action: gitAction,
-      run: () => emit('open-git-setup'),
+      run: gitRun,
+      extra: gitExtra,
     },
     {
       id: 'reload',
@@ -846,6 +873,15 @@ onMounted(() => {
                 <strong>{{ item.title }}</strong>
                 <span>{{ item.status }}</span>
               </div>
+              <button
+                v-if="item.extra"
+                type="button"
+                class="btn-ghost"
+                :aria-label="`${item.extra.label}: ${item.title}`"
+                @click="item.extra.run()"
+              >
+                {{ item.extra.label }}
+              </button>
               <button
                 type="button"
                 :class="item.id === nextSetupId ? 'btn-primary' : 'btn-ghost'"
@@ -2031,6 +2067,8 @@ onMounted(() => {
   border-top: 1px solid var(--line);
 }
 .setup-item:first-child { border-top: none; }
+.setup-item { flex-wrap: wrap; }
+.setup-item .setup-text { flex-basis: 220px; }
 .setup-item .step-mark {
   flex-shrink: 0;
   width: 18px;

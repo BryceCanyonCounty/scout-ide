@@ -166,15 +166,25 @@ export interface ScaffoldResult {
   created_files: string[];
 }
 
+/**
+ * What happened to a Live Reload request:
+ * - delivered: handed to the running server (it reloads within about a second);
+ * - queued: no server is connected yet; it reloads if one connects within a minute;
+ * - failed: it could not be sent (`error` says why, starting with "Could not");
+ * - dropped: too many reloads were already waiting, so this one was not kept.
+ */
+export type HmrReloadOutcome = 'delivered' | 'queued' | 'failed' | 'dropped';
+
 export interface HmrJob {
   id: number;
+  /** "reload_resource", or "rejected" when the reload was refused before anything was sent. */
   kind: string;
   resource: string;
   file?: string | null;
-  code?: string | null;
   dependents: string[];
-  /** Set when `kind` is "rejected": why the reload was refused. */
+  /** Plain-language reason when the reload was refused, failed or dropped. */
   error?: string | null;
+  outcome: HmrReloadOutcome;
 }
 
 export interface HmrLogLine {
@@ -192,6 +202,8 @@ export interface HmrStatus {
   fxserver_pid?: number | null;
   queued_jobs: number;
   last_poll_age_secs?: number | null;
+  /** A server is reaching Live Reload with an old copy (no or wrong token): run the install again. */
+  companion_needs_update?: boolean;
 }
 
 export interface SimLog {
@@ -258,10 +270,25 @@ export interface AgentToolTrace {
 }
 
 export interface AgentStreamEvent {
-  kind: 'status' | 'tool_start' | 'tool_done' | 'verify' | 'checkpoint' | 'compacted' | 'done';
+  /**
+   * `approval`: a step needs the user's OK; `message` says what, `tool` is the question's id
+   * (answer it with `answerScoutApproval`). `approval_done`: that question is closed.
+   */
+  kind:
+    | 'status'
+    | 'tool_start'
+    | 'tool_done'
+    | 'verify'
+    | 'checkpoint'
+    | 'compacted'
+    | 'done'
+    | 'approval'
+    | 'approval_done';
   message: string;
   tool?: string | null;
   ok?: boolean | null;
+  /** The run this event belongs to (the `run_id` sent with the request). */
+  run_id?: string;
 }
 
 export interface CheckpointSummary {
@@ -270,6 +297,14 @@ export interface CheckpointSummary {
   existed: boolean;
   timestamp: string;
   tool: string;
+  /** Already put back, by undoing this change or an earlier change to the same file. */
+  undone?: boolean;
+}
+
+/** What one undo did: the file put back, and every change now undone with it. */
+export interface RevertOutcome {
+  path: string;
+  undone_ids: string[];
 }
 
 export interface CheckpointDiff {
@@ -320,9 +355,19 @@ export interface ScoutSkill extends SkillSummary {
 }
 
 export interface AttachedContext {
-  kind: 'file' | 'native' | 'diagnostics' | 'map';
+  /** files / folder / resource travel as `paths` and are packed when the message is sent. */
+  kind: 'files' | 'folder' | 'resource' | 'native' | 'diagnostics' | 'map';
   label: string;
   content: string;
+  /** Paths relative to the open folder ("." is the folder itself). */
+  paths?: string[] | null;
+}
+
+export interface ContextAttachmentInfo {
+  files: number;
+  text_files: number;
+  text_bytes: number;
+  capped: boolean;
 }
 
 export interface AgentTurnRequest {
@@ -342,6 +387,12 @@ export interface AgentTurnRequest {
   attached_context?: AttachedContext[] | null;
   history: AgentMessage[];
   prompt: string;
+  /** Picked by the caller: Stop names it, and progress events carry it. */
+  run_id?: string | null;
+  /** 'panel' for the chat panel (one run at a time, can ask the user for OKs). */
+  origin?: 'panel' | 'inline' | 'release' | null;
+  /** Send the whole open file, uncut (inline edit of a whole file). */
+  full_file?: boolean | null;
 }
 
 export interface GitFileChange {
@@ -379,6 +430,80 @@ export interface GitSetupInfo {
   has_upstream: boolean;
   ahead: number;
   behind: number;
+  /** Parsed from the repository address; empty when there is none or it has no owner/repo. */
+  remote_host: string;
+  remote_owner: string;
+  remote_repo: string;
+  /** The address names a real repository (owner and repo present). */
+  remote_usable: boolean;
+  /** The repository belongs to someone else (a known framework/Cfx org, or none of the recent commits are the user's). */
+  remote_looks_foreign: boolean;
+  /** How many of the last 200 commits were made with the configured email. */
+  own_commit_count: number;
+  /** The open folder is the top of its repository, not a subfolder of another one. */
+  workspace_is_repo_root: boolean;
+  /** Top folder of the repository around the open folder's parent (the server around a script), if any. */
+  enclosing_repo: string;
+  enclosing_repo_ignores: boolean;
+  /** "owner/repo" kept as `upstream` after Make It Your Own. */
+  kept_upstream: string;
+}
+
+/** One script (resource) in the open folder and whether it has its own repository. */
+export interface ScriptRepoInfo {
+  name: string;
+  path: string;
+  rel_path: string;
+  is_workspace_root: boolean;
+  has_own_repo: boolean;
+  remote_owner: string;
+  remote_repo: string;
+  /** The open folder's repository still tracks this script although it has its own history. */
+  parent_tracks: boolean;
+}
+
+export interface ScriptRepoList {
+  workspace_is_repo: boolean;
+  scripts: ScriptRepoInfo[];
+}
+
+const MINE_KEY = 'scout.git.markedMine:';
+
+/** The user said this folder's repository really is theirs, so the "copy of someone else's" warning stays hidden. */
+export function isRemoteMarkedMine(workspaceRoot: string, remoteUrl: string): boolean {
+  try {
+    return Boolean(remoteUrl) && localStorage.getItem(MINE_KEY + workspaceRoot) === remoteUrl;
+  } catch {
+    return false;
+  }
+}
+
+export function markRemoteMine(workspaceRoot: string, remoteUrl: string): void {
+  try {
+    localStorage.setItem(MINE_KEY + workspaceRoot, remoteUrl);
+  } catch {
+    /* storage unavailable: the warning just comes back next time */
+  }
+}
+
+/** Git setup state in plain terms, shared by the Ship screen and Settings. */
+export function gitRemoteState(info: GitSetupInfo | null, workspaceRoot: string | null) {
+  const hasRemote = Boolean(info?.remote_url);
+  const foreign = Boolean(
+    info?.remote_looks_foreign && hasRemote && !(workspaceRoot && isRemoteMarkedMine(workspaceRoot, info.remote_url))
+  );
+  const shortName = info?.remote_owner && info.remote_repo ? `${info.remote_owner}/${info.remote_repo}` : '';
+  const foreignName =
+    shortName || (info?.remote_host ? `someone else's repository on ${info.remote_host}` : "someone else's repository");
+  return {
+    /** Connected to a real repository that is the user's own: Push and Pull can work. */
+    connected: Boolean(hasRemote && info?.remote_usable && !foreign),
+    foreign,
+    /** An address is saved but it has no owner/repo, so it can't be used. */
+    unusable: Boolean(hasRemote && !info?.remote_usable),
+    shortName,
+    foreignName,
+  };
 }
 
 export interface ReleaseAuditIssue {
@@ -640,6 +765,12 @@ export const backend = {
     return invoke<FileNode[]>('list_directory', { path, depth });
   },
 
+  /** How big an attachment is before it is sent. Null outside the desktop app. */
+  async contextAttachmentInfo(workspaceRoot: string | null, paths: string[]): Promise<ContextAttachmentInfo | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<ContextAttachmentInfo>('context_attachment_info_cmd', { workspaceRoot, paths });
+  },
+
   async listWorkspaceFiles(rootPath: string, limit = 2500): Promise<QuickFileEntry[]> {
     if (!isTauriRuntime()) return [];
     return invoke<QuickFileEntry[]>('list_workspace_files_cmd', { rootPath, limit });
@@ -875,6 +1006,7 @@ export const backend = {
         fxserver_pid: null,
         queued_jobs: 0,
         last_poll_age_secs: null,
+        companion_needs_update: false,
       };
     }
     return invoke<HmrStatus>('get_hmr_status');
@@ -922,13 +1054,24 @@ export const backend = {
     return invoke<void>('send_fxserver_cmd', { command });
   },
 
+  /**
+   * Live Reload for a saved file. `content` is ignored (file contents are never sent to the
+   * server). Pass `serverRoot` for a script linked to a test server: a script outside that server
+   * is linked into it first so the server can load the saved files.
+   */
   async triggerHmrForFile(
     filePath: string,
     content: string,
-    dependents: string[] = []
+    dependents: string[] = [],
+    serverRoot?: string | null
   ): Promise<HmrJob | null> {
     if (!isTauriRuntime()) return null;
-    return invoke<HmrJob | null>('trigger_hmr_for_file', { filePath, content, dependents });
+    void content;
+    return invoke<HmrJob | null>('trigger_hmr_for_file', {
+      filePath,
+      dependents,
+      serverRoot: serverRoot || null,
+    });
   },
 
   async simulateLua(filePath: string, content: string): Promise<SimResult> {
@@ -1165,7 +1308,7 @@ export const backend = {
         { name: 'rdr3-dataview-natives', description: '64-bit RDR3 hashes, DataView 8-byte structs, ResultAs*, invisible ped fix.', triggers: ['dataview'], source: 'builtin' },
         { name: 'redm-nui-studio', description: 'Production NUI bridges, GetParentResourceName(), Esc close, focus safety.', triggers: ['nui'], source: 'builtin' },
         { name: 'redm-security-resmon-audit', description: 'Server-authoritative anti-exploit checks, parameterized oxmysql, 0.00ms resmon.', triggers: ['audit'], source: 'builtin' },
-        { name: 'redm-zero-relog-hmr', description: 'Complete onResourceStop entity/prompt/blip/NUI cleanup and config hot-patching.', triggers: ['hmr'], source: 'builtin' },
+        { name: 'redm-zero-relog-hmr', description: 'Complete onResourceStop cleanup of entities, prompts, blips and NUI, so Live Reload restarts cleanly.', triggers: ['hmr'], source: 'builtin' },
       ];
     }
     return invoke<SkillSummary[]>('list_skills_cmd', { workspaceRoot: workspaceRoot || null });
@@ -1223,9 +1366,23 @@ export const backend = {
   },
 
   /** The Stop button: the running Scout turn ends at its next check and keeps what it did. */
-  async stopScoutAgent(): Promise<void> {
+  async stopScoutAgent(runId?: string | null): Promise<void> {
     if (!isTauriRuntime()) return;
-    return invoke<void>('stop_scout_agent_cmd');
+    await invoke<boolean>('stop_scout_agent_cmd', { runId: runId ?? null });
+  },
+
+  /**
+   * Undo one change Scout made. Later changes to the same file are undone with it (the file is
+   * put back as it was before this change); `undone_ids` lists every change now undone.
+   */
+  async undoScoutChange(checkpointId: string): Promise<RevertOutcome> {
+    return invoke<RevertOutcome>('undo_scout_change_cmd', { checkpointId });
+  },
+
+  /** The user's Allow or Deny for a step Scout asked about. */
+  async answerScoutApproval(approvalId: string, allow: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>('answer_scout_approval_cmd', { approvalId, allow });
   },
 
   async getSlmStatus(): Promise<SlmStatus> {
@@ -1322,6 +1479,20 @@ export const backend = {
 
   async gitSetRemote(workspaceRoot: string, url: string): Promise<string> {
     return invoke<string>('git_set_remote_cmd', { workspaceRoot, url });
+  },
+
+  /** Sets someone else's repository aside (renamed to `upstream`) so the folder can be connected to the user's own. Returns the new name. */
+  async gitMakeOwn(workspaceRoot: string): Promise<string> {
+    return invoke<string>('git_make_own_cmd', { workspaceRoot });
+  },
+
+  async gitListScripts(workspaceRoot: string): Promise<ScriptRepoList> {
+    return invoke<ScriptRepoList>('git_list_scripts_cmd', { workspaceRoot });
+  },
+
+  /** Adds `folder` to the .gitignore of the repository around it. Returns a sentence for the user. */
+  async gitIgnoreInParentRepo(folder: string): Promise<string> {
+    return invoke<string>('git_ignore_in_parent_repo_cmd', { folder });
   },
 
   async gitPush(workspaceRoot: string): Promise<string> {

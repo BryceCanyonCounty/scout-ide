@@ -347,6 +347,11 @@ impl MemoryEngine {
     ) -> Result<()> {
         let dir = Self::sessions_dir(workspace_root);
         fs::create_dir_all(&dir)?;
+        // Chat history is private: keep it out of the user's Git commits and published repos.
+        let ignore = dir.join(".gitignore");
+        if workspace_root.is_some() && !ignore.exists() {
+            let _ = fs::write(&ignore, "# Scout chat history stays on this PC.\n*\n");
+        }
         let safe_id: String = session_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -444,6 +449,26 @@ impl MemoryEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_history_folder_is_kept_out_of_git() {
+        let ws = std::env::temp_dir().join(format!("scout_sessions_ignore_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+        let turn = EpisodicTurn {
+            timestamp: "2026-12-09T00:00:00Z".into(),
+            prompt: "hi".into(),
+            reply: "hello".into(),
+            provider: "slm".into(),
+            edited_files: vec![],
+            tools_used: vec![],
+        };
+        MemoryEngine::append_episodic_turn(Some(&ws_str), "s1", &turn).unwrap();
+        let ignore = fs::read_to_string(ws.join(".scout").join("sessions").join(".gitignore")).unwrap();
+        assert!(ignore.lines().any(|l| l.trim() == "*"));
+        let _ = fs::remove_dir_all(&ws);
+    }
 
     #[test]
     fn saves_searches_and_deletes_semantic_memories() {

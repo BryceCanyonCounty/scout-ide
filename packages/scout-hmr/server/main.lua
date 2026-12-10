@@ -1,96 +1,156 @@
--- Scout IDE — Tier 1 & Tier 3 Server HMR Companion
--- Dev-only resource: connects to Scout IDE's local bridge at http://127.0.0.1:47321
--- Never runs in production unless `set scout_hmr_enabled 1` or localhost bridge responds.
+-- Scout IDE Live Reload (server side)
+-- Dev-only resource: talks to Scout IDE on this PC at http://127.0.0.1:47321.
+--
+-- Every request carries the token Scout IDE wrote into server.cfg as
+--   set scout_hmr_token "<token>"
+-- Without the right token Scout IDE refuses the request and asks you to update Live Reload.
+--
+-- After a script is reloaded, this resource fires ONE event on the server and on every client:
+--   'scout-hmr:resourceRestarted' (resourceName)
+-- Nothing else is replayed: no framework "character loaded" events are re-sent. A script that
+-- needs to set itself up again after a reload can opt in:
+--
+--   AddEventHandler('scout-hmr:resourceRestarted', function(name)
+--       if name ~= GetCurrentResourceName() then return end
+--       -- rebuild prompts, blips, menus... for the player who is already in game
+--   end)
+--
+-- This resource never sends code to clients and never runs code it receives.
 
 local BRIDGE_URL = GetConvar('scout_hmr_url', 'http://127.0.0.1:47321')
 local POLL_MS = 450
 local connected = false
+local warnedAboutToken = false
+
+local function bridgeHeaders()
+    return {
+        ['Content-Type'] = 'application/json',
+        ['X-Scout-Token'] = GetConvar('scout_hmr_token', ''),
+    }
+end
 
 local function postTelemetry(payload)
-    PerformHttpRequest(BRIDGE_URL .. '/telemetry', function() end, 'POST', json.encode(payload), {
-        ['Content-Type'] = 'application/json',
-    })
+    PerformHttpRequest(BRIDGE_URL .. '/telemetry', function() end, 'POST', json.encode(payload), bridgeHeaders())
+end
+
+local function startAndCheck(name)
+    StartResource(name)
+    local waited = 0
+    while GetResourceState(name) == 'starting' and waited < 2000 do
+        Wait(50)
+        waited = waited + 50
+    end
+    return GetResourceState(name) == 'started'
 end
 
 local function handleJob(job)
-    if type(job) ~= 'table' or not job.kind then return end
+    if type(job) ~= 'table' or job.kind ~= 'reload_resource' or type(job.resource) ~= 'string' then return end
 
-    if job.kind == 'hot_patch' and job.resource and job.code then
-        -- Tier 3: Sub-second Lua config/module hot-patch without tearing down the resource
-        print(('[Scout HMR] Hot-patching %s (%s)'):format(job.resource, job.file or 'chunk'))
-        TriggerClientEvent('scout-hmr:client:hotPatch', -1, job.resource, job.file or 'chunk', job.code)
-        TriggerEvent('scout-hmr:server:hotPatch', job.resource, job.file or 'chunk', job.code)
+    local res = job.resource
+    local dependents = type(job.dependents) == 'table' and job.dependents or {}
+
+    if res == GetCurrentResourceName() then
         postTelemetry({
-            level = 'hmr',
+            level = 'error',
             source = 'server',
-            message = ('Hot-patched %s:%s without restart'):format(job.resource, job.file or 'chunk'),
+            resource = res,
+            message = 'Could not reload Live Reload itself. Restart your server to load changes to Live Reload itself.',
         })
         return
     end
 
-    if job.kind == 'reload_resource' and job.resource then
-        local res = job.resource
-        local dependents = job.dependents or {}
+    -- 1. Tell all clients to clean up tracked prompts, blips, entities and stuck NUI focus
+    TriggerClientEvent('scout-hmr:client:beforeReload', -1, res, dependents)
+    Wait(120)
 
-        -- 1. Tell all clients to cleanly tear down prompts, blips, entities & stuck NUI focus
-        TriggerClientEvent('scout-hmr:client:beforeReload', -1, res, dependents)
-        Wait(120)
+    -- 2. Stop dependents in reverse order, refresh manifests, restart the target, then the dependents
+    for i = #dependents, 1, -1 do
+        local dep = dependents[i]
+        if GetResourceState(dep) == 'started' then
+            StopResource(dep)
+        end
+    end
 
-        -- 2. Stop dependents in reverse order, refresh manifest metadata, restart target, restore dependents
-        for i = #dependents, 1, -1 do
-            local dep = dependents[i]
-            if GetResourceState(dep) == 'started' then
-                StopResource(dep)
+    ExecuteCommand('refresh')
+    Wait(80)
+
+    if GetResourceState(res) == 'started' then
+        StopResource(res)
+        Wait(60)
+    end
+
+    local ok = startAndCheck(res)
+    local failedDeps = {}
+    local restarted = {}
+    if ok then
+        restarted[#restarted + 1] = res
+        for i = 1, #dependents do
+            if startAndCheck(dependents[i]) then
+                restarted[#restarted + 1] = dependents[i]
+            else
+                failedDeps[#failedDeps + 1] = dependents[i]
             end
         end
+    end
 
-        ExecuteCommand('refresh')
-        Wait(80)
+    -- 3. Let reloaded scripts opt in to setting themselves up again (see the header comment)
+    Wait(240)
+    for _, name in ipairs(restarted) do
+        TriggerEvent('scout-hmr:resourceRestarted', name)
+    end
+    TriggerClientEvent('scout-hmr:client:afterReload', -1, res, restarted, ok)
 
-        if GetResourceState(res) == 'started' then
-            StopResource(res)
-            Wait(60)
-        end
-
-        local ok = StartResource(res)
-
-        for i = 1, #dependents do
-            StartResource(dependents[i])
-        end
-
-        -- 3. Replay character/session lifecycle events on all clients so reloaded scripts boot immediately
-        Wait(240)
-        TriggerClientEvent('scout-hmr:client:afterReload', -1, res, dependents, ok)
-
+    if not ok then
         postTelemetry({
-            level = ok and 'hmr' or 'error',
+            level = 'error',
             source = 'server',
-            message = ok
-                and ('Reloaded %s (+%d dependents) with session replay'):format(res, #dependents)
-                or ('Failed to start resource %s'):format(res),
+            resource = res,
+            message = ('Could not start %s after the reload (it is %s). Check the server console for the error.')
+                :format(res, tostring(GetResourceState(res))),
+        })
+    elseif #failedDeps > 0 then
+        postTelemetry({
+            level = 'error',
+            source = 'server',
+            resource = res,
+            message = ('Reloaded %s, but could not start %s. Check the server console for the error.')
+                :format(res, table.concat(failedDeps, ', ')),
+        })
+    else
+        postTelemetry({
+            level = 'hmr',
+            source = 'server',
+            resource = res,
+            message = #dependents > 0
+                and ('Reloaded %s and %d script(s) that depend on it'):format(res, #dependents)
+                or ('Reloaded %s'):format(res),
         })
     end
 end
 
 RegisterNetEvent('scout-hmr:server:clientTelemetry', function(payload)
     if type(payload) == 'table' then
-        payload.player = source
-        postTelemetry(payload)
+        postTelemetry({
+            level = payload.level == 'error' and 'error' or 'info',
+            source = 'client',
+            message = ('[player %s] %s'):format(tostring(source), tostring(payload.message or '')),
+        })
     end
 end)
 
 CreateThread(function()
-    print('[Scout HMR] Dev bridge listening for Scout IDE at ' .. BRIDGE_URL)
+    print('[Scout Live Reload] Looking for Scout IDE at ' .. BRIDGE_URL)
     while true do
         PerformHttpRequest(BRIDGE_URL .. '/poll', function(status, body)
             if status == 200 and body and body ~= '' then
+                warnedAboutToken = false
                 if not connected then
                     connected = true
-                    print('[Scout HMR] Connected to Scout IDE!')
+                    print('[Scout Live Reload] Connected to Scout IDE.')
                     postTelemetry({
                         level = 'info',
                         source = 'server',
-                        message = 'scout-hmr connected to FXServer (' .. GetCurrentResourceName() .. ')',
+                        message = 'Live Reload connected to the server (' .. GetCurrentResourceName() .. ')',
                     })
                 end
                 local ok, data = pcall(json.decode, body)
@@ -101,8 +161,12 @@ CreateThread(function()
                 end
             else
                 connected = false
+                if status == 401 and not warnedAboutToken then
+                    warnedAboutToken = true
+                    print('[Scout Live Reload] Scout IDE refused this server. In Scout IDE, click "Update Live Reload", then restart the server.')
+                end
             end
-        end, 'GET')
+        end, 'GET', '', bridgeHeaders())
         Wait(POLL_MS)
     end
 end)

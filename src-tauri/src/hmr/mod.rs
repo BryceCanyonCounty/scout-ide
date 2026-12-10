@@ -5,7 +5,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -25,25 +25,59 @@ const SCOUT_HMR_CLIENT: &str = include_str!("../../../packages/scout-hmr/client/
 pub const HMR_BRIDGE_PORT: u16 = 47321;
 
 const JOB_KIND_RELOAD: &str = "reload_resource";
-const JOB_KIND_HOT_PATCH: &str = "hot_patch";
 /// Returned (never queued, never sent to FXServer) when a job is refused, e.g. an unsafe resource name.
 const JOB_KIND_REJECTED: &str = "rejected";
+
+/// The companion resource's own name: it cannot stop and restart itself from inside.
+const COMPANION_RESOURCE: &str = "scout-hmr";
 
 /// Most jobs kept waiting for the companion's next `/poll`. Jobs are already coalesced to one per
 /// resource, so this only matters when many different resources are saved while nothing is polling.
 const MAX_PENDING_JOBS: usize = 32;
 
+/// Waiting jobs older than this are thrown away when the companion polls, so a server that boots
+/// long after the saves does not restart a pile of scripts.
+const JOB_MAX_AGE_SECS: u64 = 60;
+
+/// Header the companion sends its per-install token in.
+const TOKEN_HEADER: &str = "X-Scout-Token";
+/// Convar (in `server.cfg`) the companion reads the token from.
+const TOKEN_CONVAR: &str = "scout_hmr_token";
+/// Lets Live Reload run `refresh` (re-read script manifests) before a restart. Without it the
+/// server answers "Access denied for command refresh." and new files in a manifest are missed.
+const REFRESH_ACE_LINE: &str = "add_ace resource.scout-hmr command.refresh allow";
+
+/// What happened to a reload request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ReloadOutcome {
+    /// Handed to the running server (the companion picks it up within a second, or the reload was
+    /// written straight to the server console).
+    Delivered,
+    /// No server is connected; the reload waits (up to `JOB_MAX_AGE_SECS`) for one to connect.
+    #[default]
+    Queued,
+    /// The reload could not be sent; `error` says why.
+    Failed,
+    /// Too many reloads were already waiting, so this one was not kept.
+    Dropped,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HmrJob {
     pub id: u64,
-    pub kind: String, // "reload_resource" | "hot_patch" | "rejected"
+    pub kind: String, // "reload_resource" | "rejected"
     pub resource: String,
     pub file: Option<String>,
-    pub code: Option<String>,
     pub dependents: Vec<String>,
-    /// Plain-language reason, only present when `kind` is "rejected" (the job was not queued).
+    /// Plain-language reason, present when `kind` is "rejected" or the outcome is failed/dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub outcome: ReloadOutcome,
+    /// When the job was queued (epoch seconds); used to expire stale jobs. Not sent anywhere.
+    #[serde(skip)]
+    queued_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +97,10 @@ pub struct HmrStatus {
     pub fxserver_pid: Option<u32>,
     pub queued_jobs: usize,
     pub last_poll_age_secs: Option<u64>,
+    /// A server is trying to connect without the right token: its Live Reload copy is out of date
+    /// (or was set up by another Scout IDE install). Re-running the install fixes it.
+    #[serde(default)]
+    pub companion_needs_update: bool,
 }
 
 struct FxProcess {
@@ -77,6 +115,10 @@ pub struct HmrManager {
     last_poll_epoch: Arc<Mutex<Option<u64>>>,
     bridge_running: Arc<Mutex<bool>>,
     fx_proc: Arc<Mutex<Option<FxProcess>>>,
+    /// Per-install secret the companion must send with every bridge request.
+    token: Arc<String>,
+    /// Last time a request arrived from a server without the right token.
+    last_unauthorized_epoch: Arc<Mutex<Option<u64>>>,
 }
 
 impl Default for HmrManager {
@@ -87,6 +129,10 @@ impl Default for HmrManager {
 
 impl HmrManager {
     pub fn new() -> Self {
+        let data_dir = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("scout-ide");
+        let token = load_or_create_token(&data_dir);
         let mgr = Self {
             jobs: Arc::new(Mutex::new(VecDeque::new())),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
@@ -94,6 +140,8 @@ impl HmrManager {
             last_poll_epoch: Arc::new(Mutex::new(None)),
             bridge_running: Arc::new(Mutex::new(false)),
             fx_proc: Arc::new(Mutex::new(None)),
+            token: Arc::new(token),
+            last_unauthorized_epoch: Arc::new(Mutex::new(None)),
         };
         mgr.start_bridge_server();
         mgr
@@ -103,10 +151,19 @@ impl HmrManager {
         push_log_shared(&self.logs, source, level, message.into());
     }
 
+    fn bridge_shared(&self) -> BridgeShared {
+        BridgeShared {
+            jobs: self.jobs.clone(),
+            logs: self.logs.clone(),
+            last_poll: self.last_poll_epoch.clone(),
+            last_unauthorized: self.last_unauthorized_epoch.clone(),
+            token: self.token.clone(),
+        }
+    }
+
     fn start_bridge_server(&self) {
-        let jobs = self.jobs.clone();
+        let shared = self.bridge_shared();
         let logs = self.logs.clone();
-        let last_poll = self.last_poll_epoch.clone();
         let running = self.bridge_running.clone();
 
         thread::spawn(move || {
@@ -135,45 +192,22 @@ impl HmrManager {
             for mut req in server.incoming_requests() {
                 let url = req.url().to_string();
                 let method = req.method().as_str().to_string();
-
-                if method == "GET" && url.starts_with("/health") {
-                    let body = serde_json::json!({ "ok": true, "service": "scout-hmr-bridge" }).to_string();
-                    let _ = req.respond(
-                        tiny_http::Response::from_string(body)
-                            .with_header(json_content_type()),
-                    );
-                } else if method == "GET" && url.starts_with("/poll") {
-                    *last_poll.lock().unwrap() = Some(now_epoch());
-                    let drained: Vec<HmrJob> = {
-                        let mut q = jobs.lock().unwrap();
-                        q.drain(..).collect()
-                    };
-                    let body = serde_json::json!({ "jobs": drained }).to_string();
-                    let _ = req.respond(
-                        tiny_http::Response::from_string(body)
-                            .with_header(json_content_type()),
-                    );
-                } else if method == "POST" && url.starts_with("/telemetry") {
-                    *last_poll.lock().unwrap() = Some(now_epoch());
-                    let mut raw = String::new();
-                    let _ = req.as_reader().read_to_string(&mut raw);
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        let level = v.get("level").and_then(|x| x.as_str()).unwrap_or("info");
-                        let src = v.get("source").and_then(|x| x.as_str()).unwrap_or("scout-hmr");
-                        let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or(&raw);
-                        push_log_shared(&logs, src, level, msg.to_string());
-                    }
-                    let _ = req.respond(
-                        tiny_http::Response::from_string(r#"{"ok":true}"#)
-                            .with_header(json_content_type()),
-                    );
-                } else {
-                    let _ = req.respond(
-                        tiny_http::Response::from_string(r#"{"error":"not_found"}"#)
-                            .with_status_code(404)
-                            .with_header(json_content_type()),
-                    );
+                let headers: Vec<(String, String)> = req
+                    .headers()
+                    .iter()
+                    .map(|h| (h.field.as_str().as_str().to_string(), h.value.as_str().to_string()))
+                    .collect();
+                let mut raw = String::new();
+                if method == "POST" {
+                    // Telemetry lines are short; never read an unbounded body.
+                    let _ = req.as_reader().take(64 * 1024).read_to_string(&mut raw);
                 }
+                let (status, body) = shared.handle(&method, &url, &headers, &raw);
+                let _ = req.respond(
+                    tiny_http::Response::from_string(body)
+                        .with_status_code(status)
+                        .with_header(json_content_type()),
+                );
             }
         });
     }
@@ -182,6 +216,12 @@ impl HmrManager {
         let last = *self.last_poll_epoch.lock().unwrap();
         let age = last.map(|t| now_epoch().saturating_sub(t));
         let companion_connected = age.map(|a| a <= 4).unwrap_or(false);
+        let unauthorized_recently = self
+            .last_unauthorized_epoch
+            .lock()
+            .unwrap()
+            .map(|t| now_epoch().saturating_sub(t) <= 10)
+            .unwrap_or(false);
 
         let mut fx_guard = self.fx_proc.lock().unwrap();
         let (fx_running, fx_pid) = if let Some(ref mut proc_state) = *fx_guard {
@@ -204,6 +244,7 @@ impl HmrManager {
             fxserver_pid: fx_pid,
             queued_jobs: self.jobs.lock().unwrap().len(),
             last_poll_age_secs: age,
+            companion_needs_update: !companion_connected && unauthorized_recently,
         }
     }
 
@@ -216,106 +257,122 @@ impl HmrManager {
     }
 
     pub fn queue_reload(&self, resource: String, dependents: Vec<String>) -> HmrJob {
+        self.queue_reload_for_file(resource, dependents, None)
+    }
+
+    /// Reloads `resource` on the server and reports what happened in `HmrJob::outcome`:
+    /// delivered to a running server, queued until one connects, failed, or dropped.
+    pub fn queue_reload_for_file(
+        &self,
+        resource: String,
+        dependents: Vec<String>,
+        file: Option<String>,
+    ) -> HmrJob {
         // The name ends up in an FXServer console line (`ensure <name>`) and may come from an AI
         // model, so anything that is not a plain resource name is refused before it goes anywhere.
         if !is_valid_resource_name(&resource) {
-            return self.reject_job(resource, None);
+            let reason = invalid_name_reason(&resource);
+            return self.reject_job(resource, file, reason);
         }
-        let (dependents, skipped): (Vec<String>, Vec<String>) = dependents
-            .into_iter()
-            .partition(|d| is_valid_resource_name(d));
+        // The companion would stop itself mid-reload and never come back.
+        if resource.eq_ignore_ascii_case(COMPANION_RESOURCE) {
+            return self.reject_job(
+                resource,
+                file,
+                "Restart your server to load changes to Live Reload itself.".into(),
+            );
+        }
+        let (dependents, skipped): (Vec<String>, Vec<String>) = dependents.into_iter().partition(|d| {
+            is_valid_resource_name(d) && !d.eq_ignore_ascii_case(COMPANION_RESOURCE)
+        });
         if !skipped.is_empty() {
             self.push_log(
                 "ide",
                 "warn",
                 format!(
-                    "Ignored {} dependent name(s) that are not valid resource names",
+                    "Ignored {} dependent script name(s) that cannot be reloaded",
                     skipped.len()
                 ),
             );
         }
 
-        let job = HmrJob {
+        let mut job = HmrJob {
             id: self.next_id(),
             kind: JOB_KIND_RELOAD.into(),
             resource: resource.clone(),
-            file: None,
-            code: None,
+            file,
             dependents: dependents.clone(),
             error: None,
+            outcome: ReloadOutcome::Queued,
+            queued_at: now_epoch(),
         };
 
         let status = self.status();
         if status.companion_connected {
-            self.enqueue(job.clone());
-            self.push_log(
-                "scout-hmr",
-                "hmr",
-                format!(
-                    "Queued Tier 1 HMR reload for `{}` (+{} dependents, auto-cleanup + session replay)",
-                    resource,
-                    dependents.len()
-                ),
-            );
+            if self.enqueue(job.clone()) == Enqueued::Dropped {
+                self.mark_dropped(&mut job);
+            } else {
+                job.outcome = ReloadOutcome::Delivered;
+                self.push_log(
+                    "scout-hmr",
+                    "hmr",
+                    if dependents.is_empty() {
+                        format!("Reloading {} in game", resource)
+                    } else {
+                        format!(
+                            "Reloading {} and {} script(s) that depend on it in game",
+                            resource,
+                            dependents.len()
+                        )
+                    },
+                );
+            }
         } else if status.fxserver_running {
             let ensure = format!("ensure {}", resource);
             match self.send_fxserver_lines(&["refresh", &ensure]) {
-                Ok(()) => self.push_log(
-                    "fxserver",
-                    "hmr",
-                    format!("Sent direct `refresh; ensure {}` to local FXServer", resource),
-                ),
-                Err(err) => self.push_log(
-                    "ide",
-                    "warn",
-                    format!("Could not send the reload of `{}` to FXServer: {}", resource, err),
-                ),
+                Ok(()) => {
+                    job.outcome = ReloadOutcome::Delivered;
+                    self.push_log("fxserver", "hmr", format!("Asked the server to reload {}", resource));
+                }
+                Err(err) => {
+                    let reason = format!("Could not reload {}. {}", resource, err);
+                    self.push_log("ide", "error", reason.clone());
+                    job.outcome = ReloadOutcome::Failed;
+                    job.error = Some(reason);
+                }
             }
+        } else if status.companion_needs_update {
+            let reason = format!(
+                "Could not reload {}. Live Reload on your server is out of date: click Update Live Reload, then restart your server.",
+                resource
+            );
+            self.push_log("ide", "error", reason.clone());
+            job.outcome = ReloadOutcome::Failed;
+            job.error = Some(reason);
+        } else if self.enqueue(job.clone()) == Enqueued::Dropped {
+            self.mark_dropped(&mut job);
         } else {
-            self.enqueue(job.clone());
+            job.outcome = ReloadOutcome::Queued;
             self.push_log(
                 "ide",
-                "warn",
+                "info",
                 format!(
-                    "Queued HMR reload for `{}` — start FXServer or install `scout-hmr` to apply live",
-                    resource
+                    "{} will reload when your server connects (within {} seconds)",
+                    resource, JOB_MAX_AGE_SECS
                 ),
             );
         }
         job
     }
 
-    pub fn queue_hot_patch(&self, resource: String, file: String, code: String) -> HmrJob {
-        if !is_valid_resource_name(&resource) {
-            return self.reject_job(resource, Some(file));
-        }
-
-        let job = HmrJob {
-            id: self.next_id(),
-            kind: JOB_KIND_HOT_PATCH.into(),
-            resource: resource.clone(),
-            file: Some(file.clone()),
-            code: Some(code),
-            dependents: Vec::new(),
-            error: None,
-        };
-        if self.enqueue(job.clone()) == Enqueued::CoveredByPendingReload {
-            self.push_log(
-                "scout-hmr",
-                "hmr",
-                format!(
-                    "Hot-patch for `{}/{}` not queued separately — a full reload of `{}` is already waiting and will pick up the saved file",
-                    resource, file, resource
-                ),
-            );
-        } else {
-            self.push_log(
-                "scout-hmr",
-                "hmr",
-                format!("Tier 3 Lua Hot-Patch dispatched for `{}/{}` (zero restart!)", resource, file),
-            );
-        }
-        job
+    fn mark_dropped(&self, job: &mut HmrJob) {
+        let reason = format!(
+            "Could not reload {}. Too many reloads are already waiting for your server ({} max). Save again in a moment.",
+            job.resource, MAX_PENDING_JOBS
+        );
+        self.push_log("ide", "error", reason.clone());
+        job.outcome = ReloadOutcome::Dropped;
+        job.error = Some(reason);
     }
 
     fn next_id(&self) -> u64 {
@@ -325,43 +382,24 @@ impl HmrManager {
         id
     }
 
-    /// Adds a job to the pending queue (see `enqueue_job` for the coalescing rules) and logs when
-    /// the size cap pushed older jobs out.
+    /// Adds a job to the pending queue (see `enqueue_job` for the coalescing rules).
     fn enqueue(&self, job: HmrJob) -> Enqueued {
-        let (outcome, dropped) = enqueue_job(&mut self.jobs.lock().unwrap(), job);
-        if dropped > 0 {
-            self.push_log(
-                "ide",
-                "warn",
-                format!(
-                    "Too many reloads waiting ({} max) — dropped the {} oldest",
-                    MAX_PENDING_JOBS, dropped
-                ),
-            );
-        }
-        outcome
+        enqueue_job(&mut self.jobs.lock().unwrap(), job, now_epoch())
     }
 
     /// Refuses a job: nothing is queued and nothing is sent to FXServer. The caller gets a job with
-    /// `kind: "rejected"`, `id: 0` and the reason in `error`.
-    fn reject_job(&self, resource: String, file: Option<String>) -> HmrJob {
-        let reason = if resource.is_empty() {
-            "No resource name was given, so nothing was reloaded.".to_string()
-        } else {
-            format!(
-                "`{}` is not a valid resource name, so nothing was reloaded. Resource names can only contain letters, numbers, `_`, `-` and `.`.",
-                printable_preview(&resource)
-            )
-        };
+    /// `kind: "rejected"`, `id: 0`, outcome `failed` and the reason in `error`.
+    fn reject_job(&self, resource: String, file: Option<String>, reason: String) -> HmrJob {
         self.push_log("ide", "error", reason.clone());
         HmrJob {
             id: 0,
             kind: JOB_KIND_REJECTED.into(),
             resource,
             file,
-            code: None,
             dependents: Vec::new(),
             error: Some(reason),
+            outcome: ReloadOutcome::Failed,
+            queued_at: 0,
         }
     }
 
@@ -411,8 +449,12 @@ impl HmrManager {
         if let Some(stdout) = child.stdout.take() {
             let logs = self.logs.clone();
             thread::spawn(move || {
-                for_each_lossy_line(BufReader::new(stdout), |line| {
-                    let level = classify_fx_log_level(&line);
+                for_each_lossy_line(BufReader::new(stdout), |raw| {
+                    let (line, colour_level) = clean_fx_line(&raw);
+                    if line.trim().is_empty() {
+                        return;
+                    }
+                    let level = colour_level.unwrap_or_else(|| classify_fx_log_level(&line));
                     push_log_shared(&logs, "fxserver", level, line);
                 });
             });
@@ -421,8 +463,11 @@ impl HmrManager {
         if let Some(stderr) = child.stderr.take() {
             let logs = self.logs.clone();
             thread::spawn(move || {
-                for_each_lossy_line(BufReader::new(stderr), |line| {
-                    push_log_shared(&logs, "fxserver", "error", line);
+                for_each_lossy_line(BufReader::new(stderr), |raw| {
+                    let (line, _) = clean_fx_line(&raw);
+                    if !line.trim().is_empty() {
+                        push_log_shared(&logs, "fxserver", "error", line);
+                    }
                 });
             });
         }
@@ -490,20 +535,25 @@ impl HmrManager {
 
     /// Sends ONE console command to FXServer. Only the first line of `cmd` is sent: everything from
     /// the first line break on is dropped, so a pasted or generated multi-line string cannot run
-    /// extra commands.
+    /// extra commands. `ensure` / `restart` / `start` / `stop` lines must name exactly one valid
+    /// resource (FXServer splits console input on `;`, so a folder name could carry a second command).
     pub fn send_fxserver_command(&self, cmd: &str) -> Result<()> {
         self.send_fxserver_lines(&[cmd])
     }
 
     /// Writes each entry as its own console line (internal sequences such as `refresh` then
-    /// `ensure <resource>`). Every entry is cut down to a single line first.
+    /// `ensure <resource>`). Every entry is cut down to a single line first, and resource commands
+    /// are checked before anything is written.
     fn send_fxserver_lines(&self, lines: &[&str]) -> Result<()> {
+        for line in lines {
+            check_console_line(line)?;
+        }
         let mut guard = self.fx_proc.lock().unwrap();
         if let Some(ref mut proc_state) = *guard {
             if let Some(ref mut stdin) = proc_state.stdin {
                 write_console_lines(stdin, lines)?;
                 for line in lines {
-                    self.push_log("ide", "info", format!("> {}", single_console_line(line)));
+                    self.push_log("ide", "info", format!("> {}", redact_console_line(single_console_line(line))));
                 }
                 return Ok(());
             }
@@ -511,14 +561,29 @@ impl HmrManager {
         anyhow::bail!("FXServer is not running.")
     }
 
-    /// 1-click installs `scout-hmr` companion resource into the opened RedM server workspace.
+    /// The token this install expects from the companion (also written into `server.cfg`).
+    pub fn bridge_token(&self) -> &str {
+        &self.token
+    }
+
+    /// 1-click installs (or updates) the `scout-hmr` companion resource in the opened RedM server
+    /// and writes this install's token into `server.cfg`. Safe to run again: files are rewritten,
+    /// the `ensure` line is added once and an old token line is replaced.
     pub fn install_companion(&self, workspace_root: &Path) -> Result<String> {
-        let resources_dir = if workspace_root.join("resources").is_dir() {
+        let cfg_path = find_server_cfg(workspace_root);
+        let data_dir = cfg_path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(workspace_root)
+            .to_path_buf();
+        let resources_dir = if data_dir.join("resources").is_dir() {
+            data_dir.join("resources")
+        } else if workspace_root.join("resources").is_dir() {
             workspace_root.join("resources")
         } else {
             workspace_root.to_path_buf()
         };
-        let target = resources_dir.join("[scout]").join("scout-hmr");
+        let target = resources_dir.join("[scout]").join(COMPANION_RESOURCE);
         fs::create_dir_all(target.join("server"))?;
         fs::create_dir_all(target.join("client"))?;
 
@@ -526,33 +591,95 @@ impl HmrManager {
         fs::write(target.join("server").join("main.lua"), SCOUT_HMR_SERVER)?;
         fs::write(target.join("client").join("main.lua"), SCOUT_HMR_CLIENT)?;
 
-        let msg = if let Some(cfg_path) = find_server_cfg(workspace_root) {
+        let msg = if let Some(cfg_path) = cfg_path {
             let cfg_name = cfg_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("server.cfg");
-            let added = ensure_in_server_cfg(&cfg_path, "scout-hmr")?;
+            let added = ensure_in_server_cfg(&cfg_path, COMPANION_RESOURCE)?;
+            upsert_token_in_server_cfg(&cfg_path, &self.token)?;
+            ensure_refresh_ace_in_server_cfg(&cfg_path)?;
             let mut m = if added {
-                format!("Installed `scout-hmr` and added `ensure scout-hmr` to {}.", cfg_name)
+                format!("Live Reload is set up and added to {}.", cfg_name)
             } else {
-                format!("Updated `scout-hmr` (already ensured in {}).", cfg_name)
+                "Live Reload is updated.".to_string()
             };
             if self.status().fxserver_running {
-                let _ = self.send_fxserver_lines(&["refresh", "ensure scout-hmr"]);
-                m.push_str(" Started it on the running server.");
+                let set_token = token_convar_line(&self.token);
+                match self.send_fxserver_lines(&[&set_token, REFRESH_ACE_LINE, "refresh", "ensure scout-hmr"]) {
+                    Ok(()) => m.push_str(" It is running on your server now."),
+                    Err(_) => m.push_str(" Restart your server to finish."),
+                }
+            } else {
+                m.push_str(" It turns on the next time you start your server.");
             }
+            *self.last_unauthorized_epoch.lock().unwrap() = None;
             self.push_log("ide", "hmr", m.clone());
             m
         } else {
             let m = format!(
-                "Installed `scout-hmr` at {}. No server.cfg found here — add `ensure scout-hmr` to your server config.",
-                target.display()
+                "Live Reload was copied to {}, but no server.cfg was found. Add `ensure scout-hmr` and `{}` to your server config.",
+                target.display(),
+                token_convar_line(&self.token)
             );
-            self.push_log("ide", "warn", m.clone());
+            self.push_log("ide", "warn", format!(
+                "Live Reload was copied to {}, but no server.cfg was found.",
+                target.display()
+            ));
             m
         };
 
         Ok(msg)
+    }
+
+    /// Makes a script that lives outside the linked test server visible to it: creates a directory
+    /// junction `<server-data>/resources/[scout-linked]/<name>` pointing at `resource_dir`.
+    /// Nothing is done when the script is already inside the server's `resources` folder or the
+    /// link already points at it. Refuses (and changes nothing) when the server already has a
+    /// different resource with the same name.
+    pub fn link_script_into_server(&self, resource_dir: &Path, server_root: &Path) -> Result<LinkResult> {
+        let result = link_script_into_server(resource_dir, server_root)?;
+        if let LinkResult::Linked(ref link) = result {
+            self.push_log(
+                "ide",
+                "hmr",
+                format!(
+                    "Linked {} into your test server ({}) so Live Reload can load it",
+                    resource_dir.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
+                    link.display()
+                ),
+            );
+        }
+        Ok(result)
+    }
+
+    /// Live Reload for a saved file. Returns `None` when the file is not part of a resource or is
+    /// a kind of file that needs no reload (`.sql`, `.md`, `.txt`, `.scout/`). Every file kind,
+    /// `config.lua` included, gets a normal reload: file contents are never sent to the server.
+    /// With `server_root` (a linked test server), a script outside that server is first linked
+    /// into it so the server can see the saved files.
+    pub fn reload_for_saved_file(
+        &self,
+        file_path: &Path,
+        dependents: Vec<String>,
+        server_root: Option<&Path>,
+    ) -> Option<HmrJob> {
+        if !is_live_reload_file(file_path) {
+            return None;
+        }
+        let resource_dir = find_owning_resource_dir(file_path)?;
+        let resource = resource_dir.file_name()?.to_string_lossy().to_string();
+        let file = file_path.file_name().map(|n| n.to_string_lossy().to_string());
+
+        if let Some(root) = server_root {
+            if is_valid_resource_name(&resource) && !resource.eq_ignore_ascii_case(COMPANION_RESOURCE) {
+                if let Err(err) = self.link_script_into_server(&resource_dir, root) {
+                    let reason = format!("Could not reload {}. {}", resource, err);
+                    return Some(self.reject_job(resource, file, reason));
+                }
+            }
+        }
+        Some(self.queue_reload_for_file(resource, dependents, file))
     }
 }
 
@@ -662,29 +789,18 @@ enum Enqueued {
     Added,
     /// The job took the place of older waiting work for the same resource.
     Replaced,
-    /// A hot patch that was not added because a full reload of the same resource is already
-    /// waiting (the reload re-reads every file, including the one just saved).
-    CoveredByPendingReload,
+    /// The queue was full, so the job was not kept.
+    Dropped,
 }
 
 /// Adds `job` to the pending queue, keeping the queue small:
-/// - a full reload replaces every waiting job for the same resource (older reloads and hot
-///   patches); dependents of a replaced reload are carried over so they still get restarted;
-/// - a hot patch replaces a waiting hot patch of the same resource + file, and is dropped when a
-///   full reload of that resource is already waiting;
-/// - the queue never holds more than `MAX_PENDING_JOBS`; the oldest are dropped first.
-///
-/// Returns what happened and how many old jobs the size cap pushed out.
-fn enqueue_job(queue: &mut VecDeque<HmrJob>, mut job: HmrJob) -> (Enqueued, usize) {
-    let is_reload = job.kind == JOB_KIND_RELOAD;
-
-    if !is_reload
-        && queue
-            .iter()
-            .any(|old| old.resource == job.resource && old.kind == JOB_KIND_RELOAD)
-    {
-        return (Enqueued::CoveredByPendingReload, 0);
-    }
+/// - jobs older than `JOB_MAX_AGE_SECS` are thrown away first;
+/// - a reload replaces every waiting job for the same resource; dependents of a replaced reload
+///   are carried over so they still get restarted;
+/// - the queue never holds more than `MAX_PENDING_JOBS`: when it is full, the new job is not kept
+///   (and the caller is told, so the user is not told it will reload).
+fn enqueue_job(queue: &mut VecDeque<HmrJob>, mut job: HmrJob, now: u64) -> Enqueued {
+    expire_jobs(queue, now);
 
     let mut replaced = false;
     let mut carried_dependents: Vec<String> = Vec::new();
@@ -692,14 +808,9 @@ fn enqueue_job(queue: &mut VecDeque<HmrJob>, mut job: HmrJob) -> (Enqueued, usiz
         if old.resource != job.resource {
             return true;
         }
-        let superseded = is_reload || (old.kind == job.kind && old.file == job.file);
-        if superseded {
-            replaced = true;
-            if old.kind == JOB_KIND_RELOAD {
-                carried_dependents.extend(old.dependents.iter().cloned());
-            }
-        }
-        !superseded
+        replaced = true;
+        carried_dependents.extend(old.dependents.iter().cloned());
+        false
     });
     for dep in carried_dependents {
         if !job.dependents.contains(&dep) {
@@ -707,16 +818,562 @@ fn enqueue_job(queue: &mut VecDeque<HmrJob>, mut job: HmrJob) -> (Enqueued, usiz
         }
     }
 
+    if !replaced && queue.len() >= MAX_PENDING_JOBS {
+        return Enqueued::Dropped;
+    }
     queue.push_back(job);
+    if replaced {
+        Enqueued::Replaced
+    } else {
+        Enqueued::Added
+    }
+}
 
-    let mut dropped = 0;
-    while queue.len() > MAX_PENDING_JOBS {
-        queue.pop_front();
-        dropped += 1;
+/// Removes jobs queued more than `JOB_MAX_AGE_SECS` before `now`; returns how many were removed.
+fn expire_jobs(queue: &mut VecDeque<HmrJob>, now: u64) -> usize {
+    let before = queue.len();
+    queue.retain(|j| now.saturating_sub(j.queued_at) <= JOB_MAX_AGE_SECS);
+    before - queue.len()
+}
+
+/// Everything the companion should run now: waiting jobs that are not too old. Older ones are
+/// discarded and counted.
+fn take_fresh_jobs(queue: &mut VecDeque<HmrJob>, now: u64) -> (Vec<HmrJob>, usize) {
+    let expired = expire_jobs(queue, now);
+    (queue.drain(..).collect(), expired)
+}
+
+/// Why a reload was refused for a name that cannot be used in a console line.
+fn invalid_name_reason(name: &str) -> String {
+    if name.is_empty() {
+        "Could not reload: no script name was given.".to_string()
+    } else {
+        format!(
+            "Could not reload `{}`: it is not a valid script name. Script names can only contain letters, numbers, `_`, `-` and `.`.",
+            printable_preview(name)
+        )
+    }
+}
+
+/// Checks a console line before it is written to FXServer. `ensure` / `restart` / `start` /
+/// `stop` must be followed by exactly one valid resource name: FXServer splits console input on
+/// `;`, so `ensure my;quit` would otherwise run `quit`.
+fn check_console_line(line: &str) -> Result<()> {
+    let line = single_console_line(line);
+    let mut parts = line.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return Ok(());
+    };
+    let cmd = cmd.trim_matches('"').to_ascii_lowercase();
+    // `ensure;quit` or `"ensure;quit"` would still reach the console as two commands.
+    let base = cmd.split(';').next().unwrap_or("");
+    if !matches!(base, "ensure" | "restart" | "start" | "stop") {
+        return Ok(());
+    }
+    let rest: Vec<&str> = parts.collect();
+    let name = rest.join(" ");
+    if cmd != base || rest.len() != 1 || !is_valid_resource_name(rest[0]) {
+        if name.is_empty() {
+            anyhow::bail!("No script name was given after `{}`.", base);
+        }
+        anyhow::bail!(
+            "`{}` is not a valid script name. Script names can only contain letters, numbers, `_`, `-` and `.`.",
+            printable_preview(&name)
+        );
+    }
+    Ok(())
+}
+
+/// `set scout_hmr_token "<token>"`, the line that hands the companion its token.
+fn token_convar_line(token: &str) -> String {
+    format!("set {} \"{}\"", TOKEN_CONVAR, token)
+}
+
+/// Keeps the token out of the visible log.
+fn redact_console_line(line: &str) -> String {
+    let mut parts = line.split_whitespace();
+    if let (Some(cmd), Some(var)) = (parts.next(), parts.next()) {
+        if cmd.eq_ignore_ascii_case("set") && var.trim_matches('"') == TOKEN_CONVAR {
+            return format!("set {} \"(hidden)\"", TOKEN_CONVAR);
+        }
+    }
+    line.to_string()
+}
+
+/// Writes `set scout_hmr_token "<token>"` into a `server.cfg`, replacing any older token line.
+/// A new line goes right before `ensure scout-hmr` (so the token is set before the resource
+/// starts) or at the end. Returns `Ok(true)` when the file changed.
+fn upsert_token_in_server_cfg(cfg_path: &Path, token: &str) -> Result<bool> {
+    let raw = fs::read_to_string(cfg_path)
+        .with_context(|| format!("Failed reading {}", cfg_path.display()))?;
+    let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let wanted = token_convar_line(token);
+
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let is_token_line = |l: &str| {
+        let mut p = l.split_whitespace();
+        matches!(
+            (p.next(), p.next()),
+            (Some(c), Some(v)) if (c.eq_ignore_ascii_case("set") || c.eq_ignore_ascii_case("sets") || c.eq_ignore_ascii_case("setr"))
+                && v.trim_matches('"') == TOKEN_CONVAR
+        )
+    };
+    let is_companion_ensure = |l: &str| {
+        let code = l.split('#').next().unwrap_or("");
+        let mut p = code.split_whitespace();
+        matches!(
+            (p.next(), p.next()),
+            (Some(c), Some(r)) if (c.eq_ignore_ascii_case("ensure") || c.eq_ignore_ascii_case("start"))
+                && r.trim_matches('"').trim_matches('\'') == COMPANION_RESOURCE
+        )
+    };
+
+    let token_lines: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| is_token_line(l.trim_start()))
+        .map(|(i, _)| i)
+        .collect();
+
+    if let Some((&first, others)) = token_lines.split_first() {
+        if others.is_empty() && lines[first].trim() == wanted {
+            return Ok(false);
+        }
+        lines[first] = wanted;
+        for &i in others.iter().rev() {
+            lines.remove(i);
+        }
+    } else if let Some(i) = lines.iter().position(|l| is_companion_ensure(l.trim_start())) {
+        lines.insert(i, wanted);
+    } else {
+        lines.push(wanted);
     }
 
-    let outcome = if replaced { Enqueued::Replaced } else { Enqueued::Added };
-    (outcome, dropped)
+    let mut updated = lines.join(nl);
+    updated.push_str(nl);
+    fs::write(cfg_path, updated)
+        .with_context(|| format!("Failed updating {}", cfg_path.display()))?;
+    Ok(true)
+}
+
+/// Adds the `refresh` permission line for Live Reload once, right before `ensure scout-hmr`
+/// (or at the end). Returns `Ok(true)` when the file changed.
+fn ensure_refresh_ace_in_server_cfg(cfg_path: &Path) -> Result<bool> {
+    let raw = fs::read_to_string(cfg_path)
+        .with_context(|| format!("Failed reading {}", cfg_path.display()))?;
+    let squash = |l: &str| l.split('#').next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    if raw.lines().any(|l| squash(l) == REFRESH_ACE_LINE) {
+        return Ok(false);
+    }
+    let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let ensure_at = lines.iter().position(|l| {
+        let s = squash(l);
+        s == format!("ensure {}", COMPANION_RESOURCE) || s == format!("start {}", COMPANION_RESOURCE)
+    });
+    match ensure_at {
+        Some(i) => lines.insert(i, REFRESH_ACE_LINE.to_string()),
+        None => lines.push(REFRESH_ACE_LINE.to_string()),
+    }
+    let mut updated = lines.join(nl);
+    updated.push_str(nl);
+    fs::write(cfg_path, updated).with_context(|| format!("Failed updating {}", cfg_path.display()))?;
+    Ok(true)
+}
+
+/// Reads this install's bridge token from `<data_dir>/hmr_token`, creating it the first time.
+fn load_or_create_token(data_dir: &Path) -> String {
+    let path = data_dir.join("hmr_token");
+    if let Ok(existing) = fs::read_to_string(&path) {
+        let t = existing.trim();
+        if t.len() >= 32 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            return t.to_string();
+        }
+    }
+    let token = generate_token();
+    let _ = fs::create_dir_all(data_dir);
+    let _ = fs::write(&path, &token);
+    token
+}
+
+/// 64 hex characters derived from the OS-seeded keys of `RandomState` plus time and process id.
+fn generate_token() -> String {
+    use sha2::{Digest, Sha256};
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = Sha256::new();
+    for i in 0..8u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        hasher.update(h.finish().to_le_bytes());
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Why a bridge request was accepted or refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeAuth {
+    Ok,
+    /// `Host` is not `127.0.0.1:47321` / `localhost:47321` (DNS rebinding).
+    BadHost,
+    /// Sent by a web browser (has `Origin` / `Sec-Fetch-*`): web pages never talk to the bridge.
+    FromBrowser,
+    /// No token: a companion installed before tokens existed, or `server.cfg` lacks the line.
+    MissingToken,
+    /// A token from another install.
+    WrongToken,
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Checks `Host`, browser markers and (when `need_token`) the token header.
+fn check_bridge_request(headers: &[(String, String)], token: &str, need_token: bool) -> BridgeAuth {
+    let host_ok = header(headers, "Host")
+        .map(|h| {
+            let h = h.trim().to_ascii_lowercase();
+            h == format!("127.0.0.1:{}", HMR_BRIDGE_PORT) || h == format!("localhost:{}", HMR_BRIDGE_PORT)
+        })
+        .unwrap_or(false);
+    if !host_ok {
+        return BridgeAuth::BadHost;
+    }
+    if header(headers, "Origin").is_some()
+        || header(headers, "Sec-Fetch-Site").is_some()
+        || header(headers, "Sec-Fetch-Mode").is_some()
+    {
+        return BridgeAuth::FromBrowser;
+    }
+    if !need_token {
+        return BridgeAuth::Ok;
+    }
+    match header(headers, TOKEN_HEADER).map(str::trim) {
+        None | Some("") => BridgeAuth::MissingToken,
+        Some(given) if constant_time_eq(given.as_bytes(), token.as_bytes()) => BridgeAuth::Ok,
+        Some(_) => BridgeAuth::WrongToken,
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// State the bridge thread shares with `HmrManager`.
+struct BridgeShared {
+    jobs: Arc<Mutex<VecDeque<HmrJob>>>,
+    logs: Arc<Mutex<VecDeque<HmrLogLine>>>,
+    last_poll: Arc<Mutex<Option<u64>>>,
+    last_unauthorized: Arc<Mutex<Option<u64>>>,
+    token: Arc<String>,
+}
+
+impl BridgeShared {
+    /// Answers one bridge request: returns the HTTP status and JSON body.
+    fn handle(&self, method: &str, url: &str, headers: &[(String, String)], body: &str) -> (u16, String) {
+        let is_health = method == "GET" && url.starts_with("/health");
+        match check_bridge_request(headers, &self.token, !is_health) {
+            BridgeAuth::Ok => {}
+            BridgeAuth::BadHost | BridgeAuth::FromBrowser => {
+                return (403, r#"{"error":"forbidden"}"#.into());
+            }
+            BridgeAuth::MissingToken | BridgeAuth::WrongToken => {
+                let now = now_epoch();
+                let previous = self.last_unauthorized.lock().unwrap().replace(now);
+                // Say it once per episode, not every half second.
+                if previous.map(|t| now.saturating_sub(t) > 30).unwrap_or(true) {
+                    push_log_shared(
+                        &self.logs,
+                        "ide",
+                        "error",
+                        "Your server's copy of Live Reload is out of date, so Scout IDE ignored it. Click Update Live Reload, then restart your server.".into(),
+                    );
+                }
+                return (401, r#"{"error":"token_required"}"#.into());
+            }
+        }
+
+        if is_health {
+            return (200, serde_json::json!({ "ok": true, "service": "scout-hmr-bridge" }).to_string());
+        }
+        if method == "GET" && url.starts_with("/poll") {
+            *self.last_poll.lock().unwrap() = Some(now_epoch());
+            *self.last_unauthorized.lock().unwrap() = None;
+            let (fresh, expired) = take_fresh_jobs(&mut self.jobs.lock().unwrap(), now_epoch());
+            if expired > 0 {
+                push_log_shared(
+                    &self.logs,
+                    "ide",
+                    "info",
+                    format!(
+                        "Skipped {} reload(s) saved more than {} seconds before your server connected",
+                        expired, JOB_MAX_AGE_SECS
+                    ),
+                );
+            }
+            return (200, serde_json::json!({ "jobs": fresh }).to_string());
+        }
+        if method == "POST" && url.starts_with("/telemetry") {
+            *self.last_poll.lock().unwrap() = Some(now_epoch());
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                let level = v
+                    .get("level")
+                    .and_then(|x| x.as_str())
+                    .filter(|l| matches!(*l, "info" | "hmr" | "warn" | "error"))
+                    .unwrap_or("info");
+                let src = v
+                    .get("source")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| matches!(*s, "server" | "client"))
+                    .unwrap_or("scout-hmr");
+                let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("");
+                if !msg.is_empty() {
+                    let msg = printable_line(msg, 600);
+                    // The server starts a script even when one of its files fails to load, so a
+                    // "Reloaded X" report is checked against the console lines since the reload.
+                    let (level, msg) = match reload_error_since_request(&self.logs, &msg) {
+                        Some(err) => ("error", err),
+                        None => (level, msg),
+                    };
+                    push_log_shared(&self.logs, src, level, msg);
+                }
+            }
+            return (200, r#"{"ok":true}"#.into());
+        }
+        (404, r#"{"error":"not_found"}"#.into())
+    }
+}
+
+/// For a "Reloaded <name>…" report, looks back through the console to the matching
+/// "Reloading <name>" line for an error loading one of that script's files. Returns the message
+/// to show instead, e.g. "Reloaded money, but server/main.lua has an error: …".
+fn reload_error_since_request(logs: &Arc<Mutex<VecDeque<HmrLogLine>>>, report: &str) -> Option<String> {
+    let rest = report.strip_prefix("Reloaded ")?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let started = format!("Reloading {}", name);
+    let marker = format!("@{}/", name);
+    let guard = logs.lock().unwrap();
+    for line in guard.iter().rev().take(200) {
+        let m = &line.message;
+        if m.starts_with(&started) {
+            break;
+        }
+        let lower = m.to_ascii_lowercase();
+        let is_error = lower.contains("error parsing script")
+            || lower.contains("error loading script")
+            || lower.contains("script error");
+        if is_error && m.contains(&marker) {
+            // Keep the useful tail: "server/main.lua:43: unexpected symbol near '='".
+            let detail = m.rsplit(&marker).next().unwrap_or(m).trim();
+            return Some(format!(
+                "Reloaded {}, but {} Fix it and save again.",
+                name,
+                if detail.is_empty() {
+                    "one of its files has an error.".to_string()
+                } else {
+                    format!("it has an error: {}.", detail.trim_end_matches('.'))
+                }
+            ));
+        }
+    }
+    None
+}
+
+/// One line of at most `max` characters, control characters replaced by spaces.
+fn printable_line(text: &str, max: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .take(max)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if text.chars().count() > max {
+        out.push_str("...");
+    }
+    out
+}
+
+/// What `link_script_into_server` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkResult {
+    /// The script is already inside the server's `resources` folder.
+    AlreadyInServer,
+    /// The link already existed and points at the script.
+    AlreadyLinked(PathBuf),
+    /// A new link was created at this path.
+    Linked(PathBuf),
+}
+
+/// The `resources` folder of the server at `server_root` (next to its `server.cfg`).
+fn server_resources_dir(server_root: &Path) -> Result<PathBuf> {
+    let data_dir = find_server_cfg(server_root)
+        .and_then(|cfg| cfg.parent().map(Path::to_path_buf))
+        .context("Could not find server.cfg in your test server folder.")?;
+    let resources = data_dir.join("resources");
+    if !resources.is_dir() {
+        anyhow::bail!("Could not find the resources folder of your test server ({}).", resources.display());
+    }
+    Ok(resources)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Looks for a resource folder called `name` under `dir`, descending into `[category]` folders
+/// the way FXServer does. `skip` is not reported (our own link).
+fn find_resource_named(dir: &Path, name: &str, skip: &Path, depth: u32) -> Option<PathBuf> {
+    if depth > 6 {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_skipped = path.to_string_lossy().eq_ignore_ascii_case(&skip.to_string_lossy());
+        if !path.is_dir() || is_skipped {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if file_name.starts_with('[') && file_name.ends_with(']') {
+            if let Some(found) = find_resource_named(&path, name, skip, depth + 1) {
+                return Some(found);
+            }
+        } else if file_name.eq_ignore_ascii_case(name)
+            && (path.join("fxmanifest.lua").is_file() || path.join("__resource.lua").is_file())
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn link_script_into_server(resource_dir: &Path, server_root: &Path) -> Result<LinkResult> {
+    let name = resource_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| is_valid_resource_name(n))
+        .context("This script's folder name cannot be used as a script name on the server.")?;
+    let resources = server_resources_dir(server_root)?;
+
+    if let (Ok(script), Ok(res)) = (fs::canonicalize(resource_dir), fs::canonicalize(&resources)) {
+        if script.starts_with(&res) {
+            return Ok(LinkResult::AlreadyInServer);
+        }
+    }
+
+    let link_dir = resources.join("[scout-linked]");
+    let link = link_dir.join(&name);
+
+    if let Some(existing) = find_resource_named(&resources, &name, &link, 0) {
+        if same_path(&existing, resource_dir) {
+            return Ok(LinkResult::AlreadyInServer);
+        }
+        anyhow::bail!(
+            "Your test server already has a different script named {} ({}). Rename one of them, or open the server folder and edit that copy.",
+            name,
+            existing.display()
+        );
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&link) {
+        if same_path(&link, resource_dir) {
+            return Ok(LinkResult::AlreadyLinked(link));
+        }
+        if meta.file_type().is_symlink() {
+            // An old link of ours pointing somewhere else: removing it never touches the target.
+            fs::remove_dir(&link)
+                .or_else(|_| fs::remove_file(&link))
+                .with_context(|| format!("Could not replace the old link at {}.", link.display()))?;
+        } else {
+            anyhow::bail!(
+                "Your test server already has a folder at {}. Move it away so Live Reload can link {} there.",
+                link.display(),
+                name
+            );
+        }
+    }
+
+    fs::create_dir_all(&link_dir)
+        .with_context(|| format!("Could not create {}.", link_dir.display()))?;
+    create_dir_link(resource_dir, &link)?;
+    Ok(LinkResult::Linked(link))
+}
+
+/// Creates a directory junction (Windows, no admin rights needed) or a symlink (elsewhere).
+#[cfg(target_os = "windows")]
+fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
+    let target_s = target.to_string_lossy();
+    let link_s = link.to_string_lossy();
+    // Both paths go inside double quotes on a cmd.exe line: refuse characters cmd would still
+    // interpret there.
+    for s in [&target_s, &link_s] {
+        if s.contains(['"', '%', '\r', '\n']) || s.chars().any(char::is_control) {
+            anyhow::bail!("Could not link the script: its folder path contains characters Windows cannot link ({}).", s);
+        }
+    }
+    let output = Command::new("cmd")
+        .raw_arg(format!("/D /C mklink /J \"{}\" \"{}\"", link_s, target_s))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .context("Could not run mklink to link the script into your test server.")?;
+    if !output.status.success() || !link.exists() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "Could not link the script into your test server. {}",
+            printable_line(err.trim(), 200)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, link)
+        .with_context(|| format!("Could not link the script into your test server at {}.", link.display()))
+}
+
+/// The folder of the resource owning a file (the nearest parent with `fxmanifest.lua`).
+pub fn find_owning_resource_dir(file_path: &Path) -> Option<PathBuf> {
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if dir.join("fxmanifest.lua").is_file() || dir.join("__resource.lua").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// True for saved files that should trigger a Live Reload: anything inside a resource except
+/// `.sql`, `.md`, `.txt` and files under `.scout/`.
+pub fn is_live_reload_file(file_path: &Path) -> bool {
+    let lower = file_path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if lower.contains("/.scout/") || lower.starts_with(".scout/") {
+        return false;
+    }
+    !(lower.ends_with(".sql") || lower.ends_with(".md") || lower.ends_with(".txt"))
 }
 
 /// Resolve the resource name owning a file by walking upwards until `fxmanifest.lua` is found.
@@ -771,6 +1428,57 @@ fn find_fxserver_exe(root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// FXServer colours its console with terminal codes (`ESC[38;5;66m` and so on) and pads the
+/// channel name (`[           resources]`). Return the plain text, with the padding removed,
+/// and the level the colour stood for: red is an error, yellow a warning.
+fn clean_fx_line(raw: &str) -> (String, Option<&'static str>) {
+    let mut out = String::with_capacity(raw.len());
+    let mut level = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() != Some(&'[') {
+            continue; // a lone ESC
+        }
+        chars.next();
+        let mut params = String::new();
+        for p in chars.by_ref() {
+            if p.is_ascii_alphabetic() || p == '~' {
+                if p == 'm' {
+                    let codes: Vec<&str> = params.split(';').collect();
+                    // Plain colour codes only; skip the numbers inside 38;5;n and 38;2;r;g;b.
+                    let mut i = 0;
+                    while i < codes.len() {
+                        match codes[i] {
+                            "38" | "48" => i += if codes.get(i + 1) == Some(&"5") { 3 } else { 5 },
+                            "31" | "91" => {
+                                level = Some("error");
+                                i += 1;
+                            }
+                            "33" | "93" if level.is_none() => {
+                                level = Some("warn");
+                                i += 1;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                }
+                break;
+            }
+            params.push(p);
+        }
+    }
+    // "[           resources] text" -> "[resources] text"
+    let tidy = match (out.find('['), out.find(']')) {
+        (Some(0), Some(end)) => format!("[{}]{}", out[1..end].trim(), &out[end + 1..]),
+        _ => out,
+    };
+    (tidy.trim_end().to_string(), level)
+}
+
 fn classify_fx_log_level(line: &str) -> &'static str {
     let lower = line.to_ascii_lowercase();
     if lower.contains("error") || lower.contains("exception") || lower.contains("script error") {
@@ -811,7 +1519,8 @@ fn now_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     /// A manager without the HTTP bridge thread, so tests never touch the real bridge port.
     fn test_manager() -> HmrManager {
@@ -822,35 +1531,59 @@ mod tests {
             last_poll_epoch: Arc::new(Mutex::new(None)),
             bridge_running: Arc::new(Mutex::new(false)),
             fx_proc: Arc::new(Mutex::new(None)),
+            token: Arc::new(TEST_TOKEN.to_string()),
+            last_unauthorized_epoch: Arc::new(Mutex::new(None)),
         }
     }
 
     fn reload(id: u64, resource: &str, dependents: &[&str]) -> HmrJob {
+        reload_at(id, resource, dependents, now_epoch())
+    }
+
+    fn reload_at(id: u64, resource: &str, dependents: &[&str], queued_at: u64) -> HmrJob {
         HmrJob {
             id,
             kind: JOB_KIND_RELOAD.into(),
             resource: resource.into(),
             file: None,
-            code: None,
             dependents: dependents.iter().map(|d| d.to_string()).collect(),
             error: None,
-        }
-    }
-
-    fn hot_patch(id: u64, resource: &str, file: &str) -> HmrJob {
-        HmrJob {
-            id,
-            kind: JOB_KIND_HOT_PATCH.into(),
-            resource: resource.into(),
-            file: Some(file.into()),
-            code: Some(format!("-- code {}", id)),
-            dependents: Vec::new(),
-            error: None,
+            outcome: ReloadOutcome::Queued,
+            queued_at,
         }
     }
 
     fn queued(mgr: &HmrManager) -> Vec<HmrJob> {
         mgr.jobs.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Pretends the companion polled just now.
+    fn mark_companion_connected(mgr: &HmrManager) {
+        *mgr.last_poll_epoch.lock().unwrap() = Some(now_epoch());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "scout_hmr_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `<dir>/<name>/fxmanifest.lua` plus the given files.
+    fn make_resource(dir: &Path, name: &str, files: &[&str]) -> PathBuf {
+        let res = dir.join(name);
+        fs::create_dir_all(&res).unwrap();
+        fs::write(res.join("fxmanifest.lua"), "fx_version 'cerulean'\n").unwrap();
+        for f in files {
+            let p = res.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "-- file\n").unwrap();
+        }
+        res
     }
 
     const INJECTION: &str = "x\nadd_principal identifier.license:abc group.admin";
@@ -886,8 +1619,10 @@ mod tests {
 
         assert_eq!(job.kind, "rejected");
         assert_eq!(job.id, 0);
+        assert_eq!(job.outcome, ReloadOutcome::Failed);
         let reason = job.error.expect("a rejected job explains why");
-        assert!(reason.contains("not a valid resource name"), "{reason}");
+        assert!(reason.starts_with("Could not"), "{reason}");
+        assert!(reason.contains("not a valid script name"), "{reason}");
         assert!(!reason.contains('\n'), "the reason must stay on one line: {reason:?}");
 
         assert!(queued(&mgr).is_empty(), "nothing may be queued for the companion");
@@ -910,12 +1645,21 @@ mod tests {
     }
 
     #[test]
-    fn queue_hot_patch_refuses_an_unsafe_resource_name() {
+    fn queue_reload_refuses_live_reload_itself() {
         let mgr = test_manager();
-        let job = mgr.queue_hot_patch(INJECTION.to_string(), "config.lua".into(), "Config = {}".into());
-        assert_eq!(job.kind, "rejected");
-        assert!(job.code.is_none());
-        assert!(queued(&mgr).is_empty());
+        for name in ["scout-hmr", "Scout-HMR"] {
+            let job = mgr.queue_reload(name.into(), Vec::new());
+            assert_eq!(job.kind, "rejected");
+            assert_eq!(job.outcome, ReloadOutcome::Failed);
+            assert_eq!(
+                job.error.as_deref(),
+                Some("Restart your server to load changes to Live Reload itself.")
+            );
+        }
+        // Never restarted as someone else's dependent either.
+        let job = mgr.queue_reload("bcc-stables".into(), vec!["scout-hmr".into(), "vorp_core".into()]);
+        assert_eq!(job.dependents, vec!["vorp_core"]);
+        assert_eq!(queued(&mgr).len(), 1);
     }
 
     #[test]
@@ -931,7 +1675,7 @@ mod tests {
     }
 
     #[test]
-    fn accepted_jobs_serialize_exactly_as_before() {
+    fn jobs_serialize_without_code_and_with_their_outcome() {
         let mgr = test_manager();
         let job = mgr.queue_reload("bcc-stables".into(), vec!["vorp_core".into()]);
         let json = serde_json::to_value(&job).unwrap();
@@ -942,10 +1686,442 @@ mod tests {
                 "kind": "reload_resource",
                 "resource": "bcc-stables",
                 "file": null,
-                "code": null,
                 "dependents": ["vorp_core"],
+                "outcome": "queued",
             })
         );
+    }
+
+    #[test]
+    fn console_lines_that_start_scripts_need_one_valid_name() {
+        for ok in [
+            "ensure bcc-stables",
+            "restart vorp_core",
+            "STOP feather.menu",
+            "start a",
+            "status",
+            "refresh",
+            "say hello; world",
+            "",
+        ] {
+            assert!(check_console_line(ok).is_ok(), "{ok:?} should be allowed");
+        }
+        for bad in [
+            "ensure x;quit",
+            "ensure x; add_principal identifier.license:abc group.admin",
+            "restart a b",
+            "stop \"a;quit\"",
+            "ensure;quit",
+            "ensure",
+            "\"ensure\" x;quit",
+            "ensure caf\u{e9}",
+        ] {
+            let err = check_console_line(bad).expect_err(bad).to_string();
+            assert!(err.contains("script name"), "{bad:?}: {err}");
+            assert!(!err.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn send_fxserver_command_refuses_an_unsafe_ensure_before_anything_is_written() {
+        let mgr = test_manager();
+        let mut child = spawn_echo_process();
+        let stdin = child.stdin.take();
+        *mgr.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin });
+
+        let err = mgr.send_fxserver_command("ensure my-folder;quit").unwrap_err();
+        assert!(err.to_string().contains("not a valid script name"), "{err}");
+        mgr.send_fxserver_command("ensure my-folder").unwrap();
+        assert_eq!(finish_echo_process(&mgr), vec!["ensure my-folder"]);
+    }
+
+    #[test]
+    fn the_token_is_kept_out_of_the_log() {
+        assert_eq!(
+            redact_console_line(&token_convar_line(TEST_TOKEN)),
+            "set scout_hmr_token \"(hidden)\""
+        );
+        assert_eq!(redact_console_line("ensure a"), "ensure a");
+    }
+
+    // ---------- reload outcomes ----------
+
+    #[test]
+    fn outcome_is_queued_when_no_server_is_connected() {
+        let mgr = test_manager();
+        let job = mgr.queue_reload("bcc-stables".into(), Vec::new());
+        assert_eq!(job.outcome, ReloadOutcome::Queued);
+        assert!(job.error.is_none());
+        assert_eq!(queued(&mgr).len(), 1);
+    }
+
+    #[test]
+    fn outcome_is_delivered_when_the_server_is_connected() {
+        let mgr = test_manager();
+        mark_companion_connected(&mgr);
+        let job = mgr.queue_reload("bcc-stables".into(), Vec::new());
+        assert_eq!(job.outcome, ReloadOutcome::Delivered);
+        assert_eq!(queued(&mgr).len(), 1, "the server picks it up on its next poll");
+    }
+
+    #[test]
+    fn outcome_is_dropped_when_too_many_reloads_are_waiting() {
+        let mgr = test_manager();
+        for i in 0..MAX_PENDING_JOBS {
+            assert_eq!(mgr.queue_reload(format!("res{i}"), Vec::new()).outcome, ReloadOutcome::Queued);
+        }
+        let job = mgr.queue_reload("one-too-many".into(), Vec::new());
+        assert_eq!(job.outcome, ReloadOutcome::Dropped);
+        assert!(job.error.as_deref().unwrap().starts_with("Could not reload one-too-many"));
+        assert_eq!(queued(&mgr).len(), MAX_PENDING_JOBS);
+        // Saving a script that is already waiting still works: it replaces its own job.
+        assert_eq!(mgr.queue_reload("res0".into(), Vec::new()).outcome, ReloadOutcome::Queued);
+    }
+
+    #[test]
+    fn outcome_is_failed_when_the_console_write_fails() {
+        let mgr = test_manager();
+        let mut child = spawn_echo_process();
+        // No stdin: the server is running but nothing can be written to it.
+        drop(child.stdin.take());
+        *mgr.fx_proc.lock().unwrap() = Some(FxProcess { child, stdin: None });
+        assert!(mgr.status().fxserver_running);
+
+        let job = mgr.queue_reload("bcc-stables".into(), Vec::new());
+        assert_eq!(job.outcome, ReloadOutcome::Failed);
+        assert!(job.error.as_deref().unwrap().starts_with("Could not reload bcc-stables."));
+        assert!(queued(&mgr).is_empty());
+        let _ = mgr.stop_fxserver();
+    }
+
+    #[test]
+    fn outcome_is_failed_and_asks_for_an_update_when_an_old_copy_polls() {
+        let mgr = test_manager();
+        let shared = mgr.bridge_shared();
+        let (status, _) = shared.handle("GET", "/poll", &[host_header()], "");
+        assert_eq!(status, 401);
+        assert!(mgr.status().companion_needs_update);
+        assert!(!mgr.status().companion_connected);
+
+        let job = mgr.queue_reload("bcc-stables".into(), Vec::new());
+        assert_eq!(job.outcome, ReloadOutcome::Failed);
+        assert!(job.error.as_deref().unwrap().contains("Update Live Reload"));
+    }
+
+    // ---------- saved files ----------
+
+    #[test]
+    fn saving_config_lua_does_a_normal_reload_and_sends_no_code() {
+        let dir = temp_dir("cfg_reload");
+        let res = make_resource(&dir, "bcc-stables", &["config.lua"]);
+        let mgr = test_manager();
+        mark_companion_connected(&mgr);
+
+        let job = mgr
+            .reload_for_saved_file(&res.join("config.lua"), Vec::new(), None)
+            .expect("config.lua is part of a resource");
+        assert_eq!(job.kind, "reload_resource");
+        assert_eq!(job.resource, "bcc-stables");
+        assert_eq!(job.outcome, ReloadOutcome::Delivered);
+        let pending = queued(&mgr);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, "reload_resource");
+        let wire = serde_json::to_string(&pending).unwrap();
+        assert!(!wire.contains("code"), "{wire}");
+        assert!(!wire.contains("-- file"), "{wire}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_resource_file_reloads_except_docs_sql_and_scout_files() {
+        let dir = temp_dir("kinds");
+        let res = make_resource(
+            &dir,
+            "bcc-stables",
+            &["html/index.html", "html/app.js", "html/style.css", "data.json", "stream/x.ytd",
+              "readme.md", "notes.txt", "install.sql", ".scout/flow.json"],
+        );
+        let mgr = test_manager();
+        for f in ["html/index.html", "html/app.js", "html/style.css", "data.json", "stream/x.ytd", "fxmanifest.lua"] {
+            assert!(mgr.reload_for_saved_file(&res.join(f), Vec::new(), None).is_some(), "{f}");
+        }
+        for f in ["readme.md", "notes.txt", "install.sql", ".scout/flow.json"] {
+            assert!(mgr.reload_for_saved_file(&res.join(f), Vec::new(), None).is_none(), "{f}");
+        }
+        // Not inside any resource.
+        fs::write(dir.join("loose.lua"), "x").unwrap();
+        assert!(mgr.reload_for_saved_file(&dir.join("loose.lua"), Vec::new(), None).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_live_reload_itself_is_refused_plainly() {
+        let dir = temp_dir("self");
+        let res = make_resource(&dir, "scout-hmr", &["server/main.lua"]);
+        let mgr = test_manager();
+        let job = mgr.reload_for_saved_file(&res.join("server/main.lua"), Vec::new(), None).unwrap();
+        assert_eq!(job.kind, "rejected");
+        assert_eq!(job.error.as_deref(), Some("Restart your server to load changes to Live Reload itself."));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------- linking a script into a test server ----------
+
+    fn make_server(dir: &Path) -> PathBuf {
+        let server = dir.join("server");
+        fs::create_dir_all(server.join("resources").join("[core]")).unwrap();
+        fs::write(server.join("server.cfg"), "ensure chat\n").unwrap();
+        server
+    }
+
+    #[test]
+    fn a_script_outside_the_server_is_linked_once() {
+        let dir = temp_dir("link");
+        let server = make_server(&dir);
+        let script = make_resource(&dir.join("scripts"), "my-script", &["client.lua"]);
+
+        let first = link_script_into_server(&script, &server).unwrap();
+        let link = server.join("resources").join("[scout-linked]").join("my-script");
+        assert_eq!(first, LinkResult::Linked(link.clone()));
+        assert!(link.join("client.lua").is_file(), "the server sees the script's files");
+        assert!(same_path(&link, &script));
+
+        // Idempotent.
+        assert_eq!(link_script_into_server(&script, &server).unwrap(), LinkResult::AlreadyLinked(link.clone()));
+
+        // Removing the link leaves the script alone.
+        fs::remove_dir(&link).unwrap();
+        assert!(script.join("client.lua").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_script_inside_the_server_is_not_linked() {
+        let dir = temp_dir("inside");
+        let server = make_server(&dir);
+        let script = make_resource(&server.join("resources").join("[core]"), "my-script", &[]);
+        assert_eq!(link_script_into_server(&script, &server).unwrap(), LinkResult::AlreadyInServer);
+        assert!(!server.join("resources").join("[scout-linked]").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_clash_with_another_server_script_is_refused() {
+        let dir = temp_dir("clash");
+        let server = make_server(&dir);
+        make_resource(&server.join("resources").join("[core]"), "my-script", &[]);
+        let script = make_resource(&dir.join("scripts"), "my-script", &[]);
+
+        let err = link_script_into_server(&script, &server).unwrap_err().to_string();
+        assert!(err.contains("already has a different script named my-script"), "{err}");
+        assert!(!server.join("resources").join("[scout-linked]").join("my-script").exists());
+
+        // Through the save path: the user is told, nothing is queued.
+        let mgr = test_manager();
+        let job = mgr
+            .reload_for_saved_file(&script.join("fxmanifest.lua"), Vec::new(), Some(&server))
+            .unwrap();
+        assert_eq!(job.kind, "rejected");
+        assert!(job.error.as_deref().unwrap().starts_with("Could not reload my-script."));
+        assert!(queued(&mgr).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------- bridge: token and Host ----------
+
+    fn host_header() -> (String, String) {
+        ("Host".into(), "127.0.0.1:47321".into())
+    }
+
+    fn token_header(t: &str) -> (String, String) {
+        ("X-Scout-Token".into(), t.into())
+    }
+
+    #[test]
+    fn bridge_accepts_the_right_token_on_either_local_host_name() {
+        for host in ["127.0.0.1:47321", "localhost:47321", "LOCALHOST:47321"] {
+            let headers = vec![("host".to_string(), host.to_string()), token_header(TEST_TOKEN)];
+            assert_eq!(check_bridge_request(&headers, TEST_TOKEN, true), BridgeAuth::Ok, "{host}");
+        }
+    }
+
+    #[test]
+    fn bridge_rejects_missing_or_wrong_tokens() {
+        assert_eq!(check_bridge_request(&[host_header()], TEST_TOKEN, true), BridgeAuth::MissingToken);
+        assert_eq!(
+            check_bridge_request(&[host_header(), token_header("")], TEST_TOKEN, true),
+            BridgeAuth::MissingToken
+        );
+        assert_eq!(
+            check_bridge_request(&[host_header(), token_header("nope")], TEST_TOKEN, true),
+            BridgeAuth::WrongToken
+        );
+        let almost = format!("{}0", &TEST_TOKEN[..TEST_TOKEN.len() - 1]);
+        assert_eq!(
+            check_bridge_request(&[host_header(), token_header(&almost)], TEST_TOKEN, true),
+            BridgeAuth::WrongToken
+        );
+    }
+
+    #[test]
+    fn bridge_rejects_other_hosts_and_browsers() {
+        for host in ["evil.example:47321", "127.0.0.1", "127.0.0.1:80", "attacker.localhost:47321"] {
+            let headers = vec![("Host".to_string(), host.to_string()), token_header(TEST_TOKEN)];
+            assert_eq!(check_bridge_request(&headers, TEST_TOKEN, true), BridgeAuth::BadHost, "{host}");
+        }
+        assert_eq!(check_bridge_request(&[token_header(TEST_TOKEN)], TEST_TOKEN, true), BridgeAuth::BadHost);
+        for (k, v) in [("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "no-cors")] {
+            let headers = vec![host_header(), token_header(TEST_TOKEN), (k.to_string(), v.to_string())];
+            assert_eq!(check_bridge_request(&headers, TEST_TOKEN, true), BridgeAuth::FromBrowser, "{k}");
+        }
+    }
+
+    #[test]
+    fn bridge_handle_answers_401_403_and_only_drains_for_the_right_token() {
+        let mgr = test_manager();
+        mgr.queue_reload("bcc-stables".into(), Vec::new());
+        let shared = mgr.bridge_shared();
+
+        assert_eq!(shared.handle("GET", "/poll", &[host_header()], "").0, 401);
+        assert_eq!(shared.handle("GET", "/poll", &[host_header(), token_header("bad")], "").0, 401);
+        let rebinding = vec![("Host".to_string(), "evil.example:47321".to_string()), token_header(TEST_TOKEN)];
+        assert_eq!(shared.handle("GET", "/poll", &rebinding, "").0, 403);
+        let fake = r#"{"level":"info","message":"Server connected"}"#;
+        assert_eq!(shared.handle("POST", "/telemetry", &[host_header()], fake).0, 401);
+        assert_eq!(queued(&mgr).len(), 1, "refused requests never drain jobs");
+        assert!(!mgr.status().companion_connected, "refused requests never count as connected");
+        assert!(!mgr.recent_logs().iter().any(|l| l.message == "Server connected"));
+
+        let (status, body) = shared.handle("GET", "/poll", &[host_header(), token_header(TEST_TOKEN)], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("bcc-stables"), "{body}");
+        assert!(queued(&mgr).is_empty());
+        assert!(mgr.status().companion_connected);
+        assert!(!mgr.status().companion_needs_update);
+
+        // Health needs no token but still checks the host.
+        assert_eq!(shared.handle("GET", "/health", &[host_header()], "").0, 200);
+        assert_eq!(shared.handle("GET", "/health", &rebinding, "").0, 403);
+    }
+
+    // ---------- job expiry ----------
+
+    #[test]
+    fn jobs_older_than_a_minute_are_dropped_when_the_server_polls() {
+        let now = 10_000;
+        let mut q = VecDeque::new();
+        q.push_back(reload_at(1, "old", &[], now - JOB_MAX_AGE_SECS - 1));
+        q.push_back(reload_at(2, "edge", &[], now - JOB_MAX_AGE_SECS));
+        q.push_back(reload_at(3, "fresh", &[], now - 2));
+        let (fresh, expired) = take_fresh_jobs(&mut q, now);
+        assert_eq!(expired, 1);
+        let names: Vec<&str> = fresh.iter().map(|j| j.resource.as_str()).collect();
+        assert_eq!(names, vec!["edge", "fresh"]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn expired_jobs_do_not_count_against_the_queue_limit() {
+        let now = 10_000;
+        let mut q = VecDeque::new();
+        for i in 0..MAX_PENDING_JOBS as u64 {
+            q.push_back(reload_at(i, &format!("old{i}"), &[], now - 120));
+        }
+        assert_eq!(enqueue_job(&mut q, reload_at(99, "new", &[], now), now), Enqueued::Added);
+        assert_eq!(q.len(), 1);
+    }
+
+    // ---------- token in server.cfg ----------
+
+    #[test]
+    fn a_reload_with_a_broken_file_is_reported_as_an_error() {
+        let logs: Arc<Mutex<VecDeque<HmrLogLine>>> = Arc::new(Mutex::new(VecDeque::new()));
+        push_log_shared(&logs, "fxserver", "error", "Error parsing script @money/server/main.lua in resource money: @money/server/main.lua:3: unexpected symbol near '='".into());
+        push_log_shared(&logs, "scout-hmr", "hmr", "Reloading money in game".into());
+        // Only errors after the latest "Reloading" line count: the old one above is ignored.
+        assert_eq!(reload_error_since_request(&logs, "Reloaded money"), None);
+        push_log_shared(&logs, "fxserver", "error", "Error parsing script @money/server/main.lua in resource money: @money/server/main.lua:4: unexpected symbol near '='".into());
+        push_log_shared(&logs, "fxserver", "error", "Error parsing script @other/x.lua in resource other: @other/x.lua:1: boom".into());
+        assert_eq!(
+            reload_error_since_request(&logs, "Reloaded money").as_deref(),
+            Some("Reloaded money, but it has an error: server/main.lua:4: unexpected symbol near '='. Fix it and save again.")
+        );
+        assert_eq!(reload_error_since_request(&logs, "Reloaded other_script"), None);
+        assert_eq!(reload_error_since_request(&logs, "Live Reload connected"), None);
+    }
+
+    #[test]
+    fn refresh_permission_is_added_once_before_the_ensure_line() {
+        let dir = temp_dir("ace_cfg");
+        let cfg = dir.join("server.cfg");
+        fs::write(&cfg, "ensure chat\r\nensure scout-hmr\r\n").unwrap();
+        assert!(ensure_refresh_ace_in_server_cfg(&cfg).unwrap());
+        assert_eq!(
+            fs::read_to_string(&cfg).unwrap(),
+            "ensure chat\r\nadd_ace resource.scout-hmr command.refresh allow\r\nensure scout-hmr\r\n"
+        );
+        assert!(!ensure_refresh_ace_in_server_cfg(&cfg).unwrap());
+        // Written by hand with other spacing or a comment: still counts.
+        fs::write(&cfg, "add_ace  resource.scout-hmr command.refresh allow # live reload\nensure scout-hmr\n").unwrap();
+        assert!(!ensure_refresh_ace_in_server_cfg(&cfg).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_line_is_added_before_the_ensure_line_and_replaced_on_reinstall() {
+        let dir = temp_dir("token_cfg");
+        let cfg = dir.join("server.cfg");
+        fs::write(&cfg, "ensure chat\r\nensure scout-hmr\r\n").unwrap();
+
+        assert!(upsert_token_in_server_cfg(&cfg, "aaaa").unwrap());
+        assert_eq!(
+            fs::read_to_string(&cfg).unwrap(),
+            "ensure chat\r\nset scout_hmr_token \"aaaa\"\r\nensure scout-hmr\r\n"
+        );
+        // Same token again: nothing changes.
+        assert!(!upsert_token_in_server_cfg(&cfg, "aaaa").unwrap());
+        // New token: the old line is replaced, not duplicated.
+        assert!(upsert_token_in_server_cfg(&cfg, "bbbb").unwrap());
+        let body = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(body.matches("scout_hmr_token").count(), 1, "{body}");
+        assert!(body.contains("set scout_hmr_token \"bbbb\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_writes_files_ensure_line_and_token_idempotently() {
+        let dir = temp_dir("install");
+        let server = make_server(&dir);
+        let mgr = test_manager();
+        mgr.install_companion(&server).unwrap();
+        mgr.install_companion(&server).unwrap();
+
+        let comp = server.join("resources").join("[scout]").join("scout-hmr");
+        let server_lua = fs::read_to_string(comp.join("server").join("main.lua")).unwrap();
+        assert!(server_lua.contains("X-Scout-Token"));
+        assert!(server_lua.contains("scout-hmr:resourceRestarted"));
+        assert!(!server_lua.contains("hotPatch"));
+        let client_lua = fs::read_to_string(comp.join("client").join("main.lua")).unwrap();
+        assert!(!client_lua.contains("load(code"));
+        assert!(!client_lua.contains("TriggerEvent('vorp:SelectedCharacter'"));
+
+        let cfg = fs::read_to_string(server.join("server.cfg")).unwrap();
+        assert_eq!(cfg.matches("ensure scout-hmr").count(), 1, "{cfg}");
+        assert_eq!(cfg.matches(&format!("set scout_hmr_token \"{TEST_TOKEN}\"")).count(), 1, "{cfg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_token_is_created_once_and_reused() {
+        let dir = temp_dir("token_file");
+        let a = load_or_create_token(&dir);
+        let b = load_or_create_token(&dir);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(generate_token(), generate_token());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1039,6 +2215,19 @@ mod tests {
     // ---------- B: console reader ----------
 
     #[test]
+    fn server_console_lines_lose_their_colour_codes() {
+        let (text, level) = clean_fx_line("\u{1b}[38;5;73m[ citizen-server-impl] \u{1b}[0m\u{1b}[0m\u{1b}[93mCouldn't find resource hardcap.\u{1b}[0m");
+        assert_eq!(text, "[citizen-server-impl] Couldn't find resource hardcap.");
+        assert_eq!(level, Some("warn"));
+        let (text, level) = clean_fx_line("\u{1b}[38;5;83m[           resources] \u{1b}[0m\u{1b}[0mStarted resource chat");
+        assert_eq!(text, "[resources] Started resource chat");
+        assert_eq!(level, None, "38;5;83 is a channel colour, not a level");
+        let (_, level) = clean_fx_line("\u{1b}[91mSCRIPT ERROR: @x/server.lua:3: boom\u{1b}[0m");
+        assert_eq!(level, Some("error"));
+        assert_eq!(clean_fx_line("plain line").0, "plain line");
+    }
+
+    #[test]
     fn only_the_server_program_is_accepted_as_a_custom_path() {
         assert!(is_fxserver_program(Path::new("C:/server/FXServer.exe")));
         assert!(is_fxserver_program(Path::new("/opt/fx/fxserver")));
@@ -1073,10 +2262,11 @@ mod tests {
 
     #[test]
     fn repeated_reloads_of_one_resource_leave_one_pending_job() {
+        let now = now_epoch();
         let mut q = VecDeque::new();
-        assert_eq!(enqueue_job(&mut q, reload(1, "bcc-stables", &[])), (Enqueued::Added, 0));
+        assert_eq!(enqueue_job(&mut q, reload(1, "bcc-stables", &[]), now), Enqueued::Added);
         for id in 2..=30 {
-            assert_eq!(enqueue_job(&mut q, reload(id, "bcc-stables", &[])), (Enqueued::Replaced, 0));
+            assert_eq!(enqueue_job(&mut q, reload(id, "bcc-stables", &[]), now), Enqueued::Replaced);
         }
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].id, 30, "the newest job is the one kept");
@@ -1084,71 +2274,40 @@ mod tests {
 
     #[test]
     fn different_resources_keep_their_own_job_in_order() {
+        let now = now_epoch();
         let mut q = VecDeque::new();
-        enqueue_job(&mut q, reload(1, "a", &[]));
-        enqueue_job(&mut q, reload(2, "b", &[]));
-        enqueue_job(&mut q, reload(3, "a", &[]));
+        enqueue_job(&mut q, reload(1, "a", &[]), now);
+        enqueue_job(&mut q, reload(2, "b", &[]), now);
+        enqueue_job(&mut q, reload(3, "a", &[]), now);
         let order: Vec<(u64, &str)> = q.iter().map(|j| (j.id, j.resource.as_str())).collect();
         assert_eq!(order, vec![(2, "b"), (3, "a")]);
     }
 
     #[test]
-    fn a_full_reload_replaces_waiting_hot_patches() {
-        let mut q = VecDeque::new();
-        enqueue_job(&mut q, hot_patch(1, "a", "config.lua"));
-        enqueue_job(&mut q, hot_patch(2, "b", "config.lua"));
-        assert_eq!(enqueue_job(&mut q, reload(3, "a", &[])), (Enqueued::Replaced, 0));
-        let kinds: Vec<(u64, &str)> = q.iter().map(|j| (j.id, j.kind.as_str())).collect();
-        assert_eq!(kinds, vec![(2, "hot_patch"), (3, "reload_resource")]);
-    }
-
-    #[test]
-    fn a_hot_patch_does_not_displace_a_waiting_full_reload() {
-        let mut q = VecDeque::new();
-        enqueue_job(&mut q, reload(1, "a", &["dep"]));
-        assert_eq!(
-            enqueue_job(&mut q, hot_patch(2, "a", "config.lua")),
-            (Enqueued::CoveredByPendingReload, 0)
-        );
-        assert_eq!(q.len(), 1);
-        assert_eq!(q[0].id, 1);
-        assert_eq!(q[0].kind, "reload_resource");
-    }
-
-    #[test]
-    fn a_newer_hot_patch_replaces_the_older_one_for_the_same_file() {
-        let mut q = VecDeque::new();
-        enqueue_job(&mut q, hot_patch(1, "a", "config.lua"));
-        assert_eq!(enqueue_job(&mut q, hot_patch(2, "a", "config.lua")), (Enqueued::Replaced, 0));
-        assert_eq!(q.len(), 1);
-        assert_eq!(q[0].code.as_deref(), Some("-- code 2"));
-
-        // A different file of the same resource is different work and is kept.
-        assert_eq!(enqueue_job(&mut q, hot_patch(3, "a", "shared.lua")), (Enqueued::Added, 0));
-        assert_eq!(q.len(), 2);
-    }
-
-    #[test]
     fn a_replacing_reload_keeps_the_dependents_of_the_one_it_replaces() {
+        let now = now_epoch();
         let mut q = VecDeque::new();
-        enqueue_job(&mut q, reload(1, "core", &["shop", "stables"]));
-        enqueue_job(&mut q, reload(2, "core", &["stables", "bank"]));
+        enqueue_job(&mut q, reload(1, "core", &["shop", "stables"]), now);
+        enqueue_job(&mut q, reload(2, "core", &["stables", "bank"]), now);
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].dependents, vec!["stables", "bank", "shop"]);
     }
 
     #[test]
-    fn the_queue_is_capped_and_drops_the_oldest() {
+    fn the_queue_is_capped_and_refuses_new_work_when_full() {
+        let now = now_epoch();
         let mut q = VecDeque::new();
         let total = MAX_PENDING_JOBS as u64 + 5;
         let mut dropped = 0;
         for id in 1..=total {
-            dropped += enqueue_job(&mut q, reload(id, &format!("res{}", id), &[])).1;
+            if enqueue_job(&mut q, reload(id, &format!("res{}", id), &[]), now) == Enqueued::Dropped {
+                dropped += 1;
+            }
         }
         assert_eq!(dropped, 5);
         assert_eq!(q.len(), MAX_PENDING_JOBS);
-        assert_eq!(q.front().unwrap().id, 6, "the five oldest were dropped");
-        assert_eq!(q.back().unwrap().id, total);
+        assert_eq!(q.front().unwrap().id, 1, "jobs already waiting are kept");
+        assert_eq!(q.back().unwrap().id, MAX_PENDING_JOBS as u64);
     }
 
     #[test]
@@ -1157,24 +2316,13 @@ mod tests {
         let mut last_id = 0;
         for _ in 0..40 {
             let job = mgr.queue_reload("bcc-stables".into(), Vec::new());
-            // What the caller gets back is unchanged: a normal reload job with a fresh id.
             assert_eq!(job.kind, "reload_resource");
+            assert_eq!(job.outcome, ReloadOutcome::Queued);
             assert!(job.id > last_id);
             last_id = job.id;
         }
         assert_eq!(mgr.status().queued_jobs, 1);
         assert_eq!(queued(&mgr)[0].id, last_id);
-    }
-
-    #[test]
-    fn a_hot_patch_behind_a_waiting_reload_is_not_queued_twice() {
-        let mgr = test_manager();
-        mgr.queue_reload("bcc-stables".into(), Vec::new());
-        let patch = mgr.queue_hot_patch("bcc-stables".into(), "config.lua".into(), "Config = {}".into());
-        assert_eq!(patch.kind, "hot_patch", "the returned job is unchanged");
-        let pending = queued(&mgr);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].kind, "reload_resource");
     }
 
     #[test]
