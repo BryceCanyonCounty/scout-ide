@@ -9,7 +9,7 @@ const dir = mkdtempSync(join(tmpdir(), 'scout-templates-'));
 const env = {
   ...process.env,
   SCOUT_VERIFIER_DB: join(dir, 'scratch.db'),
-  REDLOOKUP_DATA: resolve('src-tauri/target/reference-v1'),
+  REDLOOKUP_DATA: resolve('.work/reference-v1'),
 };
 const exe = resolve(
   process.env.CARGO_TARGET_DIR || 'src-tauri/target',

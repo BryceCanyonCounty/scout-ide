@@ -209,7 +209,8 @@ fn download(dir: tempfile::TempDir) -> Result<Snapshot> {
 
 #[cfg(any(test, feature = "verifier"))]
 pub(crate) fn fixture_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("target/reference-v1")
+    // Rust build caches can restore only part of a snapshot under target/.
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../.work/reference-v1")
 }
 
 /// Keep the integration tests independent of the app profile and installer.
@@ -230,7 +231,7 @@ pub fn prepare_fixture() -> Result<()> {
         );
     }
     ensure!(data::is_complete(&dir) && data::version_of(&dir).is_some(),
-        "Test cache incomplete. Move src-tauri/target/reference-v1 aside and run npm run reference:prepare.");
+        "Test cache incomplete. Move .work/reference-v1 aside and run npm run reference:prepare.");
     Ok(())
 }
 
