@@ -792,6 +792,37 @@ test('Orchard study preserves calculated settings, repairs the menu and follows 
   await captureStep(page, 'event-reply')
 })
 
+test('Local AI shows the Microsoft prerequisite until a fresh check finds it', async ({ page }) => {
+  await open(page, 'bakery · client.lua')
+  await page.evaluate(() => {
+    const api = Reflect.get(window, '__TAURI_INTERNALS__')
+    const orig = api.invoke
+    api.invoke = async (cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'get_slm_status_cmd') return {
+        running: false, model_present: true, llama_server_present: true,
+        model_tier: 'Scout 1.0', needs_vc_runtime: !Reflect.get(window, 'vcInstalled'),
+      }
+      if (cmd === 'plugin:shell|open') {
+        Reflect.set(window, 'scoutDownload', args.path)
+        return
+      }
+      return orig(cmd, args)
+    }
+  })
+  await page.getByRole('button', { name: 'Settings', exact: true }).first().click()
+  await page.getByRole('navigation', { name: 'Settings pages' }).getByRole('button', { name: 'Models', exact: true }).click()
+  const refresh = page.getByRole('button', { name: 'Check Again', exact: true })
+  await refresh.click()
+  const download = page.getByRole('button', { name: 'Get Visual C++ from Microsoft' })
+  await expect(download).toBeVisible()
+  expect(await page.evaluate(() => Reflect.get(window, 'scoutDownload'))).toBeUndefined()
+  await download.click()
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, 'scoutDownload'))).toBe('https://aka.ms/vc14/vc_redist.x64.exe')
+  await page.evaluate(() => Reflect.set(window, 'vcInstalled', true))
+  await refresh.click()
+  await expect(download).toHaveCount(0)
+})
+
 test('Session models require an exact build match, report startup and reset without replacing the installation', async ({
   page,
 }) => {

@@ -669,6 +669,7 @@ export interface SlmStatus {
   model_tier: string;
   model_present: boolean;
   llama_server_present: boolean;
+  needs_vc_runtime?: boolean;
   rdr2_running: boolean;
   execution_mode: string;
 }

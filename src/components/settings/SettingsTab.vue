@@ -554,6 +554,14 @@ watch(
   { immediate: true }
 );
 
+async function getModelRuntime() {
+  try {
+    await backend.openExternal('https://aka.ms/vc14/vc_redist.x64.exe');
+  } catch (err) {
+    emit('toast', friendlyError(err));
+  }
+}
+
 async function toggleLocalScout() {
   if (localModelBusy.value) return;
   const stopping = Boolean(slmStatus.value?.running);
@@ -1002,6 +1010,16 @@ onMounted(() => {
               <span v-else class="pill">Not installed</span>
             </div>
 
+            <div v-if="slmStatus?.needs_vc_runtime && !slmStatus.running" class="setup-steps">
+              <p class="desc" role="status">
+                Local AI needs Microsoft Visual C++ v14 (x64). Download it from Microsoft, run
+                <code>vc_redist.x64.exe</code> and choose Install or Repair. Then select Check Again at the top of this page.
+                You can keep using Scout without AI.
+              </p>
+              <div>
+                <button type="button" class="btn-primary" @click="getModelRuntime">Get Visual C++ from Microsoft</button>
+              </div>
+            </div>
             <div v-if="slmInstall.running || slmInstall.error" class="setup-steps">
               <div v-if="slmInstall.running" class="install-progress" role="status">
                 <div class="install-line">

@@ -12,6 +12,8 @@ Use Windows 10 or 11 x64 with WebView2. When published, get the **0.2.0 beta** f
 
 The signed installers include Scout. You don't need Node, Rust or Visual Studio to use them. If you're upgrading from 0.1.0, download the beta installer manually. Check the publisher in Windows before continuing. If Windows reports an invalid signature, stop and report the download source.
 
+**Optional local AI** requires the [Microsoft Visual C++ v14 x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/). If Settings → Models reports missing runtime files, use **Get Visual C++ from Microsoft**. Run the downloaded installer, verify Microsoft Corporation as the publisher and choose Install or Repair. Restart Windows if prompted. Select **Check again** and start the model. You can keep the existing model download.
+
 ## Known limitations
 
 - The beta targets Windows x64. Clean Windows desktop coverage is still being expanded. macOS, Linux and native ARM64 installers are outside this beta.

@@ -20,6 +20,37 @@ use std::os::windows::process::CommandExt;
 
 pub const SLM_PORT: u16 = 47322;
 
+const VC_HELP: &str = "Local AI needs Microsoft Visual C++ v14 (x64). Open Settings → Models, install or repair the x64 Redistributable, then start Scout 1 again. Your model download is saved.";
+
+// Check the pinned x64 server's dependencies without executing or loading DLLs.
+fn missing_vc_files(dir: &std::path::Path, system: &std::path::Path) -> bool {
+    ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+        .iter()
+        .any(|name| !dir.join(name).is_file() && !system.join(name).is_file())
+}
+
+fn needs_vc_runtime(server: Option<&std::path::Path>) -> bool {
+    if !cfg!(target_os = "windows") { return false; }
+    let Some(windows) = std::env::var_os("SystemRoot") else { return false };
+    let pinned = install::bin_dir().join(install::RUNTIME_DIR);
+    let dir = server.and_then(|file| file.parent()).unwrap_or(&pinned);
+    missing_vc_files(dir, &PathBuf::from(windows).join("System32"))
+}
+
+#[test]
+fn windows_model_dependencies_can_be_local_or_system_wide() {
+    let root = tempfile::tempdir().unwrap();
+    let system = root.path().join("system");
+    std::fs::create_dir(&system).unwrap();
+    assert!(missing_vc_files(root.path(), &system));
+    for file in ["msvcp140.dll", "vcruntime140.dll"] {
+        std::fs::write(system.join(file), []).unwrap();
+    }
+    assert!(missing_vc_files(root.path(), &system));
+    std::fs::write(root.path().join("vcruntime140_1.dll"), []).unwrap();
+    assert!(!missing_vc_files(root.path(), &system));
+}
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -39,6 +70,8 @@ pub struct SlmStatus {
     pub model_tier: String, // "Scout 1.0" | "Scout 1.0 Lite" | "Scout Custom" | "Scout 1.0"
     pub model_present: bool,
     pub llama_server_present: bool,
+    #[serde(default)]
+    pub needs_vc_runtime: bool,
     pub rdr2_running: bool,
     pub execution_mode: String, // "gpu" | "cpu_rdr2_guard" | "standby"
 }
@@ -289,6 +322,7 @@ impl SlmManager {
         } else {
             "scout-1"
         };
+        let server = self.find_llama_server();
         SlmStatus {
             running: runtime.child.is_some() && !runtime.loading,
             loading: runtime.loading,
@@ -302,7 +336,8 @@ impl SlmManager {
             model_tier: tier,
             model_path: model.as_ref().map(|p| p.to_string_lossy().to_string()),
             model_present: model.is_some_and(|p| p.is_file()),
-            llama_server_present: self.find_llama_server().is_some(),
+            llama_server_present: server.is_some(),
+            needs_vc_runtime: needs_vc_runtime(server.as_deref()),
             rdr2_running: rdr2,
             // Report the settings that actually launched this process. Opening
             // the game later cannot change llama-server's offload flags.
@@ -347,6 +382,12 @@ impl SlmManager {
     }
 
     fn launch(&self, generation: u64, chosen: Option<&Selection>) -> Result<()> {
+        let bin = self.find_llama_server().context("The runtime for the built-in model is not installed yet. Open Settings, then Models, and press Install.")?;
+        if bin.parent() == Some(install::bin_dir().join(install::RUNTIME_DIR).as_path())
+            && needs_vc_runtime(Some(&bin))
+        {
+            bail!("{VC_HELP}");
+        }
         let verified = if let Some(choice) = chosen {
             choice.recheck(|done, total| self.advance(generation, done, total))?;
             choice.clone()
@@ -354,7 +395,6 @@ impl SlmManager {
             Self::library().for_launch(|done, total| self.advance(generation, done, total))?
         };
         let model = &verified.path;
-        let bin = self.find_llama_server().context("The runtime for the built-in model is not installed yet. Open Settings, then Models, and press Install.")?;
         let rdr2 = Self::detect_rdr2_or_redm_running();
         let ngl = if rdr2 { "0" } else { "99" };
         let alias =
@@ -452,7 +492,10 @@ impl SlmManager {
                 let mut runtime = self.runtime.lock().unwrap();
                 runtime.check_launch(generation)?;
                 let child = runtime.child.as_mut().context("Local model stopped.")?;
-                if child.try_wait()?.is_some() {
+                if let Some(status) = child.try_wait()? {
+                    if cfg!(windows) && matches!(status.code().map(|n| n as u32), Some(0xc0000135 | 0xc0000139)) {
+                        bail!("Windows could not load a library for the model. {VC_HELP} If that doesn't help, report Windows error {status}.");
+                    }
                     bail!("{}", Self::explain_failed_start());
                 }
             }
