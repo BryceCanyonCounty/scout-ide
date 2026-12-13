@@ -1,71 +1,95 @@
-name: Prepare Scout IDE Windows beta
+name: Scout Windows builds
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: windows-beta-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  candidate:
-    name: Sign a private Windows candidate
+  # Test the real GitHub subject shape without handing a token to Azure.
+  probe:
     if: >-
       github.event_name == 'workflow_dispatch' && github.event.repository.private &&
       github.repository == 'BryceCanyonCounty/scout-ide' &&
       github.ref == 'refs/heads/feat/scout-studio-v5' &&
       github.actor == 'AndrewR3K' && github.triggering_actor == 'AndrewR3K'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Check the GitHub identity template
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { strict as assert } from 'node:assert'
+          const env = process.env
+          const url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL)
+          url.searchParams.set('audience', 'api://AzureADTokenExchange')
+          const response = await fetch(url, { headers: { authorization: 'Bearer ' + env.ACTIONS_ID_TOKEN_REQUEST_TOKEN } })
+          assert(response.ok)
+          const { value } = await response.json()
+          const claims = JSON.parse(Buffer.from(value.split('.')[1], 'base64url'))
+          const expected = 'repo:BryceCanyonCounty@114133968/scout-ide@1489377641:repository_visibility:private:ref:' +
+            env.GITHUB_REF + ':workflow_ref:' + env.GITHUB_WORKFLOW_REF + ':event_name:workflow_dispatch'
+          assert.equal(claims.sub, expected)
+          console.log('Subject matches the template. Branch has no signing access.')
+          JS
+
+  quality:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  sign:
+    name: Sign verified main build
+    needs: quality
+    if: >-
+      github.repository == 'BryceCanyonCounty/scout-ide' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.event_name == 'push' && !github.event.deleted
     runs-on: windows-latest
     timeout-minutes: 70
     permissions:
       contents: read
       id-token: write
-    env: &signing-settings
+    env:
       SIGNING_ENDPOINT: ${{ vars.SIGNING_ENDPOINT }}
       SIGNING_ACCOUNT: ${{ vars.SIGNING_ACCOUNT }}
       SIGNING_PROFILE: ${{ vars.SIGNING_PROFILE }}
       SIGNING_PUBLISHER: ${{ vars.SIGNING_PUBLISHER }}
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - &node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
-      - &rust
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
 
-      - &tools
-        name: Prepare verified Windows signing tools
+      - name: Prepare verified Windows signing tools
         shell: pwsh
         run: |
           ./scripts/release/configure-signing.ps1 -Directory "$env:RUNNER_TEMP/scout-signing"
-      - &compile
-        name: Compile the application before signing in
+      - name: Compile the application before signing in
         shell: pwsh
         run: |
           npm ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm run tauri -- build --no-bundle --no-sign -- --locked --features custom-protocol
-      - &login
-        name: Sign in for Microsoft Artifact Signing
+      - name: Sign in for Microsoft Artifact Signing
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - &sign
-        name: Build signed Windows installers
+      - name: Build signed Windows installers
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -73,80 +97,52 @@ jobs:
         run: |
           if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Updater signing key is missing.' }
           npm run tauri -- bundle --config "$env:RUNNER_TEMP/scout-signing/sign.json" --bundles nsis,msi --features custom-protocol
-      - &verify
-        name: Verify Authenticode, timestamps, updater signatures and package contents
+      - name: Verify Authenticode, timestamps, updater signatures and package contents
         shell: pwsh
         run: |
           $app = ./scripts/release/check-publisher.ps1 -PassThru
           ./scripts/release/check-package.ps1 -SignedAppSize $app
           node scripts/release/prepare.mjs "$env:RUNNER_TEMP/scout-assets"
-      - name: Keep the verified installers private
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Encrypt and verify crash symbols
+        run: node scripts/release/symbols.mjs pack src-tauri/target/release/scout_ide.pdb scout-symbols.bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encrypted-symbols-${{ github.sha }}
+          path: scout-symbols.bin
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Scout-Windows-${{ github.sha }}
           path: ${{ runner.temp }}/scout-assets/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
 
-  source:
-    if: github.ref_type == 'tag'
-    name: Verify the release tag
+  draft:
+    name: Promote the signed main build to a draft
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted &&
+      github.repository == 'BryceCanyonCounty/scout-ide' && github.event.repository.visibility == 'public' &&
+      github.actor == 'AndrewR3K' && github.triggering_actor == 'AndrewR3K'
     runs-on: windows-latest
+    timeout-minutes: 135
+    permissions:
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - shell: pwsh
-        run: |
-          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          if ($env:GITHUB_REPOSITORY -cne 'BryceCanyonCounty/scout-ide' -or
-              $env:GITHUB_REF -cne "refs/tags/v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') {
-            throw 'Select the version tag in the Scout IDE repository.'
-          }
-          git merge-base --is-ancestor HEAD origin/main
-          if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to a commit merged into main.' }
-          if (!(Test-Path -LiteralPath "docs/releases/$version.md")) { throw 'Missing release notes.' }
-
-  quality:
-    needs: source
-    uses: ./.github/workflows/ci.yml
-
-  draft:
-    name: Sign and create a private draft
-    needs: quality
-    runs-on: windows-latest
-    timeout-minutes: 70
-    environment: windows-beta
-    permissions:
-      contents: write
-      id-token: write
-    env: *signing-settings
-    steps:
-      - *checkout
-      - *node
-      - *rust
-      - *tools
-      - *compile
-      - *login
-      - *sign
-      - *verify
-      - name: Encrypt and verify private crash symbols
-        env:
-          SCOUT_SYMBOLS_KEY: ${{ secrets.SCOUT_SYMBOLS_KEY }}
-        run: node scripts/release/symbols.mjs pack src-tauri/target/release/scout_ide.pdb scout-symbols.bin
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          name: encrypted-symbols-${{ github.ref_name }}
-          path: scout-symbols.bin
-          if-no-files-found: error
-          retention-days: 14
-      - name: Open a draft prerelease for review
+          node-version: 22
+      - name: Require the signed build for this exact main commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNING_PUBLISHER: ${{ vars.SIGNING_PUBLISHER }}
         shell: pwsh
         run: |
-          $v = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          $assets = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/scout-assets" -File)
-          if ($assets.Count -ne 7) { throw 'Unexpected release assets.' }
-          gh release create "v$v" --repo "$env:GITHUB_REPOSITORY" --verify-tag --draft --prerelease --title "Scout IDE $v beta" --notes-file "docs/releases/$v.md" $assets.FullName
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE) { throw 'Tag must target a main commit.' }
+          ./scripts/release/promote.ps1

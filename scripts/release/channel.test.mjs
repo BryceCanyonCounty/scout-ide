@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { checkAssets } from './check-assets.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
@@ -53,4 +57,34 @@ test('sealed symbols round-trip with the original key and reject modified archiv
   assert.throws(() => unpack(archive, randomBytes(32)))
   archive[archive.length - 1] ^= 1
   assert.throws(() => unpack(archive, key))
+})
+
+
+test('tag promotion accepts only the checked signed archive and matching release notes', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'scout-archive-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { files, key, feed } = signed()
+  const put = (name, data) => writeFileSync(join(dir, name), data)
+  const sums = []
+  function add(name, data) {
+    put(name, data)
+    sums.push(createHash('sha256').update(data).digest('hex') + '  ' + name + '\n')
+  }
+  for (const [format, name] of Object.entries(assets(version))) {
+    add(name, files[format].data)
+    put(name + '.sig', files[format].signature)
+  }
+  add('river-bakery-' + version + '.zip', 'example')
+  put('latest.json', JSON.stringify(feed))
+  put('SHA256SUMS.txt', sums.join(''))
+  const check = () => checkAssets(dir, 'Test release', key)
+  check()
+  assert.throws(() => checkAssets(dir, 'Different notes', key))
+  put('SHA256SUMS.txt', '')
+  assert.throws(check)
+  put('SHA256SUMS.txt', sums.join(''))
+  put(assets(version).nsis, 'forged')
+  assert.throws(check, /signature mismatch/)
+  put('debug.pdb', 'no')
+  assert.throws(check, /inventory/)
 })

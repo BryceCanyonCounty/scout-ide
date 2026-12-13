@@ -3,11 +3,9 @@ name: Checks
 on:
   workflow_call:
   pull_request:
-  push:
-    branches: [main]
 
 concurrency:
-  group: checks-${{ github.ref }}
+  group: checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -21,6 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Setup Node.js
@@ -33,6 +32,24 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+
+      - name: Verify changes to the beta update channel
+        shell: pwsh
+        run: |
+          $changed = git diff --name-only HEAD^ HEAD -- channels/beta.json
+          if ($LASTEXITCODE) { throw 'Cannot compare update channel.' }
+          if ($changed -and (Test-Path channels/beta.json)) {
+            node scripts/release/verify.mjs --candidate
+            if ($LASTEXITCODE) { throw 'Invalid channel update.' }
+            if ($env:GITHUB_EVENT_NAME -eq 'push') {
+              foreach ($attempt in 1..12) {
+                node scripts/release/verify.mjs
+                if (!$LASTEXITCODE) { break }
+                Start-Sleep -Seconds 30
+              }
+              if ($LASTEXITCODE) { throw 'Public channel verification failed.' }
+            }
+          }
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

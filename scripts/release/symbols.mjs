@@ -1,5 +1,5 @@
 // Keep private debug information out of public releases and plaintext CI artifacts.
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, publicEncrypt, randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { pathToFileURL } from 'node:url'
@@ -23,11 +23,20 @@ export function unpack(data, key) {
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [, , operation, input, output] = process.argv
-  const key = Buffer.from(process.env.SCOUT_SYMBOLS_KEY || '', 'base64')
+  const key = operation === 'pack' ? randomBytes(32) : Buffer.from(process.env.SCOUT_SYMBOLS_KEY || '', 'base64')
   assert(key.length === 32 && ['pack', 'unpack'].includes(operation) && input && output,
-    'Set SCOUT_SYMBOLS_KEY to a base64-encoded 32-byte key, then pass pack|unpack, input and output.')
+    'Use pack with input and output paths or recover via restore-symbols.ps1.')
   const data = readFileSync(input)
-  const result = operation === 'pack' ? pack(data, key) : unpack(data, key)
-  if (operation === 'pack') assert(unpack(result, key).equals(data), 'Symbol backup did not round-trip')
+  let result
+  if (operation === 'pack') {
+    const sealed = pack(data, key)
+    assert(unpack(sealed, key).equals(data), 'Symbol backup did not round-trip')
+    const publicKey = readFileSync(new URL('./symbols-public.txt', import.meta.url))
+    const wrapped = publicEncrypt({ key: publicKey, oaepHash: 'sha256' }, key)
+    assert.equal(wrapped.length, 384)
+    result = Buffer.concat([Buffer.from('SCOUT-RSA-1\n'), wrapped, sealed])
+  } else {
+    result = unpack(data.subarray(12 + 384), key)
+  }
   writeFileSync(output, result, { flag: 'wx', mode: 0o600 })
 }

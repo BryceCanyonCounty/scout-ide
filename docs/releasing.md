@@ -1,28 +1,37 @@
 # Release Scout for Windows
 
-## Before the first signed beta
+## Activate protected builds
 
-1. Complete [Microsoft Artifact Signing setup](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart) and create a public trust certificate profile. Grant the signing identity the Certificate Profile Signer role on this profile. Read `sub_claim_prefix` from `gh api repos/BryceCanyonCounty/scout-ide/actions/oidc/customization/sub`. Use that exact prefix (including immutable IDs) followed by `:environment:windows-beta` for release federation only after protecting the environment. Restrict the GitHub environment to approved release tags and require review.
-2. Set environment variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `SIGNING_ENDPOINT`, `SIGNING_ACCOUNT`, `SIGNING_PROFILE` and `SIGNING_PUBLISHER`. Use the certificate's publisher name. See [signing integrations](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations).
-3. Back up `TAURI_SIGNING_PRIVATE_KEY` and its optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` securely. Keep the matching public key in `src-tauri/tauri.conf.json`. This signature lets Scout authenticate updates independently of Windows publisher trust. Set a separate `SCOUT_SYMBOLS_KEY` secret with 32 random bytes encoded as base64. Never put secrets in a PR or terminal transcript.
-4. Rehearse locally with `npm ci`, `npm run build`, `npm run tauri -- build --no-sign --bundles nsis,msi -- --locked --features custom-protocol` and `./scripts/release/check-package.ps1`. Keep unsigned builds private.
+The [Windows workflow](../.github/workflows/release.yml) runs checks for each main push. PRs use the same checks without signing. After the repository is public, activate [the main and tag rulesets](repository-settings.md) before accepting pushes. A push made before protection needs a new protected push. Changing visibility or importing a ruleset alone does not trigger a build.
 
-## Private signed candidate
+The signing job requires successful checks and GitHub's protected-ref flag. The flag can indicate any applicable rule. Verify the complete ruleset, including PRs, up-to-date checks, no bypass and blocked force pushes. Treat edits to workflows, scripts and dependencies as changes to signing authority.
 
-While the repository is private, AndrewR3K can run `release.yml` manually on `feat/scout-studio-v5`. Check the selected SHA against the reviewed PR first. Set the signing variables at repository scope. Use an Azure managed identity dedicated to Scout with only the Artifact Signing Certificate Profile Signer role on this certificate profile. Give it a temporary federated credential for the repository's immutable prefix followed by `:ref:refs/heads/feat/scout-studio-v5`, issuer `https://token.actions.githubusercontent.com` and audience `api://AzureADTokenExchange`. Any workflow with OIDC permission on that branch can request this identity while the credential exists. Remove the branch credential after the run.
+Azure trusts the following exact GitHub OIDC subject, with issuer `https://token.actions.githubusercontent.com` and audience `api://AzureADTokenExchange`. The ordered custom claim keys are `repo`, `repository_visibility`, `ref`, `workflow_ref` and `event_name`.
 
-The branch job only uploads a three-day Actions artifact containing the installers, updater signatures, checksums and sample. It cannot write releases. Check the corresponding PR checks independently. Run `./scripts/release/check-publisher.ps1 -ReleaseDir <downloaded-folder>` in PowerShell 7.4+ with `SIGNING_PUBLISHER` set and 7-Zip available. The verifier reads the actual packaged EXEs since Tauri restores its unsigned build output between formats. Keep this test build private and remove the artifact before changing repository visibility.
+```text
+repo:BryceCanyonCounty@114133968/scout-ide@1489377641:repository_visibility:public:ref:refs/heads/main:workflow_ref:BryceCanyonCounty/scout-ide/.github/workflows/release.yml@refs/heads/main:event_name:push
+```
 
-## Release gates
+GitHub enforces branch protection. Azure cannot check that flag in this subject. If protection must be disabled, remove the managed identity's main federated credential first. Recheck federation after repository renames, transfers or workflow moves. The private feature branch dispatch only checks the subject format and has no signing grant.
 
-1. Run `npm run version:check` after `npm run version:set 0.2.0`. Review the [notes](releases/0.2.0.md), licenses, reference service permissions, branding, historical data and repository visibility with the owner before public access.
-2. After approval and green checks, merge the version change. Only tag the approved main commit. The [release workflow](../.github/workflows/release.yml) reruns CI and builds a draft prerelease for `v0.2.0`. Inspect both installers, both updater signatures, checksums, the editable bakery ZIP and `latest.json`. Save the encrypted symbols artifact privately before it expires in 14 days.
-3. On clean Windows 10 and 11 x64 VMs, check the publisher on the installer and installed app, launch, open the bakery and export it. Check offline launch, uninstall and reinstall. Repeat with a previous installation and a backed-up workspace, using the same installer format. Confirm settings and files survive. Exercise the signed update from an older test build before announcing it. Keep the draft private if any gate fails.
-4. With separate owner approval for visibility and publication, publish the prerelease in the same repo. Run `npm run release:verify -- --published` without credentials. Copy the verified `latest.json` unchanged to `channels/beta.json` in a separate PR and run `npm run release:verify -- --candidate`. After merge run `npm run release:verify` against the live channel. GitHub's [latest release endpoint](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) skips prereleases. Existing 0.1.0 users should install the beta manually.
-5. If an update fails, pause distribution and restore the previous verified manifest or remove the first feed. This stops new offers. Ship a higher fixed version for users already upgraded. Retain backups for manual recovery.
+Use a dedicated managed identity with the [Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart) Certificate Profile Signer role scoped to the public trust profile. Repository variables are `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `SIGNING_ENDPOINT`, `SIGNING_ACCOUNT`, `SIGNING_PROFILE` and `SIGNING_PUBLISHER`. Keep a secure backup of the matching updater secret `TAURI_SIGNING_PRIVATE_KEY` and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
-For merge rules and public launch settings, see [GitHub repository settings](repository-settings.md).
+## From a main build to an update
+
+1. Run `npm run version:check` after `npm run version:set 0.2.0`. Review [notes](releases/0.2.0.md), licenses, reference permissions, branding, history and existing artifacts before public access. Expire or remove private candidates before making the repository public.
+2. Each eligible main build archives signed installers, updater signatures, checksums, sample and manifest for 14 days. Anyone with repo read access can download these artifacts. Save the separate encrypted symbol archive before expiry. No update is announced at this stage.
+3. After approval, AndrewR3K pushes a matching version tag on the reviewed main tip. The tag job waits for that exact main run, checks the signatures and archive again and creates a draft prerelease. It cannot sign. If artifacts have expired, rerun the matching protected main build while GitHub permits it and retry the tag job. Never move a release tag.
+4. On clean Windows 10 and 11 x64 VMs check install, publisher, launch, bakery export, offline launch, uninstall, reinstall and upgrade from a previous build. Confirm workspace and settings survive. Test signed updates before announcement.
+5. From a clean checkout of that commit, use PowerShell 7.4+, Node 22, GitHub CLI as AndrewR3K and 7-Zip. Run `./scripts/release/approve.ps1 -Tag v0.2.0 -WhatIf` to verify the draft locally. Supply `-SevenZip` with the executable path if needed. **Removing `-WhatIf` publishes the prerelease** and opens a separate channel PR after anonymous verification. If propagation is slow, retry with the same tag. Keep main at the release commit until this step finishes.
+6. Review and merge that PR to distribute the update. CI checks the candidate and the public feed after merge. Existing 0.1.0 users should install the beta manually. To pause distribution remove `channels/beta.json` via PR. Release a higher fixed version for upgraded users.
 
 ## Reading a crash record
 
-When Scout IDE panics it writes the message, the file and line, and a backtrace to `%LOCALAPPDATA%\scout-ide\logs\scout-ide.log`. Installed copies have no symbol file, so each frame is listed as a module and an offset into it, such as `scout-ide.exe+0x1a2b3c`. On a trusted machine with the matching symbols key, run `node scripts/release/symbols.mjs unpack scout-symbols.bin scout_ide.pdb` and then `.\scripts\read-crash.ps1 -Pdb .\scout_ide.pdb -Log .\scout-ide.log`. It prints the function, file and line of each frame of the last crash record in the log, using `dbghelp.dll` from Windows. The first few frames are the crash handler itself; the frame after `core::panicking` is where the panic happened.
+Save a password-protected backup of the Windows current-user Personal certificate named **Scout IDE crash symbol recovery** including the private key before moving machines. The repository contains only its public encryption key. Each build uses a fresh AES-256-GCM key wrapped with RSA-OAEP-SHA256. Use the matching commit and certificate to recover symbols locally.
+
+```powershell
+./scripts/release/restore-symbols.ps1 -Archive scout-symbols.bin -Destination scout_ide.pdb
+./scripts/read-crash.ps1 -Pdb ./scout_ide.pdb -Log ./scout-ide.log
+```
+
+Panic logs are under `%LOCALAPPDATA%\scout-ide\logs`. Keep plaintext symbols, logs and recovery material out of Git.
