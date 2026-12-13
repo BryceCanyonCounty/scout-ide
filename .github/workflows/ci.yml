@@ -105,6 +105,8 @@ jobs:
 
       - name: Exercise per-user setup, upgrade and uninstall in the disposable runner
         shell: pwsh
+        env:
+          SCOUT_RUNNER_KIND: ${{ runner.environment }}
         run: ./scripts/release/test-install.ps1
 
       - name: Check matching and scoring across evaluation runs

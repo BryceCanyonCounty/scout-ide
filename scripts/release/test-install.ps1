@@ -1,7 +1,7 @@
 # Build both installer versions from today's debug binary. This tests installer
 # behavior only. The signed upgrade from a real previous build needs a clean VM.
 $ErrorActionPreference = 'Stop'
-if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+if ($env:SCOUT_RUNNER_KIND -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
     throw 'Only run on a disposable GitHub-hosted Windows runner.'
 }
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Scout IDE'
