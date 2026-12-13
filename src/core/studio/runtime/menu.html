@@ -94,9 +94,10 @@ let items=[], busy=false, pending=null, noticeTimer, previous, activeChoice, epo
 const money=value=>new Intl.NumberFormat(style.lang,{style:'currency',currency:'USD',maximumFractionDigits:2}).format(value)
 const show=text=>{statusLine.textContent=text}
 const controls=()=>Array.from(panel.querySelectorAll('button:not(:disabled)'))
+let previewPort
 async function post(name,body){
   if(typeof GetParentResourceName!=='function'){
-    parent.postMessage({type:'scout-menu',name,body},'*')
+    previewPort?.postMessage({type:'scout-menu',name,body})
     return {pending:true}
   }
   const controller=new AbortController()
@@ -178,7 +179,13 @@ $('close').onclick=()=>{
     $('close').focus()
   })
 }
-window.addEventListener('message',({data:m})=>{
+window.addEventListener('message',event=>{
+  if(typeof GetParentResourceName==='function'||!event.source)return receive(event)
+  if(event.source!==parent||event.data!=='scout-connect'||previewPort||!event.ports[0])return
+  previewPort=event.ports[0]
+  previewPort.onmessage=receive
+})
+function receive({data:m}){
   if(!m||typeof m!=='object')return
   if(m.action==='open'){
     epoch++
@@ -224,7 +231,7 @@ window.addEventListener('message',({data:m})=>{
     clearTimeout(noticeTimer)
     noticeTimer=setTimeout(()=>{$('notice').hidden=true},4000)
   }
-})
+}
 function move(delta){
   const buttons=controls()
   buttons[(buttons.indexOf(document.activeElement)+delta+buttons.length)%buttons.length]?.focus()

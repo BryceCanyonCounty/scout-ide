@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { findLinkedFiles } from './linkedFiles';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   RefreshCw,
@@ -218,30 +219,6 @@ const compiledDesignHtml = computed(() =>
 
 // True when the preview shows the HTML file from the editor rather than the design.
 const showingOwnFile = computed(() => !designDirty.value && Boolean(props.htmlContent?.trim()));
-
-/**
- * Files the page links to: relative paths such as `style.css`, absolute paths such as `/app.js`,
- * and game-only addresses (`nui://...`, `https://cfx-nui-<resource>/...`). Web addresses are left out.
- */
-function findLinkedFiles(html: string): string[] {
-  const found = new Set<string>();
-  const tagRe =
-    /<(?:script|img|link|source|video|audio|iframe|embed)\b[^>]*?\s(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
-  // Look at the page's own tags only: not comments, and not HTML that a script builds as text.
-  const markup = html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/(<script\b[^>]*>)[\s\S]*?<\/script>/gi, '$1');
-  let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(markup)) !== null) {
-    const url = (m[1] ?? m[2] ?? m[3] ?? '').trim();
-    if (!url || url.startsWith('#')) continue;
-    if (/['"+${}<>\s]/.test(url)) continue;
-    if (/^(?:data|blob|about|javascript|mailto):/i.test(url)) continue;
-    if (/^(?:https?:)?\/\//i.test(url) && !/^(?:https?:)?\/\/cfx-nui-/i.test(url)) continue;
-    found.add(url);
-  }
-  return Array.from(found);
-}
 
 const isGameOnlyAddress = (url: string) => /^(?:nui:|(?:https?:)?\/\/cfx-nui-)/i.test(url);
 

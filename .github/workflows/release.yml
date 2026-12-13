@@ -67,7 +67,7 @@ jobs:
       contents: read
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
-      transfer: ${{ steps.seal.outputs.transfer }}
+      wrapped: ${{ steps.seal.outputs.wrapped }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,6 +91,8 @@ jobs:
         run: npm run tauri -- build --no-bundle --no-sign -- --locked --features custom-protocol
       - name: Seal executable and encrypt crash symbols
         id: seal
+        env:
+          TRANSFER_PUBLIC_KEY: ${{ vars.TRANSFER_PUBLIC_KEY }}
         shell: pwsh
         run: |
           node scripts/release/transfer.mjs seal
@@ -146,7 +148,7 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/release/configure-signing.ps1 -Directory "$env:RUNNER_TEMP/scout-signing"
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - name: Require a specific build artifact
         if: needs.compile.outputs.artifact == ''
         run: throw 'The compiler did not return an artifact ID.'
@@ -159,7 +161,8 @@ jobs:
           digest-mismatch: error
       - name: Authenticate the executable before signing
         env:
-          TRANSFER_KEY: ${{ needs.compile.outputs.transfer }}
+          WRAPPED_KEY: ${{ needs.compile.outputs.wrapped }}
+          TRANSFER_PRIVATE_KEY: ${{ secrets.TRANSFER_PRIVATE_KEY }}
         run: node scripts/release/transfer.mjs open
       - name: Sign in for Microsoft Artifact Signing
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0

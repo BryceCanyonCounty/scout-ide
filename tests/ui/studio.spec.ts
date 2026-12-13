@@ -138,6 +138,26 @@ test('A rapid language switch replaces the preview and keeps the latest sample r
   await expect(frame.getByRole('button', { name: /Buy Bread/ })).toBeVisible()
 })
 
+test('Studio ignores window messages outside the sandboxed menu channel', async ({ page }) => {
+  await practice(page)
+  await page.getByRole('button', { name: 'Menu', exact: true }).click()
+  const menu = page.locator('iframe[title="Generated player menu"]')
+  const bread = menu.contentFrame().getByRole('button', { name: /Buy Bread/ })
+  await expect(bread).toBeVisible()
+  await bread.evaluate(() => new Promise<void>(resolve => {
+    function ack(event: MessageEvent) {
+      if (event.source === window && event.data === 'checked') {
+        window.removeEventListener('message', ack)
+        resolve()
+      }
+    }
+    window.addEventListener('message', ack)
+    window.postMessage({ action: 'close' }, '*')
+    window.postMessage('checked', '*')
+  }))
+  await expect(bread).toBeVisible()
+})
+
 test('Feature switching preserves the selected product and what the player is shown', async ({ page }) => {
   await practice(page)
   await page
