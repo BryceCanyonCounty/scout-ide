@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Orchard quote</title>
+<dialog aria-label="Orchard">
+  <button id="buy">Check the bread price</button>
+  <button id="close">Close</button>
+  <p role="status"></p>
+</dialog>
+<script>
+const menu = document.querySelector('dialog')
+const reply = document.querySelector('[role=status]')
+const send = (name, data) => fetch('https://' + GetParentResourceName() + '/' + name, {
+  method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data)
+})
+document.querySelector('#buy').onclick = () => {
+  reply.textContent = 'Waiting for the server…'
+  send('buy', {item: 'bread'})
+}
+document.querySelector('#close').onclick = () => menu.close()
+menu.onclose = () => send('close', {})
+window.addEventListener('message', e => {
+  if (e.data.show && !menu.open) menu.showModal()
+  if (e.data.item === 'bread') reply.textContent = 'Bread costs $' + e.data.price
+})
+</script>
+</html>

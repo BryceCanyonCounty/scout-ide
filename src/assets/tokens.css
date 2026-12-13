@@ -1,0 +1,600 @@
+/* Scout IDE (by BCC Scripts · RedLookup Family) — Frontier Design System */
+
+:root {
+  --slab: 'Alfa Slab One', Georgia, serif;
+  --fell: 'IM Fell English', Georgia, serif;
+  --sans: 'Inter Variable', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --mono: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  --row-pad: 8px;
+
+  /* Semantic aliases (so every component resolves to the same theme tokens) */
+  --accent: var(--acc);
+  --acc-color: var(--acc);
+  --bg-0: var(--code);
+  --bg-1: var(--bar);
+  --bg-2: var(--subtle);
+  --bg-3: var(--chip);
+  --text-1: var(--text);
+  --text-2: var(--text2);
+  --text-3: var(--muted);
+  --border: var(--line);
+  --border-strong: var(--line2);
+  --elev: var(--surface);
+  --gold: #d4a24c;
+  --font-mono: var(--mono);
+  --font-sans: var(--sans);
+}
+
+/* Dark Theme (Default Saloon Dark — exact RedLookup hexes) */
+:root[data-theme='dark'] {
+  --bg: #121110;
+  --bar: #161513;
+  --surface: #1b1a18;
+  --subtle: #1f1d1b;
+  --chip: #26231f;
+  --code: #0e0d0c;
+  --line: #2a2825;
+  --line2: #3a3631;
+
+  --text: #ede8e1;
+  --text2: #d6d0c6;
+  --text3: #b8b2a8;
+  --muted: #a39e95;
+  --faint: #958f86;
+  --accent-ink: color-mix(in srgb, var(--acc) 84%, #fff);
+
+  --ok: #9fd8ae;
+  --ok-bg: #1d2a20;
+  --ok-line: #3f6b4a;
+
+  --warn: #f0bc68;
+  --warn-bg: #2c2416;
+  --warn-line: #6b5228;
+
+  --err: #f08a8a;
+  --err-bg: #2d1818;
+  --err-line: #703434;
+
+  --info: #8ec1f2;
+  --info-bg: #172330;
+  --info-line: #2e4f73;
+
+  --shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  --shadow-sm: 0 6px 20px rgba(0, 0, 0, 0.36);
+  --hairline: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+}
+
+/* Light Theme (Warm Frontier Parchment — exact RedLookup hexes) */
+:root[data-theme='light'] {
+  --bg: #fbf8f3;
+  --bar: #f3eee6;
+  --surface: #ffffff;
+  --subtle: #f3eee7;
+  --chip: #eee8df;
+  --code: #f6f2ec;
+  --line: #e6e0d6;
+  --line2: #d6cfc4;
+
+  --text: #1e1b17;
+  --text2: #3a352f;
+  --text3: #57514a;
+  --muted: #5e584f;
+  --faint: #686157;
+  --accent-ink: color-mix(in srgb, var(--acc) 54%, #120f0d);
+
+  --ok: #1f6b36;
+  --ok-bg: #e6f4ea;
+  --ok-line: #9ccba8;
+
+  --warn: #8a5600;
+  --warn-bg: #fdf3dc;
+  --warn-line: #e2c07a;
+
+  --err: #b83a37;
+  --err-bg: #fceaea;
+  --err-line: #e5a3a1;
+
+  --info: #1f5a96;
+  --info-bg: #eaf3fc;
+  --info-line: #a4c8ec;
+
+  --shadow: 0 24px 60px rgba(60, 40, 20, 0.18);
+  --shadow-sm: 0 6px 18px rgba(60, 40, 20, 0.10);
+  --hairline: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+/* 5 RedLookup Accent Swatches */
+:root[data-accent='saloon'] {
+  --acc: #e76b6b;
+  --acc-soft: rgba(231, 107, 107, 0.14);
+  --acc-border: rgba(231, 107, 107, 0.42);
+  --on-acc: #1a0f0f;
+}
+:root[data-accent='gold'] {
+  --acc: #e0a44a;
+  --acc-soft: rgba(224, 164, 74, 0.15);
+  --acc-border: rgba(224, 164, 74, 0.42);
+  --on-acc: #1c1408;
+}
+:root[data-accent='sage'] {
+  --acc: #6fb98a;
+  --acc-soft: rgba(111, 185, 138, 0.15);
+  --acc-border: rgba(111, 185, 138, 0.42);
+  --on-acc: #0b1c12;
+}
+:root[data-accent='sky'] {
+  --acc: #6fa8e8;
+  --acc-soft: rgba(111, 168, 232, 0.15);
+  --acc-border: rgba(111, 168, 232, 0.42);
+  --on-acc: #0b1624;
+}
+:root[data-accent='dusk'] {
+  --acc: #b48ce8;
+  --acc-soft: rgba(180, 140, 232, 0.15);
+  --acc-border: rgba(180, 140, 232, 0.42);
+  --on-acc: #181026;
+}
+
+/* Light backgrounds need darker versions of each swatch for text and fills.
+   Keep the original hues for selected-row tints and map pins. */
+:root[data-theme='light'][data-accent] { --on-acc: #fff; --accent-ink: var(--acc); }
+:root[data-theme='light'][data-accent='saloon'] { --acc: #953731; }
+:root[data-theme='light'][data-accent='gold'] { --acc: #7c4c09; }
+:root[data-theme='light'][data-accent='sage'] { --acc: #256247; }
+:root[data-theme='light'][data-accent='sky'] { --acc: #285789; }
+:root[data-theme='light'][data-accent='dusk'] { --acc: #664099; }
+
+:root[data-density='compact'] {
+  --row-pad: 4px;
+}
+
+/* Animations: Off. Nothing moves: every animation and transition ends at once, looping ones
+   (spinners, pulses, shimmer) run a single time and stop, and scrolling jumps instead of gliding.
+   Keep this in step with the prefers-reduced-motion block at the end of this file. */
+:root[data-motion='off'] *,
+:root[data-motion='off'] *::before,
+:root[data-motion='off'] *::after {
+  animation-duration: 0.001ms !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--line2);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--faint);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.resize-handle-x {
+  width: 4px;
+  cursor: col-resize;
+  background: transparent;
+  transition: background 120ms var(--ease);
+  z-index: 10;
+}
+.resize-handle-x:hover,
+.resize-handle-x.dragging {
+  background: var(--acc);
+}
+.resize-handle-y {
+  height: 4px;
+  cursor: row-resize;
+  background: transparent;
+  transition: background 120ms var(--ease);
+  z-index: 10;
+}
+.resize-handle-y:hover,
+.resize-handle-y.dragging {
+  background: var(--acc);
+}
+
+.kbd {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--chip);
+  border: 1px solid var(--line2);
+  color: var(--muted);
+}
+
+/* Execution context badges */
+.ctx-badge {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+.ctx-server { background: rgba(231, 107, 107, 0.16); color: #f08a8a; border: 1px solid rgba(231, 107, 107, 0.35); }
+.ctx-client { background: rgba(111, 168, 232, 0.16); color: #8ec1f2; border: 1px solid rgba(111, 168, 232, 0.35); }
+.ctx-shared { background: rgba(111, 185, 138, 0.16); color: #9fd8ae; border: 1px solid rgba(111, 185, 138, 0.35); }
+.ctx-manifest { background: rgba(224, 164, 74, 0.16); color: #f0bc68; border: 1px solid rgba(224, 164, 74, 0.38); }
+.ctx-nui { background: rgba(180, 140, 232, 0.16); color: #caa8f5; border: 1px solid rgba(180, 140, 232, 0.35); }
+.ctx-stream { background: rgba(163, 158, 149, 0.14); color: var(--muted); border: 1px solid var(--line2); }
+.ctx-config { background: rgba(224, 164, 74, 0.12); color: #d9a75b; border: 1px solid rgba(224, 164, 74, 0.28); }
+.ctx-sql { background: rgba(111, 185, 138, 0.12); color: #7ec999; border: 1px solid rgba(111, 185, 138, 0.3); }
+
+/* CodeMirror 6 Scout inline RedM widgets */
+.cm-scout-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 0px 6px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  vertical-align: middle;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 140ms var(--spring), background 140ms var(--ease);
+}
+.cm-scout-pill:hover {
+  transform: translateY(-1px);
+}
+:root[data-motion='calm'] .cm-scout-pill:hover {
+  transform: none;
+}
+.cm-scout-pill--native {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border: 1px solid var(--ok-line);
+}
+.cm-scout-pill--control {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid var(--warn-line);
+}
+.cm-scout-pill--asset {
+  background: var(--info-bg);
+  color: var(--info);
+  border: 1px solid var(--info-line);
+}
+.cm-scout-pill--unknown {
+  background: var(--err-bg);
+  color: var(--err);
+  border: 1px solid var(--err-line);
+}
+
+/* Apple/Zed-style RedLookup Live Hover Card */
+.cm-tooltip-hover {
+  border-radius: 12px !important;
+  overflow: hidden;
+  box-shadow: var(--shadow) !important;
+  border: 1px solid var(--line2) !important;
+  background: var(--surface) !important;
+}
+.cm-redm-hover {
+  width: 310px;
+  max-width: 360px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: var(--sans);
+  color: var(--text);
+  box-shadow: var(--hairline);
+}
+.rh-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.rh-kind {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.rh-native { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-line); }
+.rh-control { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-line); }
+.rh-ped, .rh-blip, .rh-vehicle, .rh-object { background: var(--info-bg); color: var(--info); border: 1px solid var(--info-line); }
+.rh-err { background: var(--err-bg); color: var(--err); border: 1px solid var(--err-line); }
+.rh-meta {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--chip);
+}
+.rh-key {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--warn);
+  margin-left: auto;
+}
+.rh-title {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+.rh-hash-row {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--acc);
+}
+.rh-sig {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--code);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.rh-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--muted);
+}
+.rh-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+}
+.rh-btn {
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line2);
+  background: var(--subtle);
+  color: var(--text2);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.rh-btn:hover {
+  border-color: var(--acc-border);
+  color: var(--text);
+}
+.rh-btn-acc {
+  background: var(--acc-soft);
+  border-color: var(--acc-border);
+  color: var(--acc);
+  font-weight: 600;
+}
+
+/* ==========================================================================
+   Keyboard focus ring: one ring for everything that can take focus
+   ========================================================================== */
+:root {
+  /* The accent at full strength. */
+  --focus-ring: var(--acc);
+}
+:root[data-theme='light'] {
+  /* On parchment the pale accents (gold, sage, sky, dusk) are too faint to see as a thin line,
+     so the same accent is deepened until it stands out. */
+  --focus-ring: color-mix(in srgb, var(--acc) 70%, #000);
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+[role='button']:focus-visible,
+[role='tab']:focus-visible,
+[role='option']:focus-visible,
+[role='menuitem']:focus-visible,
+[role='switch']:focus-visible,
+[role='checkbox']:focus-visible,
+[role='radio']:focus-visible,
+/* tabindex="-1" is left out: those are containers focused by code (a dialog, a scroll area),
+   and a ring around the whole thing would be noise. */
+[tabindex]:not([tabindex='-1']):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* ==========================================================================
+   Scout Motion System — consistent, calm, fast (Apple/Material-inspired)
+   ========================================================================== */
+:root {
+  --dur-fast: 120ms;
+  --dur-med: 200ms;
+  --dur-slow: 320ms;
+  /* Popovers and menus scaling in. */
+  --dur-pop: 170ms;
+  /* How far things travel as they appear. Calm sets these to "not at all". */
+  --enter-shift: 3px;
+  --enter-scale: 0.97;
+  --press-scale: 0.97;
+}
+
+/* Animations: Calm. About half the time of Playful, and nothing overshoots or bounces. Panels,
+   menus and popovers fade in where they are instead of sliding or growing into place, and
+   buttons do not shrink when pressed. Loading indicators still move. */
+:root[data-motion='calm'] {
+  /* The same curve as --ease: it settles without going past the end point. */
+  --spring: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 60ms;
+  --dur-med: 100ms;
+  --dur-slow: 160ms;
+  --dur-pop: 85ms;
+  --enter-shift: 0px;
+  --enter-scale: 1;
+  --press-scale: 1;
+}
+
+button,
+[role='button'],
+select,
+input,
+textarea {
+  transition:
+    background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-med) var(--ease),
+    opacity var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
+}
+button:not(:disabled):active {
+  transform: scale(var(--press-scale));
+}
+button:disabled {
+  cursor: not-allowed;
+}
+
+/* Every surface swapped into the editor area eases in instead of popping */
+.editor-area > *,
+.side-panel > *,
+.bottom-panel > * {
+  animation: scout-surface-in var(--dur-med) var(--ease) both;
+}
+@keyframes scout-surface-in {
+  from { opacity: 0; transform: translateY(var(--enter-shift)); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Popovers, menus & dialogs scale in from their anchor */
+.ctx-menu,
+.context-menu,
+.cmd-palette,
+.palette,
+.palette-card,
+.model-popover,
+.mention-popover {
+  animation: scout-pop-in var(--dur-pop) var(--spring) both;
+}
+@keyframes scout-pop-in {
+  from { opacity: 0; transform: scale(var(--enter-scale)) translateY(calc(var(--enter-shift) * -1)); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Shimmer skeleton loader */
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--chip);
+}
+.skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.06), transparent);
+  animation: scout-shimmer 1.25s ease-in-out infinite;
+}
+:root[data-theme='light'] .skeleton::after {
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.7), transparent);
+}
+@keyframes scout-shimmer {
+  100% { transform: translateX(100%); }
+}
+.skeleton-line { height: 10px; margin: 7px 0; }
+.skeleton-line.w-40 { width: 40%; }
+.skeleton-line.w-60 { width: 60%; }
+.skeleton-line.w-80 { width: 80%; }
+
+/* Indeterminate hairline progress (top of panels while loading) */
+.scout-progress {
+  position: relative;
+  height: 2px;
+  overflow: hidden;
+  background: transparent;
+}
+.scout-progress::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 35%;
+  border-radius: 999px;
+  background: var(--acc);
+  animation: scout-progress 1s var(--ease) infinite;
+}
+@keyframes scout-progress {
+  0% { left: -35%; }
+  100% { left: 100%; }
+}
+
+/* Calm also reaches the enter and leave transitions that components declare with their own
+   timings (Vue names those classes "…-enter-active" and "…-leave-active"): they become short,
+   with no bounce. Only those two classes are touched, and only while something is appearing or
+   going away, so nothing that had no transition gains one. Wrapped in "no-preference" so it can
+   never outrank the reduced-motion rule below. Hover and color transitions that a component
+   declares with its own fixed timing are not changed by Calm. */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-motion='calm'] [class*='-enter-active'],
+  :root[data-motion='calm'] [class*='-leave-active'] {
+    transition-duration: 90ms !important;
+    transition-delay: 0s !important;
+    transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+  }
+}
+
+/* The system setting "reduce motion" wins over the Animations choice in Settings. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

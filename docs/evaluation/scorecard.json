@@ -1,0 +1,310 @@
+{
+  "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274": {
+    "label": "v1",
+    "bytes": 3293300896,
+    "direct": {
+      "passed": 6,
+      "total": 36
+    },
+    "focused": {
+      "code": {
+        "passed": 1,
+        "total": 36
+      },
+      "plan": {
+        "passed": 3,
+        "total": 4
+      },
+      "build": {
+        "passed": 0,
+        "total": 8
+      }
+    },
+    "all": {
+      "code": {
+        "passed": 0,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 0,
+        "total": 8
+      }
+    },
+    "field": {
+      "passed": 1,
+      "total": 24
+    },
+    "workshop": {
+      "passed": 1,
+      "total": 22
+    }
+  },
+  "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3": {
+    "label": "v2",
+    "bytes": 3293300896,
+    "direct": {
+      "passed": 18,
+      "total": 36
+    },
+    "focused": {
+      "code": {
+        "passed": 11,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 0,
+        "total": 8
+      }
+    },
+    "all": {
+      "code": {
+        "passed": 9,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 0,
+        "total": 8
+      }
+    },
+    "field": {
+      "passed": 7,
+      "total": 24
+    },
+    "workshop": {
+      "passed": 4,
+      "total": 22
+    }
+  },
+  "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8": {
+    "label": "v3",
+    "bytes": 3293300896,
+    "direct": {
+      "passed": 13,
+      "total": 36
+    },
+    "focused": {
+      "code": {
+        "passed": 3,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 1,
+        "total": 8
+      }
+    },
+    "all": {
+      "code": {
+        "passed": 1,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 1,
+        "total": 8
+      }
+    },
+    "field": {
+      "passed": 2,
+      "total": 24
+    },
+    "workshop": {
+      "passed": 3,
+      "total": 22
+    }
+  },
+  "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f": {
+    "label": "v4",
+    "bytes": 3293300896,
+    "direct": {
+      "passed": 14,
+      "total": 36
+    },
+    "focused": {
+      "code": {
+        "passed": 16,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 8,
+        "total": 8
+      }
+    },
+    "all": {
+      "code": {
+        "passed": 17,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 4,
+        "total": 8
+      }
+    },
+    "field": {
+      "passed": 12,
+      "total": 24
+    },
+    "workshop": {
+      "passed": 12,
+      "total": 22
+    }
+  },
+  "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b": {
+    "label": "v5",
+    "bytes": 3293300896,
+    "direct": {
+      "passed": 22,
+      "total": 36
+    },
+    "focused": {
+      "code": {
+        "passed": 21,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 8,
+        "total": 8
+      }
+    },
+    "all": {
+      "code": {
+        "passed": 20,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 4,
+        "total": 8
+      }
+    },
+    "field": {
+      "passed": 11,
+      "total": 24
+    },
+    "workshop": {
+      "passed": 16,
+      "total": 22
+    }
+  },
+  "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177": {
+    "label": "Installed",
+    "bytes": 3293300864,
+    "direct": {
+      "passed": 2,
+      "total": 36
+    },
+    "focused": {
+      "code": {
+        "passed": 2,
+        "total": 36
+      },
+      "plan": {
+        "passed": 3,
+        "total": 4
+      },
+      "build": {
+        "passed": 0,
+        "total": 8
+      }
+    },
+    "all": {
+      "code": {
+        "passed": 0,
+        "total": 36
+      },
+      "plan": {
+        "passed": 2,
+        "total": 4
+      },
+      "build": {
+        "passed": 0,
+        "total": 8
+      }
+    },
+    "field": {
+      "passed": 0,
+      "total": 24
+    },
+    "workshop": {
+      "passed": 0,
+      "total": 22
+    }
+  },
+  "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f": {
+    "label": "Base",
+    "bytes": 3385617536,
+    "direct": {
+      "passed": 2,
+      "total": 36
+    },
+    "focused": {
+      "code": {
+        "passed": 0,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 0,
+        "total": 8
+      }
+    },
+    "all": {
+      "code": {
+        "passed": 0,
+        "total": 36
+      },
+      "plan": {
+        "passed": 4,
+        "total": 4
+      },
+      "build": {
+        "passed": 0,
+        "total": 8
+      }
+    },
+    "field": {
+      "passed": 0,
+      "total": 24
+    },
+    "workshop": {
+      "passed": 0,
+      "total": 22
+    }
+  }
+}

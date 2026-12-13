@@ -1,0 +1,16 @@
+{
+  "models": {
+    "Installed": {
+      "bytes": 3293300864,
+      "sha256": {
+        "gguf": "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177"
+      }
+    },
+    "Base": {
+      "bytes": 3385617536,
+      "sha256": {
+        "gguf": "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f"
+      }
+    }
+  }
+}

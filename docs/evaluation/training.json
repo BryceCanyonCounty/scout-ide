@@ -1,0 +1,34 @@
+{
+  "models": {
+    "v1": {
+      "bytes": 3293300896,
+      "sha256": {
+        "gguf": "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274"
+      }
+    },
+    "v2": {
+      "bytes": 3293300896,
+      "sha256": {
+        "gguf": "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3"
+      }
+    },
+    "v3": {
+      "bytes": 3293300896,
+      "sha256": {
+        "gguf": "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8"
+      }
+    },
+    "v4": {
+      "bytes": 3293300896,
+      "sha256": {
+        "gguf": "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f"
+      }
+    },
+    "v5": {
+      "bytes": 3293300896,
+      "sha256": {
+        "gguf": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b"
+      }
+    }
+  }
+}

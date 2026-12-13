@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+<title>Scout · Modder study</title>
+<link rel="stylesheet" href="study.css">
+<script src="study.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div><p class="brand">SCOUT &nbsp; / &nbsp; FIELD NOTES</p><h1>First shop study</h1></div>
+    <div class="row">
+      <button id="load">Import round</button><input id="file" type="file" accept=".json" aria-label="Round file" hidden>
+      <button id="export">Export JSON</button>
+    </div>
+  </header>
+  <p id="notice" role="status">Offline. Entries stay in this tab until you export. This page never records audio, video, names or keystrokes.</p>
+  <p id="problem" role="alert"></p>
+  <section class="metrics" aria-label="Round goals">
+    <div><span>First sale within 10 min</span><strong id="sales"></strong><small>Goal 4 of 5 without help or code</small></div>
+    <div><span>Understands the evidence</span><strong id="evidence"></strong><small>Goal 8 of 8</small></div>
+    <div><span>Preserves and restores Lua</span><strong id="restores"></strong><small>Goal 3 of 3 developers</small></div>
+  </section>
+  <div class="work">
+    <aside>
+      <label for="slot">Participant folder</label>
+      <select id="slot">
+        <optgroup label="First-time creators">
+          <option>C1</option><option>C2</option><option>C3</option><option>C4</option><option>C5</option>
+        </optgroup>
+        <optgroup label="Experienced developers">
+          <option>D1</option><option>D2</option><option>D3</option>
+        </optgroup>
+      </select>
+      <nav id="tasks" aria-label="Activities"></nav>
+      <p id="progress"></p>
+    </aside>
+    <section aria-labelledby="heading" class="trial">
+      <div class="row between"><span id="step"></span><output aria-live="off" id="elapsed" aria-label="Elapsed time">00:00</output></div>
+      <h2 id="heading"></h2>
+      <p id="prompt"></p>
+      <details id="guide"><summary>Observer criteria</summary><p id="criteria"></p></details>
+      <div class="row">
+        <button id="start" class="primary">Start task</button>
+        <button id="finish">Stop timer</button>
+        <button id="reset">Clear task</button>
+      </div>
+      <fieldset id="observations" disabled>
+        <legend>What did you observe?</legend>
+        <div class="row">
+          <label><input type="checkbox" id="help"> Staff gave help</label>
+          <label><input type="checkbox" id="code"> Edited code</label>
+        </div>
+        <div class="row">
+          <label>First hesitation
+            <select id="hesitation">
+              <option value="unknown">Unrecorded</option><option value="none">None observed</option>
+              <option value="setup">Getting started</option><option value="navigation">Finding a tool</option>
+              <option value="terms">Unfamiliar words</option><option value="status">Reading the result</option>
+              <option value="review">Reviewing a change</option><option value="recovery">Undo or retry</option>
+              <option value="environment">Local setup or device</option><option value="other">Other</option>
+            </select>
+          </label>
+          <label>Outcome
+            <select id="outcome">
+              <option value="pending">Awaiting observation</option><option value="complete">Criteria met</option>
+              <option value="blocked">Could not finish</option><option value="skipped">Skipped</option>
+            </select>
+          </label>
+        </div>
+      </fieldset>
+      <p id="task-status" role="status"></p>
+    </section>
+  </div>
+  <footer>
+    <strong>Observer instructions</strong>
+    <p>Use a fresh practice folder for each person. Explain the session and get their agreement first. Read only the task text aloud. Mark help or code use even if the attempt succeeds. Record a skipped live check separately from a failed attempt. Export before leaving the page.</p>
+    <p>The counts show observed successes out of recorded attempts. Unobserved targets stay open. This small study is directional.</p>
+  </footer>
+</main>
+</body>
+</html>

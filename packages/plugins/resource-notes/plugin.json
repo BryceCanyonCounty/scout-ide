@@ -1,0 +1,17 @@
+{
+  "api": 1,
+  "id": "scout.resource-notes",
+  "name": "Resource Notes",
+  "version": "1.0.0",
+  "description": "Find TODOs, preview a Lua header and keep track of the last live breakpoint.",
+  "permissions": ["editor.read", "workspace.read", "changes.propose", "diagnostics", "panel", "storage", "debug.observe"],
+  "events": ["open", "save", "debug_pause"],
+  "commands": [
+    { "id": "todos", "title": "Find resource TODOs" },
+    { "id": "header", "title": "Add a Lua file note", "input": "Note to add at the top of the active Lua file" },
+    { "id": "last-stop", "title": "Show last live breakpoint" }
+  ],
+  "settings": [
+    { "key": "warnings", "label": "Show TODOs as warnings", "default": true }
+  ]
+}

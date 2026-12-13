@@ -1,0 +1,203 @@
+{
+  "source": "7baf3619b8ac3205427ffea6f4618c0ab937190fa2e9c6db60be9e67754b7f45",
+  "checker": "f4b33a4c5b946c30537ea2ec63524cdaf00124cb57c7a75b486a2d60171d0414",
+  "grader": "5a4c4c2c420f6245b226f7f9cf3f9e31332ef2f524c1c3b0dbb2f6a3178ba519",
+  "original": "321b13954c511f53ac398e71fc8f2aba933e32f0f666884fd41f4fd85aa39961",
+  "verifier": "0aad693a797407a864eda30502dd4dee7ea45038d89b1f30a95d016f74af96f3",
+  "models": {
+    "Base": {
+      "grades": "a5cddc62fb3734c9d57e773c696d200ce95f4f0bc269753706cb0ddb6a8f1a12",
+      "scopes": {
+        "direct": {
+          "total": 22,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 22,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 22,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "Installed": {
+      "grades": "df2d6bdf0311f606a511461837a001eb1949cf6f4ff5236e7c7e0e176e7d81b5",
+      "scopes": {
+        "direct": {
+          "total": 22,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 22,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 22,
+          "original": 1,
+          "checked": 1,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "v1": {
+      "grades": "e5e6a8f29006d41e61dd18988fcc1c5bc7b9f23591f4ced0ce5d1a699fb88cb0",
+      "scopes": {
+        "direct": {
+          "total": 22,
+          "original": 2,
+          "checked": 2,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 22,
+          "original": 1,
+          "checked": 1,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 22,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "v2": {
+      "grades": "c7d9591aa47b6c649cdf7395444560ce49302145fbb9ba04b3762bcbe6e319bb",
+      "scopes": {
+        "direct": {
+          "total": 22,
+          "original": 9,
+          "checked": 9,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 22,
+          "original": 4,
+          "checked": 4,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 22,
+          "original": 5,
+          "checked": 5,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "v3": {
+      "grades": "d75e4a4edb35c9ba846c5cea83da586a6dc243344922fe68850f1c179efc7e95",
+      "scopes": {
+        "direct": {
+          "total": 22,
+          "original": 18,
+          "checked": 18,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 22,
+          "original": 3,
+          "checked": 3,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 22,
+          "original": 3,
+          "checked": 3,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "v4": {
+      "grades": "50fca3dc89f2258555c1215b4f73a436300f8c42c0442aeaff01551a911cc41f",
+      "scopes": {
+        "direct": {
+          "total": 22,
+          "original": 17,
+          "checked": 17,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 22,
+          "original": 12,
+          "checked": 14,
+          "gained": [
+            "trailsign / 203",
+            "trailsign / 1097"
+          ],
+          "lost": []
+        },
+        "all": {
+          "total": 22,
+          "original": 12,
+          "checked": 14,
+          "gained": [
+            "trailsign / 203",
+            "trailsign / 1097"
+          ],
+          "lost": []
+        }
+      }
+    },
+    "v5": {
+      "grades": "0b08518d45c2ac860877e3f724d2107d439df132e69b93adc0b4ec1e90a6ef1d",
+      "scopes": {
+        "direct": {
+          "total": 22,
+          "original": 18,
+          "checked": 18,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 22,
+          "original": 16,
+          "checked": 18,
+          "gained": [
+            "trailsign / 203",
+            "trailsign / 1097"
+          ],
+          "lost": []
+        },
+        "all": {
+          "total": 22,
+          "original": 15,
+          "checked": 17,
+          "gained": [
+            "trailsign / 203",
+            "trailsign / 1097"
+          ],
+          "lost": []
+        }
+      }
+    }
+  }
+}

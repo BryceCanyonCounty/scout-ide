@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a reproducible problem in Scout IDE.
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues before filing. For a security vulnerability, follow the [security policy](https://github.com/BryceCanyonCounty/scout-ide/blob/main/SECURITY.md).
+        Remove credentials, private server details, and personal file paths from logs and screenshots.
+  - type: input
+    id: version
+    attributes:
+      label: Scout version
+      description: Include the release version or commit SHA and how you installed or ran it.
+      placeholder: "0.2.0 via setup.exe, or a commit SHA for a source build"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows and RedM environment
+      description: Include your Windows version and any relevant FXServer build, RedM framework, or AI provider.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest shareable Lua snippet or resource, if needed.
+      placeholder: |
+        1. Open…
+        2. Choose…
+        3. Observe…
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Describe what should happen and what Scout did instead.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted diagnostics
+      description: Review Settings → Updates → Copy support report. Share only relevant lines. Omit raw logs, player IDs, tokens, server configuration, private code and personal paths. Crop screenshots before posting.

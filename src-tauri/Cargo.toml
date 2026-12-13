@@ -1,0 +1,89 @@
+[package]
+name = "scout-ide"
+default-run = "scout-ide"
+version = "0.2.0"
+description = "Scout IDE (by BCC Scripts · RedLookup Family) — RedM-first AI IDE, HMR Workbench, and Cfx.re Agent Harness"
+authors = ["BCC Scripts / BryceCanyonCounty"]
+homepage = "https://github.com/BryceCanyonCounty/scout-ide"
+repository = "https://github.com/BryceCanyonCounty/scout-ide"
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "scout_ide_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tempfile = "3"
+notify = "8"
+tree-sitter = "0.27.2"
+tree-sitter-lua = "0.5.0"
+semver = "1"
+portable-pty = "0.9"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.34", features = ["bundled"] }
+mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }
+tiny_http = "0.12"
+ureq = { version = "2", features = ["json"] }
+chrono = "0.4"
+walkdir = "2"
+regex = "1"
+once_cell = "1"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+dirs = "6"
+sha2 = "0.11.3"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+tauri-plugin-process = "2.4.0"
+trash = "5"
+tauri-plugin-log = "2"
+log = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+verifier = []
+
+[[bin]]
+name = "scout-verifier"
+path = "src/bin/scout-verifier.rs"
+required-features = ["verifier"]
+
+# A typical GGUF is over 3 GB. Keep its streaming checksum fast in desktop dev
+# and integration tests without disabling checks or optimizing the app itself.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+# Function names and line numbers go into a separate scout_ide.pdb that is kept with each release
+# (not shipped in the installer), so a crash record from an installed copy can be read. On Windows
+# this leaves the size of the .exe itself unchanged.
+debug = "line-tables-only"
+strip = "none"
+
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-single-instance = "2"
+

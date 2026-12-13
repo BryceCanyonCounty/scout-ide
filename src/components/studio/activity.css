@@ -1,0 +1,291 @@
+.activity-studio {
+  height: 100%;
+  overflow: auto;
+  background: var(--code);
+  color: var(--text);
+  container: activity / inline-size;
+  font: 13px/1.5 var(--sans);
+}
+.activity-studio article {
+  display: block;
+}
+.activity-studio > article {
+  max-width: 1380px;
+  margin: auto;
+  padding: clamp(14px, 3cqi, 38px);
+  overflow-wrap: anywhere;
+}
+.activity-studio h2,
+.activity-studio h3,
+.activity-studio h4 {
+  margin: 0;
+  color: var(--text);
+  font-weight: 620;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+.activity-studio h2 {
+  font-size: clamp(21px, 3cqi, 31px);
+  margin-top: 5px;
+}
+.activity-studio h3 {
+  font-size: 16px;
+}
+.activity-studio h4 {
+  font-size: 14px;
+  margin-top: 12px;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.activity-studio p {
+  margin: 7px 0 12px;
+  color: var(--text2);
+  font-size: 13px;
+  max-width: 78ch;
+}
+.activity-studio .intro {
+  font-size: 15px;
+  line-height: 1.55;
+}
+.activity-studio .eyeline {
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+.activity-studio .section-heading,
+.activity-studio .activity-actions {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.activity-studio .section-heading {
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.activity-studio .scope {
+  color: var(--muted);
+  font-size: 12px;
+}
+.activity-studio .activity-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 18px;
+  margin-top: 20px;
+  align-items: start;
+}
+.activity-studio .activity-columns > div {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.activity-studio section {
+  background: var(--surface);
+  padding: 16px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.activity-studio .fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+  gap: 10px;
+  margin: 12px 0;
+}
+.activity-studio label {
+  display: grid;
+  align-content: end;
+  color: var(--text2);
+  font-weight: 500;
+  font-size: 13px;
+  gap: 5px;
+  min-width: 0;
+}
+.activity-studio label.check {
+  display: flex;
+  align-items: center;
+  align-self: end;
+  min-height: 34px;
+}
+.activity-studio :is(input, select, button, textarea) {
+  font: inherit;
+  min-width: 0;
+  max-width: 100%;
+  padding: 7px 10px;
+  min-height: 34px;
+  background-color: var(--code);
+  color: var(--text);
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+}
+.activity-studio label > :is(input:not([type='checkbox']), select, textarea) {
+  width: 100%;
+  font-size: 14px;
+  font-weight: 400;
+}
+.activity-studio input[type='color'] {
+  padding: 2px;
+}
+.activity-studio button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  font-weight: 550;
+  background: var(--chip);
+}
+.activity-studio button:disabled {
+  color: var(--muted);
+  opacity: 0.72;
+  cursor: default;
+}
+.activity-studio button:hover:not(:disabled),
+.activity-studio button[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.activity-studio button.primary,
+.activity-studio button.primary:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--on-acc);
+  border-color: transparent;
+}
+.activity-studio :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.activity-studio code,
+.activity-studio pre {
+  font: 12px/1.65 var(--mono);
+  white-space: pre-wrap;
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--text2);
+}
+.activity-studio details {
+  margin: 12px 0;
+}
+.activity-studio summary {
+  cursor: pointer;
+  color: var(--text2);
+  font-weight: 550;
+}
+.activity-studio .issue {
+  color: var(--warn);
+  background: var(--warn-bg);
+  padding: 8px 12px;
+  border-radius: 6px;
+}
+.activity-studio .stage-link {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 12px;
+  text-align: left;
+  margin-bottom: 7px;
+}
+.activity-studio .stage-link small {
+  min-width: 70px;
+  color: var(--muted);
+}
+.activity-studio .stage-link svg {
+  margin-left: auto;
+}
+.activity-path {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.activity-step {
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.activity-studio .activity-step .stage-link {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  white-space: normal;
+  padding: 6px;
+  margin: 0;
+}
+.activity-step span {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.stage-code {
+  display: inline-block;
+  font-size: 12px;
+  margin: 4px 6px 2px;
+  max-width: 100%;
+}
+.activity-step.observed {
+  border-left: 3px solid var(--accent);
+  background: var(--subtle);
+}
+.activity-step.observed span.stage-code {
+  color: var(--text2);
+}
+.activity-studio .stages {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.activity-studio .stages span {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  font-size: 12px;
+  background: var(--chip);
+  color: var(--text2);
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+.activity-studio .test-panel {
+  min-width: 0;
+  scroll-margin-top: 14px;
+}
+.activity-studio .effects {
+  margin: 10px 0;
+  display: grid;
+  gap: 3px;
+  color: var(--text);
+}
+.activity-studio .effects > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 2px 12px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--line);
+}
+.activity-studio .effects dt {
+  color: var(--text2);
+  overflow-wrap: anywhere;
+}
+.activity-studio .effects dd {
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.activity-studio .play-report {
+  border-top: 1px solid var(--line2);
+  margin-top: 12px;
+}
+@container activity (max-width: 760px) {
+  .activity-studio .activity-columns {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .activity-studio section {
+    padding: 12px;
+  }
+}
+@media (forced-colors: active) {
+  .activity-studio button[aria-pressed='true'] {
+    outline: 2px solid Highlight;
+  }
+}

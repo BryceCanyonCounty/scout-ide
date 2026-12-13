@@ -1,0 +1,17 @@
+{
+  "version": "1.0.0",
+  "frameworks": [
+    {
+      "id": "demo",
+      "name": "Local development",
+      "versions": ["1", "2.1"],
+      "snippets": [
+        {
+          "title": "Report resource startup",
+          "context": "server",
+          "code": "print('[demo] started')"
+        }
+      ]
+    }
+  ]
+}

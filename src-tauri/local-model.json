@@ -1,0 +1,15 @@
+{
+  "release": "Scout 1 Studio v5",
+  "model": {
+    "name": "scout-1-q4_k_m.gguf",
+    "url": "https://huggingface.co/BCCScripts/scout-1/resolve/df259e49e60d2917e2be1dfcb0c376dbdf00a5e1/scout-1-q4_k_m.gguf",
+    "size": 3293300896,
+    "sha256": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b"
+  },
+  "runtime": {
+    "name": "llama-b13051-bin-win-vulkan-x64.zip",
+    "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13051/llama-b13051-bin-win-vulkan-x64.zip",
+    "size": 38685439,
+    "sha256": "620ab20af8fd1c94c3f67a395525a5eff95ebb82e76fd2c3160c5760d60796a6"
+  }
+}

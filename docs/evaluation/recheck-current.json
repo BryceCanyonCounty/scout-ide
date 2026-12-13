@@ -1,0 +1,191 @@
+{
+  "source": "35b8765ba3332f4462c79451ed3e440509131e685c4d9e4706f5cdbd63138f3c",
+  "checker": "f4b33a4c5b946c30537ea2ec63524cdaf00124cb57c7a75b486a2d60171d0414",
+  "grader": "5a4c4c2c420f6245b226f7f9cf3f9e31332ef2f524c1c3b0dbb2f6a3178ba519",
+  "original": "321b13954c511f53ac398e71fc8f2aba933e32f0f666884fd41f4fd85aa39961",
+  "verifier": "0aad693a797407a864eda30502dd4dee7ea45038d89b1f30a95d016f74af96f3",
+  "models": {
+    "Base": {
+      "grades": "6cbdd8ca758e40512203d4fa0f70bbf2168d2d8a0fd7aa2d23afbb4d4b49b52b",
+      "scopes": {
+        "direct": {
+          "total": 36,
+          "original": 2,
+          "checked": 2,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 36,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 36,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "Installed": {
+      "grades": "d8e2d49721df0f1c83e6612d21043cfab2862d437622c8e9f1d765d9604c23b2",
+      "scopes": {
+        "direct": {
+          "total": 36,
+          "original": 2,
+          "checked": 2,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 36,
+          "original": 2,
+          "checked": 2,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 36,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "v1": {
+      "grades": "3589881a08c0d3a888530dcb48cbe1e276b280026e54498eb7f045ee79083ab8",
+      "scopes": {
+        "direct": {
+          "total": 36,
+          "original": 6,
+          "checked": 6,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 36,
+          "original": 1,
+          "checked": 1,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 36,
+          "original": 0,
+          "checked": 0,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "v2": {
+      "grades": "f524e40dc46a500364d5216a992ee7cd6a041746c3d66cbd1e3e3aa2217c38ff",
+      "scopes": {
+        "direct": {
+          "total": 36,
+          "original": 18,
+          "checked": 18,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 36,
+          "original": 11,
+          "checked": 11,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 36,
+          "original": 9,
+          "checked": 9,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "v3": {
+      "grades": "2825b387f6835b59f62885ed466021cfbf3e28f024eb5da9880698f99ac22b7e",
+      "scopes": {
+        "direct": {
+          "total": 36,
+          "original": 13,
+          "checked": 13,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 36,
+          "original": 3,
+          "checked": 3,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 36,
+          "original": 1,
+          "checked": 1,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "v4": {
+      "grades": "de07f7e2252c359d1aff1922fba865a6aaf95042e3cb507295e28c2d399fed1e",
+      "scopes": {
+        "direct": {
+          "total": 36,
+          "original": 14,
+          "checked": 14,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 36,
+          "original": 16,
+          "checked": 16,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 36,
+          "original": 17,
+          "checked": 17,
+          "gained": [],
+          "lost": []
+        }
+      }
+    },
+    "v5": {
+      "grades": "18efd2cbba660fc4d52da144a0023813152862471e19d0367f3412005def117c",
+      "scopes": {
+        "direct": {
+          "total": 36,
+          "original": 22,
+          "checked": 22,
+          "gained": [],
+          "lost": []
+        },
+        "focused": {
+          "total": 36,
+          "original": 21,
+          "checked": 21,
+          "gained": [],
+          "lost": []
+        },
+        "all": {
+          "total": 36,
+          "original": 20,
+          "checked": 20,
+          "gained": [],
+          "lost": []
+        }
+      }
+    }
+  }
+}
