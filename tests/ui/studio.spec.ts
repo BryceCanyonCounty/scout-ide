@@ -120,6 +120,24 @@ test('Live stock updates keep the order, keyboard focus and localized result tog
   await expect(frame.locator('#status')).toContainText('Stock en cours de vérification. Aucun débit.')
 })
 
+test('A rapid language switch replaces the preview and keeps the latest sample response', async ({ page }) => {
+  await practice(page)
+  await page.getByRole('button', { name: 'Menu', exact: true }).click()
+  const locale = page.getByLabel('Menu controls')
+  const frame = page.frameLocator('iframe[title="Generated player menu"]')
+  await expect(frame.getByRole('button', { name: /Buy Bread/ })).toBeVisible()
+  await locale.selectOption('es')
+  await locale.selectOption('en')
+  await locale.selectOption('fr')
+  await page.getByLabel('Preview result').selectOption('full')
+  await page.getByRole('button', { name: 'Narrow', exact: true }).click()
+  await expect(frame.getByRole('button', { name: 'Fermer' })).toBeVisible()
+  await frame.getByRole('button', { name: /Acheter Bread/ }).click()
+  await expect(frame.getByRole('status').filter({ hasText: 'Votre sac est plein' })).toBeVisible()
+  await locale.selectOption('en')
+  await expect(frame.getByRole('button', { name: /Buy Bread/ })).toBeVisible()
+})
+
 test('Feature switching preserves the selected product and what the player is shown', async ({ page }) => {
   await practice(page)
   await page

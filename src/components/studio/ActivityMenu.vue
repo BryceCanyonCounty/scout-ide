@@ -20,6 +20,15 @@ const source = computed(() => compiledActivity.value?.html || '')
 const hint = ref('')
 const desktop = isTauriRuntime()
 const menuUrl = ref('')
+let session = 0
+let ready = false
+// A language or style edit replaces the document. Retire the old frame before
+// any preview updates or pending simulation results can reach its replacement.
+watch(source, () => {
+  ready = false
+  session++
+  menuUrl.value = ''
+})
 // A srcdoc would inherit the desktop editor's CSP and block the menu script.
 if (desktop) {
   watch(source, async (html, _, onCleanup) => {
@@ -36,8 +45,13 @@ if (desktop) {
     }
   }, { immediate: true })
 }
-let session = 0
+function loaded(event: Event) {
+  if (event.target !== menu.value) return
+  ready = true
+  open()
+}
 function send(data: unknown) {
+  if (!ready) return
   menu.value?.contentWindow?.postMessage(JSON.parse(JSON.stringify(data)), '*')
 }
 function open() {
@@ -56,7 +70,7 @@ function open() {
 watch([mode, () => compiledActivity.value?.revision], open)
 async function fromMenu(e: MessageEvent) {
   const d = interaction.value
-  if (!d || !menu.value || e.source !== menu.value.contentWindow || e.data?.type !== 'scout-menu') return
+  if (!ready || !d || !menu.value || e.source !== menu.value.contentWindow || e.data?.type !== 'scout-menu') return
   if (e.data.name === 'close') {
     session++
     hint.value = 'Closed. Choose Reopen to try another item.'
@@ -123,13 +137,14 @@ onBeforeUnmount(() => {
     </div>
     <iframe
       v-if="!desktop || menuUrl"
+      :key="desktop ? menuUrl : source"
       ref="menu"
       title="Generated player menu"
       :class="{ narrow }"
       :src="desktop ? menuUrl : undefined"
       :srcdoc="desktop ? undefined : source"
       sandbox="allow-scripts"
-      @load="open"
+      @load="loaded"
     />
     <p aria-live="polite">{{ hint || 'Try a button. Use Tab, arrows and Escape to check navigation.' }}</p>
   </section>
