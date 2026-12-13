@@ -18,6 +18,8 @@ Use a dedicated managed identity with the [Artifact Signing](https://learn.micro
 
 ## From a main build to an update
 
+Checks and release compilation start together on main. Rust dependencies for the optimized build use a separate cache. The compiler has read-only access and no signing permissions. For a signing run it transfers a sealed executable and separately encrypted crash symbols in a one-day artifact. The signing job requires both jobs to succeed and downloads the specific artifact by ID. If the transfer expires, rerun the whole workflow. A private push alone warms the release cache without requesting a signature.
+
 1. Run `npm run version:check` after `npm run version:set 0.2.0`. Review [notes](releases/0.2.0.md), licenses, reference permissions, branding, history and existing artifacts before public access. Expire or remove private candidates before making the repository public.
 2. Each eligible main build archives signed installers, updater signatures, checksums, sample and manifest for 14 days. Anyone with repo read access can download these artifacts. Save the separate encrypted symbol archive before expiry. No update is announced at this stage.
 3. After approval, AndrewR3K pushes a matching version tag on the reviewed main tip. The tag job waits for that exact main run, checks the signatures and archive again and creates a draft prerelease. It cannot sign. If artifacts have expired, rerun the matching protected main build while GitHub permits it and retry the tag job. Never move a release tag.
