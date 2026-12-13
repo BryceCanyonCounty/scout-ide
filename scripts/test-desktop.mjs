@@ -226,6 +226,8 @@ async function firstSale() {
   const price = page.getByLabel('Total price ($)');
   await expect(page.getByRole('combobox', { name:'Player accounts' })).toHaveValue('standalone');
   await expect(price).toHaveValue('5');
+  const menu = page.frameLocator('iframe[title="Generated player menu"]');
+  await expect(menu.getByRole('button', {name:/Buy Bread/})).toBeVisible();
   await expect(guide).toContainText('separate from your server economy');
   const check = async (amount) => {
     await exact.focus();
@@ -241,6 +243,8 @@ async function firstSale() {
     await expect(button('Review and save', guide)).toBeVisible();
   };
   await check(5);
+  // Give the recovery debounce time to persist the draft before saving it.
+  await delay(1000);
   await price.fill('6');
   await expect(guide).toContainText('Your shop changed');
   await expect(guide).not.toContainText('Passed');

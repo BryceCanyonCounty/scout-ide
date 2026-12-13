@@ -4,6 +4,7 @@ import { RefreshCcw, Monitor, Smartphone } from 'lucide-vue-next'
 import { compiledActivity, interaction, framework, selectedProductId } from '@/composables/useResourceProject'
 import { usePlayTests } from '@/composables/usePlayTests'
 import { isTauriRuntime } from '@/composables/useBackend'
+import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 const menu = ref<HTMLIFrameElement | null>(null)
 const narrow = ref(false)
 const canSimulate = computed(
@@ -17,6 +18,24 @@ const replies = ['sample', 'empty', 'loading', 'sold', 'low', 'full', 'recovery'
 const { runTests, testing, latest, selectedCase, problem } = usePlayTests()
 const source = computed(() => compiledActivity.value?.html || '')
 const hint = ref('')
+const desktop = isTauriRuntime()
+const menuUrl = ref('')
+// A srcdoc would inherit the desktop editor's CSP and block the menu script.
+if (desktop) {
+  watch(source, async (html, _, onCleanup) => {
+    let current = true
+    onCleanup(() => { current = false })
+    try {
+      const path = await invoke<string>('set_studio_menu_cmd', { html })
+      if (current) menuUrl.value = convertFileSrc('', 'scout-preview').replace(/\/?$/, '/') + path
+    } catch {
+      if (current) {
+        menuUrl.value = ''
+        hint.value = 'Could not load the player menu. Reopen Studio to retry.'
+      }
+    }
+  }, { immediate: true })
+}
 let session = 0
 function send(data: unknown) {
   menu.value?.contentWindow?.postMessage(JSON.parse(JSON.stringify(data)), '*')
@@ -103,10 +122,12 @@ onBeforeUnmount(() => {
       </select>
     </div>
     <iframe
+      v-if="!desktop || menuUrl"
       ref="menu"
       title="Generated player menu"
       :class="{ narrow }"
-      :srcdoc="source"
+      :src="desktop ? menuUrl : undefined"
+      :srcdoc="desktop ? undefined : source"
       sandbox="allow-scripts"
       @load="open"
     />

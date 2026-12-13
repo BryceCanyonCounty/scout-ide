@@ -27,6 +27,12 @@ Checks and release compilation start together on main. Rust dependencies for the
 5. From a clean checkout of that commit, use PowerShell 7.4+, Node 22, GitHub CLI as AndrewR3K and 7-Zip. Run `./scripts/release/approve.ps1 -Tag v0.2.0 -WhatIf` to verify the draft locally. Supply `-SevenZip` with the executable path if needed. **Removing `-WhatIf` publishes the prerelease** and opens a separate channel PR after anonymous verification. If propagation is slow, retry with the same tag. Keep main at the release commit until this step finishes.
 6. Review and merge that PR to distribute the update. CI checks the candidate and the public feed after merge. Existing 0.1.0 users should install the beta manually. To pause distribution remove `channels/beta.json` via PR. Release a higher fixed version for upgraded users.
 
+## Signed installer rehearsal
+
+On main, dispatch **Signed installer smoke** with the numeric run ID from a successful signed Windows build of the current app version. Run before its artifacts expire. The two disposable hosted runners use the same signed archive and independently verify publisher and timestamps, install to a path with spaces and an accent, start Scout and WebView2, uninstall and repeat. Each checks the extracted sample and a marker in the user profile after removal. Neither job has signing access.
+
+These are Windows Server checks. Also exercise the clean desktop matrix above with the exact release candidate. On each OS and installer type, start from a fresh snapshot. Record OS build, installer digest, install scope, first launch, offline relaunch, saved setting, project digest, upgrade and uninstall outcomes. Check model interruption and rollback in a separate profile. Keep evidence outside the repository. A same-version reinstall does not verify an upgrade.
+
 ## Reading a crash record
 
 Save a password-protected backup of the Windows current-user Personal certificate named **Scout IDE crash symbol recovery** including the private key before moving machines. The repository contains only its public encryption key. Each build uses a fresh AES-256-GCM key wrapped with RSA-OAEP-SHA256. Use the matching commit and certificate to recover symbols locally.

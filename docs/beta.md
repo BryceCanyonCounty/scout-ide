@@ -2,11 +2,31 @@
 
 Use Windows 10 or 11 x64 with WebView2. When published, get the **0.2.0 beta** from [Scout releases](https://github.com/BryceCanyonCounty/scout-ide/releases). Choose the setup EXE for your Windows account or the MSI for a managed installation. Use the same format for upgrades. Back up existing work first.
 
+## Before you install
+
+| Task | What to plan for |
+| --- | --- |
+| First shop | A Windows x64 PC, WebView2 and a writable local folder. Start with a window of at least 1024 × 680 logical pixels. You can skip the AI download, game, Git and server setup. |
+| Local AI | Reserve at least 4 GB of free disk for Studio v5, plus room for projects and any previous model you keep for rollback. Start with 16 GB of system RAM if you plan to run other tools alongside Scout. This is a planning recommendation. Minimum RAM and CPU performance have not been measured across PCs. |
+| In-game tests | Use a separate test server and a compatible RedM client. Leave memory available for the game. Stop the model in Settings if the game slows down. |
+
+The signed installers include Scout. You don't need Node, Rust or Visual Studio to use them. If you're upgrading from 0.1.0, download the beta installer manually. Check the publisher in Windows before continuing. If Windows reports an invalid signature, stop and report the download source.
+
+## Known limitations
+
+- The beta targets Windows x64. Clean Windows desktop coverage is still being expanded. macOS, Linux and native ARM64 installers are outside this beta.
+- The bakery uses a simulated wallet and bag. Passing both buyers says nothing about your server's permissions, database or inventory configuration.
+- A first reference download, model installation and update check require network access. Existing local projects can be opened offline. Remote map tiles and images may be missing.
+- A model suggestion can invent a native or change the wrong code. Review every changed file, run checks and test on a copy.
+- A signed beta build can precede the update feed. If you see no update, compare your version with the published releases before troubleshooting.
+
 ## Your first ten minutes
 
 1. Choose **Create something**, enter `river-bakery`, choose **Shop**, keep **Standalone** and select **Design in Studio**. You can also extract `river-bakery-0.2.0.zip` from the release and open the folder containing `fxmanifest.lua`. Keep its hidden `.scout` folder for editing.
 2. Choose **Try a purchase** for Bread. A simulated buyer should go from $5 to $0 with one loaf in their bag. **Try $1 short** should leave them with $4 and no loaf. Change the price, then rerun both tests.
 3. **Review and save**, inspect the proposed files and save to a new folder. Reopen it with **Change a script**. To share the runtime files, use **Check for Problems** and **Create Zip** in the release pane. See the [bakery walkthrough](first-resource.md).
+
+![Two simulation results. The first buyer paid five dollars and received bread. The second kept four dollars and received nothing.](media/receipts.webp)
 
 A **sample** shows an example reply. A **local simulation** runs generated Lua with temporary accounts. A **live test** uses a connected game and server and can change saved state. Standalone keeps its own wallet and bag even in game. Start on a private test server with disposable accounts.
 
@@ -29,3 +49,9 @@ A **sample** shows an example reply. A **local simulation** runs generated Lua w
 Local inference and simulation run on your PC. Model installation contacts Hugging Face and GitHub. Update checks contact GitHub. Reference downloads fetch whole datasets, including Cfx example details. Remote images and map tiles contact their hosts. A selected cloud provider receives prompts and included context. Only approve trusted plugins and check their permissions. Previewing external pages and running server resources can contact other services.
 
 In Settings → Updates review **Copy support report**. It contains five lines with the version, platform and service states. Paste it with steps and expected and actual behavior into a [bug report](https://github.com/BryceCanyonCounty/scout-ide/issues/new/choose). Omit project files, personal paths, raw logs, keys and player details. Use [private security reporting](../SECURITY.md#reporting-a-vulnerability) for sensitive issues.
+
+### If Scout closes unexpectedly
+
+1. Record the local time, the last action and whether the problem repeats with the bakery example. Keep your original project backed up. If recovery opens, inspect drafts before saving over files.
+2. If Scout won't start, include the installer filename and Windows version instead of the support report. Keep the original log in `%LOCALAPPDATA%\scout-ide\logs` on your PC.
+3. Report only the smallest reproducible example. Never attach a crash dump, complete log, chat history or server configuration to an issue or community chat. For sensitive failures, follow the security policy.

@@ -1313,6 +1313,7 @@ pub fn run() {
             practice_copy_cmd,
             package_resource_zip_cmd,
             preview::set_interface_preview_cmd,
+            preview::set_studio_menu_cmd,
         ])
         .build(context)
         .expect("error while running Scout IDE")

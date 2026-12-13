@@ -34,6 +34,23 @@ connect-src * data: blob:; frame-src * data: blob:; worker-src * data: blob:";
 #[derive(Default)]
 pub struct PreviewState {
     page: Mutex<Option<PreviewPage>>,
+    menu: Mutex<Option<(String, String)>>,
+}
+
+// Generated menus must not replace the active NUI resource or inherit its filesystem access.
+#[tauri::command]
+pub fn set_studio_menu_cmd(state: tauri::State<'_, PreviewState>, html: String) -> String {
+    state.set_menu(html)
+}
+
+impl PreviewState {
+    fn set_menu(&self, html: String) -> String {
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(html.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let path = format!("__studio_menu/{digest}.html");
+        *self.menu.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), html));
+        path
+    }
 }
 
 struct PreviewPage {
@@ -131,6 +148,18 @@ pub fn handle_request(state: &PreviewState, request: &Request<Vec<u8>>) -> Respo
         return not_found();
     };
     let asked = asked.trim_start_matches('/');
+    if asked.starts_with("__studio_menu/") {
+        let guard = state.menu.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, html)) = guard.as_ref().filter(|(path, _)| path == asked) else {
+            return not_found();
+        };
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https:; base-uri 'none'; form-action 'none'")
+            .body(Cow::Owned(html.clone().into_bytes()))
+            .unwrap_or_else(|_| not_found());
+    }
 
     let guard = state.page.lock().unwrap_or_else(|e| e.into_inner());
     let Some(page) = guard.as_ref() else {
@@ -252,6 +281,20 @@ fn not_found() -> Response<Cow<'static, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_menu_is_isolated_and_stale_urls_expire() {
+        let state = PreviewState::default();
+        state.set_page(None, None, "NUI".into());
+        let url = format!("/{}", state.set_menu("menu".into()));
+        let reply = get(&state, &url);
+        assert_eq!(reply.body().as_ref(), b"menu");
+        assert!(reply.headers()["Content-Security-Policy"].to_str().unwrap().contains("default-src 'none'"));
+        assert!(!reply.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        state.set_menu("next".into());
+        assert_eq!(get(&state, &url).status(), StatusCode::NOT_FOUND);
+        assert_eq!(get(&state, "/index.html").body().as_ref(), b"NUI");
+    }
 
     fn temp_workspace(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("scout-preview-test-{name}-{}", std::process::id()));

@@ -3,7 +3,7 @@ import { watch, onBeforeUnmount, type Ref } from 'vue';
 import { restoredBreakpoints } from './breakpoints';
 import { documentSnapshot, restoreDocument } from './documents';
 import { backend, isTauriRuntime } from '@/composables/useBackend';
-import { studioDraft, recoverStudioDraft, filesSignature } from '@/composables/useResourceProject';
+import { studioDraft, recoverStudioDraft, filesSignature, hasUnsavedChanges } from '@/composables/useResourceProject';
 import { askUser } from '@/composables/useConfirm';
 
 interface DocumentTab {
@@ -71,6 +71,11 @@ export function useRecovery<T extends DocumentTab>(
     timer = window.setTimeout(() => void persist().catch((e) => warn(String(e))), 800);
   }
   watch([tabs, active, split, root, points, filesSignature], schedule, { deep: true });
+  // Saving can change only the baseline. Retire the persisted draft immediately,
+  // while retaining unsaved code tabs even if the user reloads before the debounce.
+  watch(hasUnsavedChanges, (dirty) => {
+    if (!dirty) void persist().catch((e) => warn(String(e)));
+  });
   onBeforeUnmount(() => clearTimeout(timer));
   async function restore(reopen: boolean) {
     if (!isTauriRuntime()) return;

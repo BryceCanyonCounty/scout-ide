@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="Make and test RedM resources on Windows. Build a working shop from a visual template and take the Lua with you.">
+  <title>Scout IDE · A RedM workbench for Windows</title>
+  <link rel="icon" href="media/scout.png">
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;background:#181613;color:#fff5e8;font:1.05rem/1.6 system-ui,sans-serif}
+    main,header,footer{width:min(1180px,90%);margin:auto}
+    header,nav,footer,.actions{display:flex;gap:1.4rem;align-items:center;flex-wrap:wrap}
+    header,footer{justify-content:space-between;padding:1.5rem 0}
+    header{border-bottom:1px solid #50443a}
+    strong{display:flex;align-items:center;gap:.55rem;font-size:1.35rem;letter-spacing:-.05em}
+    strong img{width:32px}
+    a{color:inherit;text-underline-offset:.25em}
+    a:hover{color:#ffc69a}
+    a:focus-visible{outline:3px solid #ffce87;outline-offset:6px}
+    section{display:grid;grid-template-columns:4fr 5fr;align-items:center;gap:4%;padding:5rem 0}
+    h1,h2{font:normal clamp(3.2rem,6vw,5.7rem)/.99 Georgia,serif;letter-spacing:-.055em;margin:.25em 0}
+    h2{font-size:clamp(2.4rem,4vw,3.4rem)}
+    small{font:bold .78rem system-ui;letter-spacing:.14em;color:#ff9e83}
+    p,footer{color:#e0d2c3}
+    .primary{background:#ff937b;color:#20130f;font-weight:bold;padding:.85em 1.2em;border-radius:.5rem;text-decoration:none}
+    .primary:hover{background:#ffb09c;color:#20130f}
+    .actions{margin-top:2rem}
+    img{width:100%;height:auto;display:block}
+    .app{display:block;border-radius:10px;overflow:hidden;border:1px solid #62564b;box-shadow:0 20px 55px #0006}
+    article{background:#f3e8d4;color:#241d18;padding:clamp(1.5rem,5vw,4rem);border-radius:16px}
+    article a:hover{color:#81361d}
+    ol{padding-left:1.3rem;line-height:1.65}
+    li{padding:.4em 0}
+    @media(max-width:850px){section{display:block;padding:3rem 0}.app{margin-top:2rem}header,footer,nav{gap:1rem}body{font-size:1rem}}
+  </style>
+</head>
+<body>
+  <header><strong><img src="media/scout.png" width="32" height="32" alt="">Scout IDE</strong><nav aria-label="Resources">
+    <a href="#first-shop">First shop</a>
+    <a href="https://github.com/BryceCanyonCounty/scout-ide/blob/main/docs/beta.md">Setup &amp; help</a>
+    <a href="https://github.com/BryceCanyonCounty/scout-ide">GitHub</a>
+  </nav></header>
+  <main>
+    <section>
+      <div>
+        <small>REDM &nbsp; / &nbsp; WINDOWS X64 &nbsp; / &nbsp; BETA</small>
+        <h1>Build your first RedM shop.</h1>
+        <p>Pick a template, set your prices and watch a simulated sale. Scout writes the Lua and shows you every file before you save. No server or AI required.</p>
+        <div class="actions">
+          <a class="primary" href="https://github.com/BryceCanyonCounty/scout-ide/releases">Windows releases</a>
+          <a href="https://github.com/BryceCanyonCounty/scout-ide/blob/main/docs/first-resource.md">Follow the guide</a>
+        </div>
+      </div>
+      <a class="app" href="media/bakery.webp"><img src="media/bakery.webp" width="1480" height="920" alt="Enlarge Guided Studio showing the bakery catalog, buyer tests and player menu"></a>
+    </section>
+    <article id="first-shop">
+      <h2>Will a buyer with $4 get $5 bread?</h2>
+      <ol>
+        <li>Choose <b>Create something</b>, name it <b>river-bakery</b> and select <b>Shop</b>. Keep <b>Standalone</b>, then choose <b>Design in Studio</b>.</li>
+        <li>Choose <b>Try a purchase</b>. The buyer spends $5 and gets one loaf.</li>
+        <li>Choose <b>Try $1 short</b>. The second buyer keeps all $4 and leaves empty-handed.</li>
+      </ol>
+      <img src="media/receipts.webp" alt="Scout confirms both local simulation outcomes">
+      <h2>Keep the code.</h2>
+      Review the changes, save to a new folder and export a ZIP. Already have a project?
+      <a href="https://github.com/BryceCanyonCounty/scout-ide/blob/main/docs/live-debugging.md">Step through Lua on your private test server</a>.
+    </article>
+  </main>
+  <footer>Scout IDE · BCC Scripts <a href="https://github.com/BryceCanyonCounty/scout-ide/issues/new/choose">Report a problem</a></footer>
+</body>
+</html>

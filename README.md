@@ -14,7 +14,9 @@
   <a href="https://github.com/BryceCanyonCounty/scout-ide/issues/new/choose">Get help on GitHub</a>
 </p>
 
-![Illustrated Bryce Canyon trail beneath a coral sun](docs/media/scout-canyon.webp)
+![Scout's Guided Studio showing the River Bakery catalog, local buyer tests and generated player menu](docs/media/bakery.webp)
+
+**New to modding?** [Make your first sale](docs/first-resource.md) with a simulated buyer. You can try it without writing Lua, connecting a server or installing an AI model.
 
 ## What you can do with Scout
 
@@ -33,6 +35,8 @@ Scout is a RedM workbench from [BCC Scripts](https://github.com/BryceCanyonCount
 ## Get Scout
 
 Start with the [documentation index](docs/README.md) or read the [0.2.0 beta guide](docs/beta.md) for setup, supported workflows and reporting a problem.
+
+[System requirements](docs/beta.md#before-you-install) · [Known limitations](docs/beta.md#known-limitations) · [Crash reporting](docs/beta.md#if-scout-closes-unexpectedly)
 
 **Windows 10 or 11, x64.** Check [GitHub Releases](https://github.com/BryceCanyonCounty/scout-ide/releases) for a published installer. Use the setup `.exe` for a normal desktop install or the `.msi` for managed deployment.
 
