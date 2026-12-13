@@ -72,6 +72,30 @@ const buildMatch = Object.entries(models).find(
 )?.[0]
 const root = 'C:/studio-trial'
 test.skip(!existsSync(exe), 'Build scout-verifier with npm run test:templates to exercise the real Lua engine.')
+// The native verifier reads the same reference for every trial. Build it once
+// per worker, outside click timeouts, and keep the mutable panel files per test.
+let referenceDir: string
+const verifying = new Set<Promise<void>>()
+const verifierEnv = () => ({
+  ...process.env,
+  SCOUT_VERIFIER_DB: join(referenceDir, 'lookup.db'),
+  REDLOOKUP_DATA: resolve('.work/reference-v1'),
+})
+test.beforeAll(() => {
+  test.setTimeout(60000)
+  referenceDir = mkdtempSync(join(tmpdir(), 'scout-reference-'))
+  const seed = spawnSync(exe, [], {
+    input: JSON.stringify({ code: 'return 1', file_path: 'client.lua' }),
+    env: verifierEnv(), encoding: 'utf8', windowsHide: true, timeout: 45000,
+  })
+  if (seed.error) throw seed.error
+  expect(seed.status, seed.stderr).toBe(0)
+})
+test.afterAll(async () => {
+  await Promise.all(verifying)
+  if (referenceDir) rmSync(referenceDir, { recursive: true, force: true, maxRetries: 6 })
+})
+
 let tmp: string
 test.beforeEach(async ({ page }) => {
   tmp = mkdtempSync(join(tmpdir(), 'scout-browser-'))
@@ -116,12 +140,11 @@ test.beforeEach(async ({ page }) => {
           timeout: 18000,
           encoding: 'utf8',
           windowsHide: true,
-          env: {
-            ...process.env,
-            SCOUT_VERIFIER_DB: join(tmp, 'lookup.db'),
-            REDLOOKUP_DATA: resolve('.work/reference-v1'),
-          },
+          env: verifierEnv(),
         }, (error, stdout) => error ? fail(error) : done(stdout))
+        const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
+        verifying.add(closed)
+        void closed.then(() => verifying.delete(closed))
         child.stdin!.on('error', fail)
         child.stdin!.end(JSON.stringify({ code: file.code, file_path: file.path, task: { ...task, scripts } }))
       })
@@ -1489,6 +1512,7 @@ test('Extra prompts run only the connected delivery and reject conflicting contr
 test('Check an activity price before changing a draft and invalidate earlier results after undo', async ({
   page,
 }) => {
+  test.slow()
   await page.setViewportSize({ width: 1480, height: 920 })
   await page.getByRole('button', { name: /Create something/ }).click()
   const wizard = page.getByRole('dialog')
@@ -1577,6 +1601,7 @@ test('Studio points to changed, missing and unsaved code before a creator review
 test('A creator can save a checked draft, reopen it, retest a change and restore the prior version', async ({
   page,
 }) => {
+  test.slow()
   page.setDefaultTimeout(5500)
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   await page.setViewportSize({ width: 1184, height: 736 })
@@ -1618,7 +1643,7 @@ test('A creator can save a checked draft, reopen it, retest a change and restore
     .click()
   await situation.selectOption('full')
   await button('Run test').click()
-  await expect(effects).toContainText('$5 → $5')
+  await expect(effects).toContainText('$5 → $5', { timeout: 18000 })
   await expect(page.locator('.play-report')).toContainText('could not carry')
   await effects.scrollIntoViewIfNeeded()
   await captureStep(page, 'shop-full')
@@ -1686,12 +1711,12 @@ test('A creator can save a checked draft, reopen it, retest a change and restore
   await expect(page.getByRole('spinbutton', { name: 'X', exact: true })).toHaveValue('-326.25')
   await situation.selectOption('exact')
   await button('Run test').click()
-  await expect(effects).toContainText('$3 → $0')
+  await expect(effects).toContainText('$3 → $0', { timeout: 18000 })
   await effects.scrollIntoViewIfNeeded()
   await captureStep(page, 'shop-reopen')
   await button('Undo save').click()
   await expect(price).toHaveValue('5')
   expect((await disk(page)).files).toEqual(initial)
   await button('Run test').click()
-  await expect(effects).toContainText('$5 → $0')
+  await expect(effects).toContainText('$5 → $0', { timeout: 18000 })
 })
