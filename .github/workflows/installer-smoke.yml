@@ -1,0 +1,56 @@
+name: Signed installer smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Successful main Windows signing run ID
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  install:
+    if: >-
+      github.repository == 'BryceCanyonCounty/scout-ide' &&
+      github.ref == 'refs/heads/main' && github.actor == 'AndrewR3K' &&
+      github.triggering_actor == 'AndrewR3K'
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [nsis, msi]
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require a successful main build from this repository
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ inputs.build }}
+        shell: pwsh
+        run: |
+          if ($env:BUILD -notmatch '^[0-9]+$') { throw 'Expected a run ID.' }
+          $r = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $r.conclusion -ne 'success' -or $r.head_branch -ne 'main' -or
+              $r.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or
+              $r.path -ne '.github/workflows/release.yml' -or $r.event -notin 'push','workflow_dispatch' -or
+              $r.head_sha -notmatch '^[a-f0-9]{40}$') { throw 'Unexpected build origin.' }
+          "sha=$($r.head_sha)" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.build }}
+          github-token: ${{ github.token }}
+          name: Scout-Windows-${{ steps.source.outputs.sha }}
+          path: ${{ runner.temp }}/candidate
+      - name: Verify, install, launch, reinstall and remove
+        shell: pwsh
+        env:
+          SIGNING_PUBLISHER: ${{ vars.SIGNING_PUBLISHER }}
+          SCOUT_RUNNER_KIND: ${{ runner.environment }}
+        run: ./scripts/release/test-signed.ps1 -Format ${{ matrix.format }}
