@@ -9,6 +9,7 @@
 <p align="center">
   <a href="#get-scout">Get Scout</a> ·
   <a href="docs/first-resource.md">Build your first resource</a> ·
+  <a href="docs/workbench.md">Workbench guide</a> ·
   <a href="CONTRIBUTING.md">Contribute</a> ·
   <a href="https://github.com/BryceCanyonCounty/scout-ide/issues/new/choose">Get help on GitHub</a>
 </p>
@@ -22,8 +23,10 @@ Scout is a RedM workbench from [BCC Scripts](https://github.com/BryceCanyonCount
 | When you want to… | Use Scout to… |
 | --- | --- |
 | **Find the right native** | Search the bundled RedLookup index offline, inspect signatures and hashes, and jump to local event and export definitions. |
-| **Build with visual tools** | Work on a resource's interface, Lua logic, SQL schema, map zones, and in-game prompts in Resource Studio. |
+| **Build with visual tools** | Start with a shop, stable rental, delivery, welcome zone, crafting bench or conversation. Change the same script through its map, catalog, menu, Lua and storage settings. |
 | **Shorten the test loop** | Run Lua in the offline simulator, preview browser-based game UI (NUI), or use Live Reload with the companion resource on a test server. |
+| **Debug live Lua** | [Attach to FXServer or RedM](docs/live-debugging.md) on a private local server. Set breakpoints, step through a resource and inspect locals, watches and the call stack. |
+| **Extend Scout** | [Install or write local Lua plugins](docs/plugins.md) for palette commands, diagnostics, panels, reviewed edits and live pause events. Try Resource Notes under **Tools → Plugins**. |
 | **Work with AI** | Ask Scout about workspace code, attach files or native references, and review edits in a diff. Use the built-in [Scout 1](https://huggingface.co/BCCScripts/scout-1) model, which runs on your PC and installs from **Settings → Models**, or a cloud provider with your own API key. |
 | **Package a resource** | Review changes with the Git tools, inspect the package contents, and export a ZIP for distribution. |
 
@@ -42,11 +45,15 @@ npm.cmd ci
 
 ## Try it with a resource
 
-1. Choose **Open Folder** and select a RedM resource directory. To start fresh, open an empty folder and choose **New Resource**.
-2. Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and search for `PLAYER_PED_ID` to see its signature and native hash.
-3. Open a Lua file and press <kbd>F5</kbd> to run it in the simulator. Start with the short Lua example in the [first-resource guide](docs/first-resource.md).
+1. Choose **Create something**, name your draft `river-bakery` and select **Shop**. Keep **Standalone** and choose **Design in Studio**. You can start without a server folder.
+2. Change a product price and look at the player menu. Choose **Try a purchase** to run a simulated order in Scout Desktop. Try **Full bag** and check the result.
+3. Follow [Build your first resource](docs/first-resource.md) to save a copy, inspect the Lua and package the script. For an existing resource use **Change a script** and make a practice copy first.
 
-The bundled native index and simulator work offline. You can try both without an FXServer instance or a model download.
+See the [implementation and test record](docs/implementation.md), [local model comparisons](docs/evaluation/README.md), and [usability exercises](docs/usability/README.md).
+
+New Scout 1 downloads use [Studio v5](https://huggingface.co/BCCScripts/scout-1/tree/studio-v5). Existing files stay in place. Stop the local model and choose **Settings → Models → File details → Check installed file** to identify your build and see its test results.
+
+The bundled native index and simulator work offline. You can use them without a model download. See [the workbench guide](docs/workbench.md) for file editing and review, [Studio and Scout](docs/studio.md) for the behavior of generated resources and [live debugging](docs/live-debugging.md) for a private server session.
 
 ## Contribute
 

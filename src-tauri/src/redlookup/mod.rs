@@ -1,5 +1,7 @@
 pub mod data;
 
+pub mod request;
+
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,56 @@ pub struct RedLookupEntry {
     pub return_type: Option<String>,
     pub examples_json: Option<String>,
     pub extra_json: Option<String>,
+}
+
+impl RedLookupEntry {
+    /// One line a model can write a call from: `NAME 0xHASH (name: type, ...) -> type [side]`,
+    /// then the start of the description when there is one.
+    pub fn one_line(&self, about_chars: usize) -> String {
+        let params = self
+            .params_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
+            .map(|list| {
+                list.iter()
+                    .map(|p| {
+                        format!(
+                            "{}: {}",
+                            p.get("name").and_then(|v| v.as_str()).unwrap_or("p"),
+                            p.get("type").and_then(|v| v.as_str()).unwrap_or("any")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let mut out = format!("{} {}", self.name, self.hash_hex);
+        if self.kind == "native" {
+            out.push_str(&format!(" ({}) -> {}", params, self.return_type.as_deref().unwrap_or("void")));
+        } else {
+            out.push_str(&format!(" [{}]", self.kind));
+        }
+        if let Some(side) = self.apiset.as_deref().filter(|s| !s.is_empty()) {
+            out.push_str(&format!(" [{}]", side));
+        }
+        if let Some(hint) = self.key_hint.as_deref().filter(|s| !s.is_empty()) {
+            out.push_str(&format!(" key: {}", hint));
+        }
+        let about: String = self
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(about_chars)
+            .collect();
+        if !about.is_empty() {
+            out.push_str(&format!(" -- {}", about));
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,10 +636,86 @@ impl RedLookupEngine {
             sql.push_str(&format!(" ORDER BY LENGTH(name) ASC, id ASC LIMIT {}", cap));
             let mut fb = conn.prepare(&sql)?;
             let fb_rows = fb.query_map(rusqlite::params_from_iter(binds.iter()), map_entry)?;
-            return Ok(fb_rows.filter_map(|r| r.ok()).collect());
+            let all_words: Vec<RedLookupEntry> = fb_rows.filter_map(|r| r.ok()).collect();
+            if !all_words.is_empty() || words.len() < 2 {
+                return Ok(all_words);
+            }
+
+            // No name holds every word ("train carriage detach"): rank the names that hold
+            // some of them, most words first, so a search in plain language still finds
+            // `_DETACH_WAGON_ENTITY_FROM_TRAIN` and `GET_TRAIN_CARRIAGE`.
+            // Filler ("from", "with") is part of many names and would outweigh the words that
+            // say what the search is for.
+            let words: Vec<String> = words
+                .into_iter()
+                .filter(|w| w.chars().count() >= 3 && !REQUEST_STOP_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+                .collect();
+            if words.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut sql = String::from(
+                "SELECT id, kind, name, camel_name, namespace, hash_hex, hash_signed, hash_unsigned,
+                        key_hint, apiset, build, image, description, params_json, return_type,
+                        examples_json, extra_json
+                 FROM entries
+                 WHERE (?1 IS NULL OR kind = ?1)
+                   AND (?2 IS NULL OR namespace = ?2)
+                   AND (",
+            );
+            let mut binds: Vec<Option<String>> = vec![kind_opt.map(str::to_string), ns_opt.map(str::to_string)];
+            for (i, w) in words.iter().enumerate() {
+                let n = binds.len() + 1;
+                if i > 0 {
+                    sql.push_str(" OR ");
+                }
+                sql.push_str(&format!("name LIKE ?{n} OR key_hint LIKE ?{n}"));
+                binds.push(Some(format!("%{}%", w)));
+            }
+            sql.push(')');
+            let mut any = conn.prepare(&sql)?;
+            let candidates: Vec<RedLookupEntry> = any
+                .query_map(rusqlite::params_from_iter(binds.iter()), map_entry)?
+                .filter_map(|r| r.ok())
+                .collect();
+            return Ok(rank_by_words(candidates, &words, limit.clamp(1, 200)));
         }
 
         Ok(results)
+    }
+
+    /// The natives a request written in plain words is about, best first. See `request`.
+    ///
+    /// The models that most need a native's real name and hash are the ones least likely to
+    /// search for it well, so the harness looks these up and hands them over with the request.
+    pub fn natives_for_request(&self, text: &str, limit: usize) -> Result<Vec<RedLookupEntry>> {
+        let terms = request::request_terms(text);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut ids: Vec<i64> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, name FROM entries WHERE kind = 'native' ORDER BY id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for (id, name) in rows.filter_map(|r| r.ok()) {
+                ids.push(id);
+                names.push(name);
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, name, camel_name, namespace, hash_hex, hash_signed, hash_unsigned,
+                    key_hint, apiset, build, image, description, params_json, return_type,
+                    examples_json, extra_json
+             FROM entries WHERE id = ?1",
+        )?;
+        let mut out = Vec::new();
+        for at in request::rank(&names, &terms, limit) {
+            if let Ok(entry) = stmt.query_row(params![ids[at]], map_entry) {
+                out.push(entry);
+            }
+        }
+        Ok(out)
     }
 
     pub fn lookup_exact(&self, token: &str) -> Result<Option<RedLookupEntry>> {
@@ -623,6 +751,61 @@ impl RedLookupEngine {
         )?;
         let mut rows = stmt.query_map(params![trimmed], map_entry)?;
         Ok(rows.next().and_then(|r| r.ok()))
+    }
+
+    /// True when a native has this name, however it is written: `GET_TRAIN_CARRIAGE`,
+    /// `GetTrainCarriage`, with or without the leading underscore.
+    pub fn native_named(&self, written: &str) -> Result<bool> {
+        let plain: String = written.chars().filter(|c| *c != '_').collect::<String>().to_ascii_lowercase();
+        if plain.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let found: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE kind = 'native' AND REPLACE(LOWER(name), '_', '') = ?1)",
+            params![plain],
+            |r| r.get(0),
+        )?;
+        Ok(found != 0)
+    }
+
+    /// The natives with this name, however it is written (see `native_named`). A name can
+    /// have two: the game's own native and a Cfx one for the server.
+    pub fn natives_named(&self, written: &str) -> Result<Vec<RedLookupEntry>> {
+        let plain: String = written.chars().filter(|c| *c != '_').collect::<String>().to_ascii_lowercase();
+        if plain.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, name, camel_name, namespace, hash_hex, hash_signed, hash_unsigned,
+                    key_hint, apiset, build, image, description, params_json, return_type,
+                    examples_json, extra_json
+             FROM entries WHERE kind = 'native' AND REPLACE(LOWER(name), '_', '') = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![plain], map_entry)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Names of the natives whose name holds every one of `words` (plain letters and digits).
+    pub fn natives_with_words(&self, words: &[String]) -> Result<Vec<String>> {
+        let words: Vec<String> = words
+            .iter()
+            .map(|w| w.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from("SELECT name FROM entries WHERE kind = 'native'");
+        for i in 0..words.len() {
+            sql.push_str(&format!(" AND name LIKE ?{}", i + 1));
+        }
+        let binds: Vec<String> = words.iter().map(|w| format!("%{}%", w)).collect();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     pub fn resolve_batch(&self, tokens: &[String]) -> Result<Vec<SymbolResolution>> {
@@ -809,6 +992,62 @@ fn build_fts_query(input: &str) -> String {
     }
 }
 
+/// Order entries by how many of `words` their name (or key) holds, then shortest name first.
+/// A word that few of the entries hold counts for more than one most of them hold.
+/// When three or more entries hold the most words any entry holds, only those come back: the
+/// ones that hold fewer would only be noise after them.
+fn rank_by_words(entries: Vec<RedLookupEntry>, words: &[String], limit: usize) -> Vec<RedLookupEntry> {
+    let holds = |e: &RedLookupEntry, w: &str| {
+        let w = w.to_ascii_uppercase();
+        e.name.to_ascii_uppercase().contains(&w)
+            || e.key_hint.as_deref().is_some_and(|k| k.to_ascii_uppercase().contains(&w))
+    };
+    let weights: Vec<f64> = words
+        .iter()
+        .map(|w| {
+            let n = entries.iter().filter(|e| holds(e, w)).count().max(1);
+            1.0 + 1.0 / n as f64
+        })
+        .collect();
+    let mut ranked: Vec<(usize, f64, RedLookupEntry)> = entries
+        .into_iter()
+        .map(|e| {
+            let held: Vec<f64> = words.iter().zip(&weights).filter(|(w, _)| holds(&e, w)).map(|(_, wt)| *wt).collect();
+            (held.len(), held.iter().sum(), e)
+        })
+        .collect();
+    let most = ranked.iter().map(|r| r.0).max().unwrap_or(0);
+    if most > 1 && ranked.iter().filter(|r| r.0 == most).count() >= 3 {
+        ranked.retain(|r| r.0 == most);
+    }
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.2.name.len().cmp(&b.2.name.len()))
+            .then(a.2.id.cmp(&b.2.id))
+    });
+    ranked.into_iter().take(limit).map(|(_, _, e)| e).collect()
+}
+
+/// Words that say nothing about which native a request needs.
+const REQUEST_STOP_WORDS: &[&str] = &[
+    "about", "after", "again", "also", "always", "another", "anything", "appreciated", "around", "because",
+    "been", "before", "being", "below", "best", "between", "both", "build", "call", "called", "calls",
+    "cannot", "change", "changes", "check", "code", "could", "create", "currently", "days", "different",
+    "does", "doing", "done", "dont", "down", "each", "else", "error", "errors", "even", "every", "example",
+    "file", "files", "find", "fine", "first", "from", "function", "functions", "game", "given", "give",
+    "going", "good", "have", "having", "hello", "help", "here", "hope", "into", "issue", "issues", "just",
+    "keep", "know", "knowledge", "like", "line", "lines", "look", "make", "makes", "making", "many",
+    "message", "more", "most", "much", "name", "native", "natives", "need", "needs", "never", "only",
+    "other", "over", "please", "problem", "question", "read", "really", "redm", "resolve", "resource",
+    "right", "same", "scout", "script", "scripts", "should", "show", "some", "something", "sort", "still",
+    "stuck", "such", "suggestions", "sure", "take", "tell", "than", "thanks", "that", "their", "them",
+    "then", "there", "these", "they", "thing", "things", "this", "those", "through", "time", "tried",
+    "trying", "under", "until", "used", "using", "very", "want", "wanted", "what", "when", "where",
+    "which", "while", "whole", "will", "with", "without", "work", "working", "works", "would", "write",
+    "wrong", "your",
+];
+
 fn sanitize_lua_ident(name: &str, idx: usize) -> String {
     let clean: String = name
         .chars()
@@ -854,20 +1093,28 @@ mod tests {
     }
 
     #[test]
-    fn ingests_local_redlookup_data_if_present() {
-        let local_data = PathBuf::from(r"C:\Users\blood\Development\redlookup\public\data");
-        if !local_data.exists() {
-            return;
+    fn ingests_the_supplied_redlookup_data() {
+        let bundled=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/redlookup-data");
+        check_ingestion(&bundled,true);
+        if let Some(dir)=std::env::var_os("SCOUT_TEST_REDLOOKUP_DATA"){
+            check_ingestion(Path::new(&dir),false);
         }
-        let tmp_db = std::env::temp_dir().join("scout_ide_test_redlookup.db");
-        let _ = fs::remove_file(&tmp_db);
+    }
+
+    fn check_ingestion(local_data:&Path,bundled:bool) {
+        let fixture=tempfile::tempdir().unwrap();
+        let tmp_db = fixture.path().join("index.db");
+        let controls:Vec<Value>=serde_json::from_slice(&fs::read(local_data.join("controls/data.json")).unwrap()).unwrap();
+        assert!(!controls.is_empty() && controls.iter().all(|c|c["name"].as_str().is_some_and(|s|!s.is_empty())));
         let engine = RedLookupEngine::open(tmp_db.clone()).expect("open db");
         let stats = engine.ingest_from_data_dir(&local_data).expect("ingest");
         assert!(stats.total > 25000, "expected >25k entries, got {}", stats.total);
         assert!(stats.natives > 7000);
         assert!(stats.objects > 18000);
         assert!(stats.peds > 1900);
-        assert!(stats.controls > 800);
+        // Alternate snapshots may consolidate duplicate definitions. The complete input must survive.
+        assert_eq!(stats.controls,controls.len() as i64);
+        if bundled { assert!(stats.controls>800); }
         assert!(stats.blips > 500);
         assert!(stats.vehicles > 100);
 
@@ -882,7 +1129,7 @@ mod tests {
         assert!(native.is_some());
         assert_eq!(native.unwrap().name, "WAIT");
 
-        let _ = fs::remove_file(&tmp_db);
+        drop(engine);
     }
 
     #[test]
@@ -906,6 +1153,101 @@ mod tests {
         assert!(names("set weather").contains(&"SET_WEATHER_TYPE".to_string()));
         assert_eq!(names("CREATE_PED").first().map(String::as_str), Some("CREATE_PED"));
 
+        // No name holds all three words: the ones that hold two come back, not nothing.
+        let loose = names("train carriage detach");
+        assert!(loose.contains(&"GET_TRAIN_CARRIAGE".to_string()), "{loose:?}");
+        assert!(loose.contains(&"_DETACH_WAGON_ENTITY_FROM_TRAIN".to_string()), "{loose:?}");
+        // Filler words do not pull in every `..._FROM_...` native, and what comes back is
+        // about trains.
+        let phrase = names("detach carriage from train");
+        assert!(phrase.contains(&"_DETACH_WAGON_ENTITY_FROM_TRAIN".to_string()), "{phrase:?}");
+        assert!(phrase.iter().all(|n| n.contains("TRAIN")), "{phrase:?}");
+        // Still nothing for words no name holds.
+        assert!(names("zzqx vvkw").is_empty());
+
+        let _ = fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn a_request_in_plain_language_finds_its_natives() {
+        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("redlookup-data");
+        if !data.join("natives").is_dir() {
+            return;
+        }
+        let tmp_db = std::env::temp_dir().join(format!("scout_ide_request_{}.db", std::process::id()));
+        let _ = fs::remove_file(&tmp_db);
+        let engine = RedLookupEngine::open(tmp_db.clone()).expect("open db");
+        engine.ingest_from_data_dir(&data).expect("ingest");
+        let found = |request: &str| -> Vec<String> {
+            engine.natives_for_request(request, 24).unwrap().into_iter().map(|e| e.name).collect()
+        };
+
+        let names = found(
+            "My script revolves around trains. I've been stuck trying to re-attach a carriage to a train \
+             or force a carriage to move independently, for a custom train configuration. Teleporting \
+             the carriage down the railroad works but walking inside is an issue.",
+        );
+        // What the request keeps naming comes first; a word it says once does not crowd that out.
+        assert!(names.iter().take(3).any(|n| n == "GET_TRAIN_CARRIAGE"), "{names:?}");
+        assert!(names.iter().take(8).all(|n| n.contains("TRAIN")), "{names:?}");
+        assert!(names.contains(&"_DETACH_WAGON_ENTITY_FROM_TRAIN".to_string()), "{names:?}");
+        assert!(names.iter().all(|n| !n.contains("CONSTRAINED")), "{names:?}");
+        assert!(names.len() <= 24);
+
+        // Requests that never name a native still get the ones scripters use for the job.
+        let wanted: [(&str, &[&str]); 9] = [
+            ("How do I spawn a horse next to the player that they can ride?", &["CREATE_PED", "SET_PED_ONTO_MOUNT"]),
+            ("How do I add a map blip for my shop at some coords and give it a name?", &["BLIP_ADD_FOR_COORDS", "_SET_BLIP_NAME"]),
+            ("Show a 'Press G to open' prompt when the player is near a door, and run my function when they press it.", &["_UI_PROMPT_SET_ENABLED", "_UI_PROMPT_SET_CONTROL_ACTION", "IS_CONTROL_JUST_PRESSED"]),
+            ("How do I set the weather to rain for everyone on the server?", &["SET_WEATHER_TYPE"]),
+            ("How do I make the player's ped invincible while they are in my safe zone?", &["SET_ENTITY_INVINCIBLE", "SET_PLAYER_INVINCIBLE"]),
+            ("Print the player's coords and heading when they type /pos.", &["GET_ENTITY_COORDS", "GET_ENTITY_HEADING"]),
+            ("Give the player a cattleman revolver with 12 bullets from a server command.", &["GIVE_WEAPON_TO_PED", "REGISTER_COMMAND"]),
+            ("How do I freeze the time of day at noon for all players?", &["PAUSE_CLOCK", "SET_CLOCK_TIME"]),
+            ("Spawn a wagon with two horses hitched to it in front of the player.", &["_CREATE_DRAFT_VEHICLE"]),
+        ];
+        for (request, natives) in wanted {
+            let names = found(request);
+            for native in natives {
+                assert!(names.iter().any(|n| n == native), "{request}\n  wants {native} in {names:?}");
+            }
+        }
+
+        // Nothing to look up in small talk, or in words every other native has.
+        assert!(found("thanks, that works now").is_empty());
+        assert!(found("what does this file do?").is_empty());
+        assert!(found("can you give me an example and show the next one?").is_empty());
+
+        let _ = fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn every_concept_points_at_words_natives_really_have() {
+        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("redlookup-data");
+        if !data.join("natives").is_dir() {
+            return;
+        }
+        let tmp_db = std::env::temp_dir().join(format!("scout_ide_concepts_{}.db", std::process::id()));
+        let _ = fs::remove_file(&tmp_db);
+        let engine = RedLookupEngine::open(tmp_db.clone()).expect("open db");
+        engine.ingest_from_data_dir(&data).expect("ingest");
+        for said in [
+            "spawn", "despawn", "horse", "npc", "noon", "freeze", "rain", "godmode", "revolver", "bullet", "wagon",
+            "carriage", "attach", "position", "facing", "teleport", "marker", "button", "emote", "heal", "revive",
+            "camera", "music", "prop", "unlock", "burn", "explode", "clothes", "invisible", "killed", "synced",
+            "passenger", "canoe", "smoke", "handcuff",
+        ] {
+            let term = &request::request_terms(said)[0];
+            for (name_word, weight) in term.looks_for.iter().filter(|(_, weight)| *weight < 1.0) {
+                let _ = weight;
+                let holds = engine.natives_with_words(std::slice::from_ref(name_word)).unwrap();
+                assert!(
+                    holds.iter().any(|n| n.split('_').any(|w| request::is_word(w, name_word))),
+                    "'{said}' points at {name_word}, which no native has"
+                );
+            }
+            assert!(term.looks_for.iter().any(|(_, weight)| *weight < 1.0), "'{said}' should mean something");
+        }
         let _ = fs::remove_file(&tmp_db);
     }
 }

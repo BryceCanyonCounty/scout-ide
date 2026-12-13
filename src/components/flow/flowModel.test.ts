@@ -46,17 +46,17 @@ describe('compileSqlSchema', () => {
     expect(sql).toContain('    `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP');
     expect(sql).toContain('    PRIMARY KEY (`id`)');
     expect(sql).toContain("`status` VARCHAR(64) NOT NULL DEFAULT 'active'");
-    expect(sql.match(/CREATE TABLE/g)).toHaveLength(2);
-    expect(sql.match(/ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;/g)).toHaveLength(2);
+    expect(sql.match(/CREATE TABLE/g)).toHaveLength(3);
+    expect(sql.match(/ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;/g)).toHaveLength(3);
   });
 });
 
 describe('compileServerDbLua', () => {
-  it('uses MySQL.prepare / MySQL.insert with placeholders for oxmysql', () => {
+  it('uses MySQL.query / MySQL.insert with placeholders for oxmysql', () => {
     const lua = compileServerDbLua(DEFAULT_SQL_TABLES, 'oxmysql');
     expect(lua).toContain("-- Make sure '@oxmysql/lib/MySQL.lua' is listed");
     expect(lua).toContain('function DB.GetScoutOutfitterOrders(char_id)');
-    expect(lua).toContain('MySQL.prepare.await([[SELECT * FROM `scout_outfitter_orders` WHERE `char_id` = ?]], { char_id })');
+    expect(lua).toContain('MySQL.query.await([[SELECT * FROM `scout_outfitter_orders` WHERE `char_id` = ?]], { char_id })');
     // Auto-increment and timestamp columns are filled in by the database, not passed in.
     expect(lua).toContain('function DB.InsertScoutOutfitterOrders(char_id, item_name, price)');
     expect(lua).toContain(
@@ -133,7 +133,7 @@ describe('compileFlowToLua', () => {
     ).clientLua;
     expect(good).toContain('local PROMPT_COORDS = vector3(1, 2.5, -3)');
     expect(good).toContain('        if dist < 4 then');
-    expect(good).toContain("RegisterPrompt('Open', 0xCEFD9220, 1, 1, true, 'hold'");
+    expect(good).toContain("RegisterPrompt('Open', 0xCEFD9220, 1, 1, true, 'customhold'");
 
     const bad = compileFlowToLua(
       [step('trigger_prompt', { coords: 'a, b', distance: 'far', controlHash: 'G); os.exit(', label: '' })],
@@ -169,10 +169,10 @@ describe('compileFlowToLua', () => {
     expect(serverLua).toContain('    local charId = tostring(character.charIdentifier)');
     expect(serverLua).toContain("    if character.job ~= 'sheriff' then return end");
     // A negative amount is still a charge of 25, never a payment.
-    expect(serverLua).toContain('    if character.money < 25 then return end');
-    expect(serverLua).toContain('    character.removeCurrency(0, 25)');
-    expect(serverLua).toContain('    character.addCurrency(1, 10)');
-    expect(serverLua).toContain("    exports.vorp_inventory:subItem(src, 'bread', 2)");
+    expect(serverLua).toContain("if before and before < 25 then return reject('funds'");
+    expect(serverLua).toContain('character.removeCurrency(0, 25)==false then return end');
+    expect(serverLua).toContain('character.addCurrency(1, 10)==false then return end');
+    expect(serverLua).toContain("exports.vorp_inventory:subItem(src, 'bread', 2)==false then return end");
     expect(clientLua).toContain("TriggerEvent('vorp:TipRight', payload.message or 'Item added to your satchel!', 4000)");
   });
 
@@ -224,17 +224,10 @@ describe('compileFlowToLua', () => {
     expect(serverLua).not.toContain('Before this works');
   });
 
-  it('writes TODOs instead of guessing for a framework it has no calls for', () => {
-    const { serverLua } = compileFlowToLua(
-      [step('trigger_command'), step('fw_session', { requireJob: 'law' }), step('fw_money'), step('fw_item')],
-      'bcc',
-      'oxmysql',
-      'shop'
-    );
-    expect(serverLua).toContain("    local charId = GetPlayerIdentifierByType(src, 'license') or tostring(src)");
-    expect(serverLua).toContain("    -- TODO: only let players with the job 'law' continue.");
-    expect(serverLua).toContain('    -- TODO: take 25 cash from the character (charId).');
-    expect(serverLua).toContain("    -- TODO: give 1 x 'saddlebag' to the player.");
+  it('blocks unsupported operations before generation', () => {
+    for (const kind of ['fw_session','fw_money','fw_item'] as const) {
+      expect(()=>compileFlowToLua([step('trigger_command'),step(kind,{requireJob:'law'})],'bcc','oxmysql','shop')).toThrow(/support/);
+    }
   });
 
   it('writes database steps with cleaned names and parameters', () => {
@@ -250,12 +243,12 @@ describe('compileFlowToLua', () => {
       'shop'
     );
     expect(serverLua).toContain(
-      '    response.rows = MySQL.prepare.await([[SELECT * FROM `ordersDROPTABLEusers` WHERE `char_id` = ? LIMIT 20]], { charId })'
+      '    response.rows = MySQL.query.await([[SELECT * FROM `ordersDROPTABLEusers` WHERE `char_id` = ? LIMIT 20]], { charId })'
     );
     expect(serverLua).toContain(
       "    response.insertId = MySQL.insert.await([[INSERT INTO `orders` (`char_id`, `itemname`, `price`) VALUES (?, ?, ?)]], { charId, data.itemname or 'itemname', data.price or 'price' })"
     );
-    expect(serverLua).toContain("    MySQL.update.await([[UPDATE `orders` SET `status` = ? WHERE `char_id` = ?]], { 'it\\'s done', charId })");
+    expect(serverLua).toContain("response.affectedRows = MySQL.update.await([[UPDATE `orders` SET `status` = ? WHERE `char_id` = ?]], { 'it\\'s done', charId })");
   });
 
   it('uses FeatherSQL for database steps when chosen', () => {
@@ -280,6 +273,10 @@ describe('compileFlowToLua', () => {
   it.each(FLOW_TEMPLATES.map((t) => [t.id, t] as const))('compiles the %s template for every framework', (_id, tpl) => {
     const { nodes } = tpl.build();
     for (const fw of ['feather', 'vorp', 'rsg', 'bcc'] as const) {
+      if (fw==='bcc' && nodes.some(n=>n.kind==='fw_money')) {
+        expect(()=>compileFlowToLua(nodes, fw, 'oxmysql','shop')).toThrow();
+        continue;
+      }
       const { clientLua, serverLua } = compileFlowToLua(nodes, fw, 'oxmysql', 'shop');
       expect(serverLua.match(/^RegisterNetEvent\(/gm)).toHaveLength(1);
       expect(clientLua.match(/^RegisterNetEvent\(/gm)).toHaveLength(1);

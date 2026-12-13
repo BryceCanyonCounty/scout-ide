@@ -125,13 +125,12 @@ pub fn list_all_workspace_files(root: &Path, limit: usize) -> Vec<QuickFileEntry
     };
 
     for entry in WalkDir::new(root)
-        .max_depth(6)
         .into_iter()
         .filter_entry(|e| {
             let n = e.file_name().to_string_lossy();
             !matches!(
                 n.as_ref(),
-                "node_modules" | ".git" | "target" | "dist" | ".nuxt" | "cache" | ".cache" | "stream"
+                "node_modules" | ".git" | ".scout" | "raw_corpus" | "target" | "dist" | ".nuxt" | "cache" | ".cache" | "stream"
             )
         })
         .filter_map(|e| e.ok())
@@ -190,7 +189,24 @@ pub fn write_text_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, content).with_context(|| format!("Could not write {}", path.display()))
+    atomic_write(path, content.as_bytes())
+}
+
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("Missing destination folder")?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.is_file() || meta.permissions().readonly() {
+            bail!("{} is not a writable regular file", path.display());
+        }
+    }
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(content)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)
+        .with_context(|| format!("Could not replace {}", path.display()))?;
+    Ok(())
 }
 
 pub fn read_file_data_url(path: &Path) -> Result<String> {
@@ -233,7 +249,14 @@ pub fn create_new_file(path: &Path, initial_content: &str) -> Result<()> {
     if path.exists() {
         bail!("File already exists: {}", path.display());
     }
-    write_text_file(path, initial_content)
+    use std::io::Write;
+    let parent=path.parent().context("Missing destination folder")?;
+    fs::create_dir_all(parent)?;
+    let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(initial_content.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path).map_err(|e|e.error).with_context(||format!("Could not create the new file {}",path.display()))?;
+    Ok(())
 }
 
 pub fn create_new_folder(path: &Path) -> Result<()> {
@@ -316,12 +339,11 @@ pub fn search_in_workspace(
 
     let mut hits = Vec::new();
     for entry in WalkDir::new(root)
-        .max_depth(7)
         .into_iter()
         .filter_entry(|e| {
             !matches!(
                 e.file_name().to_string_lossy().as_ref(),
-                "node_modules" | ".git" | "target" | "dist" | ".nuxt" | "cache" | "stream"
+                "node_modules" | ".git" | ".scout" | "raw_corpus" | "target" | "dist" | ".nuxt" | "cache" | "stream"
             )
         })
         .filter_map(|e| e.ok())
@@ -409,12 +431,11 @@ pub fn replace_in_workspace(
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         for entry in WalkDir::new(root)
-            .max_depth(7)
             .into_iter()
             .filter_entry(|e| {
                 !matches!(
                     e.file_name().to_string_lossy().as_ref(),
-                    "node_modules" | ".git" | "target" | "dist" | ".nuxt" | "cache" | "stream"
+                    "node_modules" | ".git" | ".scout" | "raw_corpus" | "target" | "dist" | ".nuxt" | "cache" | "stream"
                 )
             })
             .filter_map(|e| e.ok())
@@ -447,7 +468,7 @@ pub fn replace_in_workspace(
     let mut replacements = 0usize;
     let mut changed_paths = Vec::new();
     let mut failed = Vec::new();
-    let mut checkpoint_ids = Vec::new();
+    let mut pending = Vec::new();
 
     // One file failing (locked by the server, read-only) must not hide what happened to the
     // others: every file is tried, and the result says which changed and which did not.
@@ -467,24 +488,18 @@ pub fn replace_in_workspace(
             continue;
         }
         let path_text = p.to_string_lossy().to_string();
-        let undo_id = match undo_copies.map(|store| store.capture(&p, "replace_in_files")) {
-            Some(Ok(cp)) => Some(cp.id),
-            Some(Err(e)) => {
-                failed.push(ReplaceFailure { path: path_text, reason: format!("{:#}", e) });
-                continue;
-            }
-            None => None,
-        };
-        match fs::write(&p, updated) {
-            Ok(()) => {
-                files_changed += 1;
-                replacements += count;
-                changed_paths.push(path_text);
-                checkpoint_ids.extend(undo_id);
-            }
-            Err(e) => failed.push(ReplaceFailure { path: path_text, reason: e.to_string() }),
+        if fs::metadata(&p)?.permissions().readonly() {
+            failed.push(ReplaceFailure { path: path_text, reason: "File is read-only".into() });
+            continue;
         }
+        pending.push(crate::harness::checkpoints::FileEdit { path: path_text.clone(), expected: Some(content), content: updated });
+        changed_paths.push(path_text);
+        files_changed += 1;
+        replacements += count;
     }
+    let scratch = CheckpointStore::new();
+    let checkpoint_ids = undo_copies.unwrap_or(&scratch).commit(pending, "replace_in_files")?
+        .into_iter().map(|cp| cp.id).collect();
 
     Ok(ReplaceResult {
         files_changed,
@@ -570,7 +585,7 @@ fn scaffold_resource_files(
         ""
     };
 
-    // Only the Job or Shop starter keeps data in a database. Requiring oxmysql in the others
+    // Only the legacy reward example keeps data in a database. Requiring oxmysql in the others
     // would stop them from starting on a server that does not have it.
     let uses_db = template == "economy";
     let db_script = if uses_db { "    '@oxmysql/lib/MySQL.lua',\n" } else { "" };
@@ -657,33 +672,14 @@ fn scaffold_resource_files(
     })
 }
 
-/// Creates the resource and, in a server folder, adds `ensure <name>` to server.cfg so the
-/// new script still starts after the server restarts. Without that line it only runs while
-/// Live Reload has started it, and is gone on the next start.
+/// Create only the files. Enabling the resource is a separate, reviewable action.
 pub fn scaffold_redm_resource(
     workspace_root: &Path,
     name: &str,
     framework: &str,
     template: &str,
 ) -> Result<ScaffoldResult> {
-    let mut result = scaffold_resource_files(workspace_root, name, framework, template)?;
-    let in_server = workspace_root.join("resources").is_dir();
-    if !in_server {
-        return Ok(result);
-    }
-    let Some(cfg) = crate::hmr::find_server_cfg(workspace_root) else {
-        return Ok(result);
-    };
-    let resource_name = Path::new(&result.resource_dir)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_string();
-    // The files are made; a server.cfg that cannot be written is not a reason to fail.
-    if let Ok(true) = crate::hmr::ensure_in_server_cfg_with_note(&cfg, &resource_name, "Added by Scout IDE when you created this resource") {
-        result.added_to_server_cfg = Some(cfg.to_string_lossy().to_string());
-    }
-    Ok(result)
+    scaffold_resource_files(workspace_root, name, framework, template)
 }
 
 #[cfg(test)]
@@ -713,16 +709,14 @@ mod tests {
     }
 
     #[test]
-    fn a_new_resource_in_a_server_folder_starts_with_the_server() {
+    fn a_new_resource_does_not_modify_the_running_server() {
         let dir = temp_dir("scaffold_cfg");
         fs::create_dir_all(dir.join("resources")).unwrap();
         fs::write(dir.join("server.cfg"), "ensure chat\n").unwrap();
 
         let made = scaffold_redm_resource(&dir, "Wild West Show", "standalone", "interactive").unwrap();
-        assert!(made.added_to_server_cfg.is_some());
-        let cfg = fs::read_to_string(dir.join("server.cfg")).unwrap();
-        assert!(cfg.contains("\nensure wild-west-show\n"), "{cfg}");
-        assert_eq!(cfg.matches("ensure wild-west-show").count(), 1);
+        assert!(made.added_to_server_cfg.is_none());
+        assert_eq!(fs::read_to_string(dir.join("server.cfg")).unwrap(),"ensure chat\n");
 
         // Already listed: left alone.
         fs::write(dir.join("server.cfg"), "ensure chat\nensure camp\n").unwrap();
@@ -737,6 +731,22 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&solo);
+    }
+
+    #[test]
+    fn all_801_replacements_are_retained_and_conflicts_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..801 { fs::write(dir.path().join(format!("{i}.lua")), "before").unwrap(); }
+        let store = CheckpointStore::new();
+        let res = replace_in_workspace(dir.path(), "before", "after", true, false, None, None, Some(&store)).unwrap();
+        assert_eq!(res.checkpoint_ids.len(), 801);
+        assert_eq!(store.list().len(), 801);
+        let changed = dir.path().join("100.lua");
+        fs::write(&changed, "manual").unwrap();
+        let undo = store.revert_batch(&res.checkpoint_ids);
+        assert_eq!(undo.restored.len(), 800);
+        assert_eq!(undo.failed.len(), 1);
+        assert_eq!(fs::read_to_string(changed).unwrap(), "manual");
     }
 
     #[test]

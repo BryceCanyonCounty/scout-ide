@@ -1,0 +1,7440 @@
+{
+  "records": {
+    "original": {
+      "harness": "adc8407dd77f4c025b180dc95eac71ec2a600363474e9f2d452a723c0cc9da0c",
+      "models": {
+        "Base": {
+          "weights": "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f",
+          "grades": "ea063f0acc6f091bd780e69aa69fdd77c237a19fc608cec883703661c4edfbee",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 1,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "edit_file": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 8
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 1,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 3,
+              "recovered": 0,
+              "withToolError": 5,
+              "tools": {
+                "discover_tools": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "edit_file": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "glob_files": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 6
+                },
+                "load_skill": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 16,
+                  "calls": 36
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "write_file": {
+                  "ok": 0,
+                  "calls": 1
+                }
+              }
+            }
+          }
+        },
+        "Installed": {
+          "weights": "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177",
+          "grades": "b28eea546c732b656d15b6e67f28a52adcf44bd63f96b1f6f0b0d275374e50bc",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 1,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 17,
+              "recovered": 1,
+              "withToolError": 31,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 6
+                },
+                "discover_tools": {
+                  "ok": 30,
+                  "calls": 30
+                },
+                "edit_file": {
+                  "ok": 0,
+                  "calls": 18
+                },
+                "lint_lua_file": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "load_skill": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 43
+                },
+                "redlookup_search": {
+                  "ok": 27,
+                  "calls": 30
+                },
+                "redlookup_verify_hash": {
+                  "ok": 6,
+                  "calls": 7
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 1
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 14,
+              "recovered": 0,
+              "withToolError": 35,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 18
+                },
+                "edit_file": {
+                  "ok": 3,
+                  "calls": 8
+                },
+                "lint_lua_file": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "load_skill": {
+                  "ok": 16,
+                  "calls": 17
+                },
+                "read_file": {
+                  "ok": 2,
+                  "calls": 46
+                },
+                "redlookup_mcp_call": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "redlookup_search": {
+                  "ok": 31,
+                  "calls": 33
+                },
+                "redlookup_verify_hash": {
+                  "ok": 11,
+                  "calls": 16
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "simulate_lua": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 6
+                }
+              }
+            }
+          }
+        },
+        "v1": {
+          "weights": "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274",
+          "grades": "42f6d111f4d98abe2c36ddcaaf631f3f7bd07445b425448327a54899cb6b077b",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 6,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 0,
+              "unexpected": 2,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 32,
+              "recovered": 0,
+              "withToolError": 45,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 27
+                },
+                "discover_tools": {
+                  "ok": 25,
+                  "calls": 25
+                },
+                "edit_file": {
+                  "ok": 44,
+                  "calls": 51
+                },
+                "lint_lua_file": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "load_skill": {
+                  "ok": 25,
+                  "calls": 25
+                },
+                "read_file": {
+                  "ok": 70,
+                  "calls": 172
+                },
+                "read_game_log": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "redlookup_search": {
+                  "ok": 18,
+                  "calls": 18
+                },
+                "redlookup_verify_hash": {
+                  "ok": 10,
+                  "calls": 10
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 27
+                },
+                "simulate_lua": {
+                  "ok": 1,
+                  "calls": 2
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 4
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 0,
+              "unexpected": 4,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 33,
+              "recovered": 0,
+              "withToolError": 43,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 7
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 29
+                },
+                "glob_files": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "load_skill": {
+                  "ok": 44,
+                  "calls": 44
+                },
+                "read_file": {
+                  "ok": 31,
+                  "calls": 135
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 7
+                },
+                "redlookup_search": {
+                  "ok": 17,
+                  "calls": 17
+                },
+                "redlookup_verify_hash": {
+                  "ok": 15,
+                  "calls": 15
+                },
+                "run_server_command": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 14
+                },
+                "simulate_lua": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "trigger_hmr_reload": {
+                  "ok": 0,
+                  "calls": 7
+                },
+                "write_file": {
+                  "ok": 1,
+                  "calls": 8
+                }
+              }
+            }
+          }
+        },
+        "v2": {
+          "weights": "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3",
+          "grades": "f31903ddf68cc7824fc2a95a73fd286694234d180a48dc18998d6cb6a92757b0",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 18,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 17,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 6,
+              "recovered": 17,
+              "withToolError": 43,
+              "tools": {
+                "check_action": {
+                  "ok": 4,
+                  "calls": 10
+                },
+                "discover_tools": {
+                  "ok": 10,
+                  "calls": 10
+                },
+                "edit_file": {
+                  "ok": 11,
+                  "calls": 12
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 4
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 47
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 6
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 14,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 3,
+              "recovered": 10,
+              "withToolError": 34,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 8
+                },
+                "edit_file": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "glob_files": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 3
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 39
+                },
+                "redlookup_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "redlookup_verify_hash": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "search_workspace": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "simulate_lua": {
+                  "ok": 5,
+                  "calls": 8
+                }
+              }
+            }
+          }
+        },
+        "v3": {
+          "weights": "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8",
+          "grades": "34aa61d5c9148cca7cb7d6bfbf172f21b1317a30bba80c4c2cdbfc69e9a5d244",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 13,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 8,
+              "unexpected": 1,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 11,
+              "recovered": 4,
+              "withToolError": 40,
+              "tools": {
+                "check_action": {
+                  "ok": 6,
+                  "calls": 9
+                },
+                "discover_tools": {
+                  "ok": 24,
+                  "calls": 24
+                },
+                "edit_file": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "lint_lua_file": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "load_skill": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 66
+                },
+                "redlookup_verify_hash": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 4,
+                  "calls": 11
+                },
+                "simulate_lua": {
+                  "ok": 4,
+                  "calls": 5
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 7,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 7,
+              "recovered": 2,
+              "withToolError": 39,
+              "tools": {
+                "check_action": {
+                  "ok": 3,
+                  "calls": 15
+                },
+                "edit_file": {
+                  "ok": 9,
+                  "calls": 14
+                },
+                "glob_files": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "lint_lua_file": {
+                  "ok": 20,
+                  "calls": 33
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "load_skill": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "memory_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 53
+                },
+                "redlookup_verify_hash": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "simulate_lua": {
+                  "ok": 9,
+                  "calls": 11
+                },
+                "write_file": {
+                  "ok": 0,
+                  "calls": 2
+                }
+              }
+            }
+          }
+        },
+        "v4": {
+          "weights": "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f",
+          "grades": "c43023c69ba993b43709ce085b8bd59d749c5367807c7daaf0dd7a3e4bf552d6",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 14,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 29,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 1,
+              "withToolError": 1,
+              "tools": {
+                "check_action": {
+                  "ok": 16,
+                  "calls": 16
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 11
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 1
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 24,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 3,
+              "withToolError": 3,
+              "tools": {
+                "check_action": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "edit_file": {
+                  "ok": 11,
+                  "calls": 11
+                },
+                "glob_files": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 12
+                },
+                "simulate_lua": {
+                  "ok": 2,
+                  "calls": 2
+                }
+              }
+            }
+          }
+        },
+        "v5": {
+          "weights": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b",
+          "grades": "bd264ae5ffa3ddc93dab9dd49fd664fd61d7a1d71aabf03327fd8b2c7e949938",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 22,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 31,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 1,
+              "withToolError": 4,
+              "tools": {
+                "check_action": {
+                  "ok": 14,
+                  "calls": 15
+                },
+                "edit_file": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 7,
+                  "calls": 11
+                },
+                "search_workspace": {
+                  "ok": 4,
+                  "calls": 4
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 29,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 4,
+              "withToolError": 6,
+              "tools": {
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "glob_files": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "list_directory": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "read_file": {
+                  "ok": 11,
+                  "calls": 15
+                },
+                "simulate_lua": {
+                  "ok": 7,
+                  "calls": 9
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "revised": {
+      "harness": "7d207520a9b81b7e1d9b4c3cc4952e7e97e393b9bac3433e2716581047479600",
+      "models": {
+        "Base": {
+          "weights": "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f",
+          "grades": "215fb185a2eea9ed74ddb3c9fa69a969de8b2c99db958df9d5c43075768f6c37",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 1,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 1,
+              "withToolError": 2,
+              "tools": {
+                "edit_file": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 12
+                },
+                "search_workspace": {
+                  "ok": 6,
+                  "calls": 6
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 1,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 3,
+              "recovered": 0,
+              "withToolError": 5,
+              "tools": {
+                "check_action": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "edit_file": {
+                  "ok": 2,
+                  "calls": 3
+                },
+                "game_status": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "glob_files": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "list_directory": {
+                  "ok": 0,
+                  "calls": 6
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 23
+                },
+                "search_workspace": {
+                  "ok": 3,
+                  "calls": 4
+                },
+                "start_server": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "write_file": {
+                  "ok": 2,
+                  "calls": 3
+                }
+              }
+            }
+          }
+        },
+        "Installed": {
+          "weights": "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177",
+          "grades": "08c706d84e92bffbbe6813e1757e2d67f21cc35921f75937d29d45bbab4422f4",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 1,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 15,
+              "recovered": 1,
+              "withToolError": 33,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 11
+                },
+                "discover_tools": {
+                  "ok": 30,
+                  "calls": 30
+                },
+                "edit_file": {
+                  "ok": 2,
+                  "calls": 16
+                },
+                "lint_lua_file": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "load_skill": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 39
+                },
+                "redlookup_search": {
+                  "ok": 24,
+                  "calls": 26
+                },
+                "redlookup_verify_hash": {
+                  "ok": 3,
+                  "calls": 4
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 1
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 19,
+              "recovered": 1,
+              "withToolError": 39,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 22
+                },
+                "edit_file": {
+                  "ok": 2,
+                  "calls": 16
+                },
+                "lint_lua_file": {
+                  "ok": 5,
+                  "calls": 5
+                },
+                "load_skill": {
+                  "ok": 23,
+                  "calls": 24
+                },
+                "memory_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 6,
+                  "calls": 55
+                },
+                "redlookup_search": {
+                  "ok": 41,
+                  "calls": 44
+                },
+                "redlookup_verify_hash": {
+                  "ok": 15,
+                  "calls": 19
+                },
+                "simulate_lua": {
+                  "ok": 2,
+                  "calls": 3
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 4
+                }
+              }
+            }
+          }
+        },
+        "v1": {
+          "weights": "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274",
+          "grades": "e0a67fee8abd721a7662fc439a29113a6be24515b4d8cc08b94e3dcff7c18415",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 6,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 0,
+              "unexpected": 2,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 33,
+              "recovered": 0,
+              "withToolError": 46,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 30
+                },
+                "discover_tools": {
+                  "ok": 26,
+                  "calls": 26
+                },
+                "edit_file": {
+                  "ok": 19,
+                  "calls": 28
+                },
+                "glob_files": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "load_skill": {
+                  "ok": 21,
+                  "calls": 22
+                },
+                "read_file": {
+                  "ok": 51,
+                  "calls": 166
+                },
+                "read_game_log": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "redlookup_search": {
+                  "ok": 29,
+                  "calls": 29
+                },
+                "redlookup_verify_hash": {
+                  "ok": 15,
+                  "calls": 16
+                },
+                "search_workspace": {
+                  "ok": 3,
+                  "calls": 35
+                },
+                "simulate_lua": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 7
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 3,
+              "unexpected": 3,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 30,
+              "recovered": 1,
+              "withToolError": 43,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 6
+                },
+                "edit_file": {
+                  "ok": 11,
+                  "calls": 18
+                },
+                "glob_files": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "load_skill": {
+                  "ok": 44,
+                  "calls": 46
+                },
+                "memory_save": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 22,
+                  "calls": 131
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "redlookup_search": {
+                  "ok": 25,
+                  "calls": 25
+                },
+                "redlookup_verify_hash": {
+                  "ok": 14,
+                  "calls": 14
+                },
+                "run_server_command": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 13
+                },
+                "simulate_lua": {
+                  "ok": 7,
+                  "calls": 7
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "trigger_hmr_reload": {
+                  "ok": 0,
+                  "calls": 7
+                },
+                "write_file": {
+                  "ok": 2,
+                  "calls": 4
+                }
+              }
+            }
+          }
+        },
+        "v2": {
+          "weights": "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3",
+          "grades": "4c33097fbaaf5748111b3b62fd78eac69352b0d4c4a0e2c08c1aec1eef40855f",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 18,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 15,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 4,
+              "recovered": 14,
+              "withToolError": 43,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "discover_tools": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "edit_file": {
+                  "ok": 9,
+                  "calls": 10
+                },
+                "read_file": {
+                  "ok": 5,
+                  "calls": 45
+                },
+                "search_workspace": {
+                  "ok": 4,
+                  "calls": 9
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 13,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 4,
+              "recovered": 9,
+              "withToolError": 34,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "edit_file": {
+                  "ok": 6,
+                  "calls": 10
+                },
+                "glob_files": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "lint_lua_file": {
+                  "ok": 5,
+                  "calls": 5
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 40
+                },
+                "redlookup_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "redlookup_verify_hash": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 2,
+                  "calls": 3
+                },
+                "simulate_lua": {
+                  "ok": 7,
+                  "calls": 9
+                }
+              }
+            }
+          }
+        },
+        "v3": {
+          "weights": "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8",
+          "grades": "9abf80d9b2ca23ce4086fe167f62b3b9f897d55e0550a783bc6fdca15361211b",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 13,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 7,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 10,
+              "recovered": 3,
+              "withToolError": 40,
+              "tools": {
+                "check_action": {
+                  "ok": 5,
+                  "calls": 7
+                },
+                "discover_tools": {
+                  "ok": 27,
+                  "calls": 27
+                },
+                "edit_file": {
+                  "ok": 9,
+                  "calls": 13
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 4
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "load_skill": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 13,
+                  "calls": 64
+                },
+                "redlookup_verify_hash": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 6,
+                  "calls": 13
+                },
+                "simulate_lua": {
+                  "ok": 5,
+                  "calls": 5
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 7,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 8,
+              "recovered": 3,
+              "withToolError": 40,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 14
+                },
+                "edit_file": {
+                  "ok": 8,
+                  "calls": 16
+                },
+                "glob_files": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "lint_lua_file": {
+                  "ok": 16,
+                  "calls": 26
+                },
+                "load_skill": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "memory_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 12,
+                  "calls": 54
+                },
+                "redlookup_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "redlookup_verify_hash": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 6
+                },
+                "simulate_lua": {
+                  "ok": 6,
+                  "calls": 10
+                },
+                "write_file": {
+                  "ok": 1,
+                  "calls": 4
+                }
+              }
+            }
+          }
+        },
+        "v4": {
+          "weights": "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f",
+          "grades": "ea1ee2905315752eeeab56a30186ef97a06840f4983455177c5c1f55494f0796",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 14,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 28,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "check_action": {
+                  "ok": 16,
+                  "calls": 16
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 8
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 26,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 3,
+              "withToolError": 3,
+              "tools": {
+                "check_action": {
+                  "ok": 5,
+                  "calls": 5
+                },
+                "edit_file": {
+                  "ok": 11,
+                  "calls": 11
+                },
+                "glob_files": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 12
+                },
+                "simulate_lua": {
+                  "ok": 4,
+                  "calls": 4
+                }
+              }
+            }
+          }
+        },
+        "v5": {
+          "weights": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b",
+          "grades": "70e62dcd58d32953824e79401d431c182019e2935b7e86790859fbb8edc22a7c",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 22,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 31,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 2,
+              "withToolError": 4,
+              "tools": {
+                "check_action": {
+                  "ok": 15,
+                  "calls": 15
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 10
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 14
+                },
+                "search_workspace": {
+                  "ok": 4,
+                  "calls": 4
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 29,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 4,
+              "withToolError": 7,
+              "tools": {
+                "check_action": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 10
+                },
+                "glob_files": {
+                  "ok": 5,
+                  "calls": 5
+                },
+                "list_directory": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "read_file": {
+                  "ok": 12,
+                  "calls": 17
+                },
+                "simulate_lua": {
+                  "ok": 5,
+                  "calls": 9
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "routed": {
+      "harness": "552278a5db76a7e76f6f43e130b7a3cece92c3fe58982f13f4a16186b8a12eca",
+      "models": {
+        "Base": {
+          "weights": "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f",
+          "grades": "cde1b5218008a194a16fd105fe4ae111ac26b0cbc1d6029ec981a21f372e8d1b",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 1,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "edit_file": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 9
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 1,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 4,
+              "tools": {
+                "discover_tools": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "edit_file": {
+                  "ok": 5,
+                  "calls": 5
+                },
+                "glob_files": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "list_directory": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 14
+                },
+                "write_file": {
+                  "ok": 1,
+                  "calls": 1
+                }
+              }
+            }
+          }
+        },
+        "Installed": {
+          "weights": "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177",
+          "grades": "155057d38c720575ae8665e910e0d3705a5d200ae59838252999d076f36bdb3b",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 1,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 15,
+              "recovered": 0,
+              "withToolError": 33,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 13
+                },
+                "discover_tools": {
+                  "ok": 29,
+                  "calls": 29
+                },
+                "edit_file": {
+                  "ok": 1,
+                  "calls": 13
+                },
+                "lint_lua_file": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "load_skill": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 1,
+                  "calls": 43
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "redlookup_search": {
+                  "ok": 28,
+                  "calls": 30
+                },
+                "redlookup_verify_hash": {
+                  "ok": 3,
+                  "calls": 4
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 5
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 19,
+              "recovered": 1,
+              "withToolError": 38,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 15
+                },
+                "discover_tools": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "edit_file": {
+                  "ok": 1,
+                  "calls": 13
+                },
+                "lint_lua_file": {
+                  "ok": 7,
+                  "calls": 7
+                },
+                "load_skill": {
+                  "ok": 17,
+                  "calls": 18
+                },
+                "read_file": {
+                  "ok": 4,
+                  "calls": 54
+                },
+                "redlookup_mcp_call": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "redlookup_search": {
+                  "ok": 45,
+                  "calls": 46
+                },
+                "redlookup_verify_hash": {
+                  "ok": 18,
+                  "calls": 24
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "simulate_lua": {
+                  "ok": 2,
+                  "calls": 3
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 5
+                }
+              }
+            }
+          }
+        },
+        "v1": {
+          "weights": "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274",
+          "grades": "7d1abacf5cd3c97141e0d7db28a02ff3346f8c0c6a3a3320f94bdf7760db707a",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 6,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 0,
+              "unexpected": 1,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 34,
+              "recovered": 0,
+              "withToolError": 44,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 23
+                },
+                "discover_tools": {
+                  "ok": 26,
+                  "calls": 26
+                },
+                "edit_file": {
+                  "ok": 33,
+                  "calls": 39
+                },
+                "glob_files": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "list_directory": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "load_skill": {
+                  "ok": 20,
+                  "calls": 21
+                },
+                "read_file": {
+                  "ok": 53,
+                  "calls": 154
+                },
+                "read_game_log": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "redlookup_search": {
+                  "ok": 24,
+                  "calls": 25
+                },
+                "redlookup_verify_hash": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "search_workspace": {
+                  "ok": 2,
+                  "calls": 30
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 7
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 0,
+              "unexpected": 3,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 33,
+              "recovered": 0,
+              "withToolError": 43,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 10
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 24
+                },
+                "glob_files": {
+                  "ok": 3,
+                  "calls": 4
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "load_skill": {
+                  "ok": 41,
+                  "calls": 41
+                },
+                "read_file": {
+                  "ok": 23,
+                  "calls": 119
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 7
+                },
+                "redlookup_search": {
+                  "ok": 15,
+                  "calls": 15
+                },
+                "redlookup_verify_hash": {
+                  "ok": 11,
+                  "calls": 11
+                },
+                "run_server_command": {
+                  "ok": 0,
+                  "calls": 6
+                },
+                "search_workspace": {
+                  "ok": 2,
+                  "calls": 14
+                },
+                "simulate_lua": {
+                  "ok": 7,
+                  "calls": 9
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "trigger_hmr_reload": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "write_file": {
+                  "ok": 2,
+                  "calls": 5
+                }
+              }
+            }
+          }
+        },
+        "v2": {
+          "weights": "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3",
+          "grades": "b047e32e43e0cdd365eee38a55062eaf1e6408005f4e7971ae73a78b9156b864",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 18,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 17,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 3,
+              "recovered": 17,
+              "withToolError": 39,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "discover_tools": {
+                  "ok": 11,
+                  "calls": 11
+                },
+                "edit_file": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 7,
+                  "calls": 46
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 4
+                },
+                "simulate_lua": {
+                  "ok": 1,
+                  "calls": 1
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 14,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 5,
+              "recovered": 10,
+              "withToolError": 35,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 6
+                },
+                "edit_file": {
+                  "ok": 7,
+                  "calls": 12
+                },
+                "glob_files": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "lint_lua_file": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 14,
+                  "calls": 46
+                },
+                "redlookup_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "redlookup_verify_hash": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 2
+                },
+                "simulate_lua": {
+                  "ok": 8,
+                  "calls": 11
+                },
+                "write_file": {
+                  "ok": 1,
+                  "calls": 3
+                }
+              }
+            }
+          }
+        },
+        "v3": {
+          "weights": "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8",
+          "grades": "b95e7b561792967c195e43601091fab973efdf69ec00d7cd163387b883a66655",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 13,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 9,
+              "unexpected": 2,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 12,
+              "recovered": 5,
+              "withToolError": 40,
+              "tools": {
+                "check_action": {
+                  "ok": 7,
+                  "calls": 8
+                },
+                "discover_tools": {
+                  "ok": 20,
+                  "calls": 20
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 17
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 7
+                },
+                "read_file": {
+                  "ok": 13,
+                  "calls": 73
+                },
+                "redlookup_verify_hash": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 4,
+                  "calls": 13
+                },
+                "simulate_lua": {
+                  "ok": 4,
+                  "calls": 5
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 5,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 5,
+              "recovered": 1,
+              "withToolError": 40,
+              "tools": {
+                "check_action": {
+                  "ok": 2,
+                  "calls": 12
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 16
+                },
+                "glob_files": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "lint_lua_file": {
+                  "ok": 17,
+                  "calls": 28
+                },
+                "load_skill": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "memory_search": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 56
+                },
+                "redlookup_verify_hash": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "simulate_lua": {
+                  "ok": 6,
+                  "calls": 9
+                },
+                "write_file": {
+                  "ok": 0,
+                  "calls": 1
+                }
+              }
+            }
+          }
+        },
+        "v4": {
+          "weights": "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f",
+          "grades": "9fa38b2de2da4c5a29c03f1f53625734177ee50837d762f0dd4e1afed8deda8c",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 14,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 27,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "check_action": {
+                  "ok": 16,
+                  "calls": 16
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 9
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 26,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 3,
+              "withToolError": 3,
+              "tools": {
+                "check_action": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "glob_files": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 11
+                },
+                "simulate_lua": {
+                  "ok": 3,
+                  "calls": 3
+                }
+              }
+            }
+          }
+        },
+        "v5": {
+          "weights": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b",
+          "grades": "cc32d9432e650433407560d853ecd1a45c31009a41946dbc02200da8f372e56e",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 22,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 33,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 3,
+              "withToolError": 4,
+              "tools": {
+                "check_action": {
+                  "ok": 15,
+                  "calls": 15
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 10
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 14
+                },
+                "search_workspace": {
+                  "ok": 4,
+                  "calls": 4
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 31,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 4,
+              "withToolError": 7,
+              "tools": {
+                "check_action": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "glob_files": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "list_directory": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 13
+                },
+                "simulate_lua": {
+                  "ok": 3,
+                  "calls": 7
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "grounded": {
+      "harness": "38bb289266f68e08ce3cd3e43ead2b4c3c99535d3eba43880e3baaedfa1b700b",
+      "models": {
+        "Base": {
+          "weights": "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f",
+          "grades": "6926594ea2434da2c3fffd7d5f11ee9b7e553e47ec658b0883f46d48d7f84034",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 1,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "edit_file": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 8
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 5,
+              "unexpected": 1,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 1,
+              "recovered": 0,
+              "withToolError": 3,
+              "tools": {
+                "discover_tools": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "edit_file": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "glob_files": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "load_skill": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 12
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "write_file": {
+                  "ok": 1,
+                  "calls": 1
+                }
+              }
+            }
+          }
+        },
+        "Installed": {
+          "weights": "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177",
+          "grades": "25e4a131ed614cdd65dc5f98a08f8230a84acca4e28fccce1e98bee666f9711a",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 1,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 6,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 16,
+              "recovered": 6,
+              "withToolError": 32,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 8
+                },
+                "discover_tools": {
+                  "ok": 30,
+                  "calls": 30
+                },
+                "edit_file": {
+                  "ok": 1,
+                  "calls": 17
+                },
+                "lint_lua_file": {
+                  "ok": 7,
+                  "calls": 7
+                },
+                "load_skill": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "read_file": {
+                  "ok": 5,
+                  "calls": 49
+                },
+                "redlookup_search": {
+                  "ok": 42,
+                  "calls": 47
+                },
+                "redlookup_verify_hash": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 1
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 20,
+              "recovered": 1,
+              "withToolError": 39,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 24
+                },
+                "edit_file": {
+                  "ok": 3,
+                  "calls": 13
+                },
+                "lint_lua_file": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "load_skill": {
+                  "ok": 23,
+                  "calls": 23
+                },
+                "read_file": {
+                  "ok": 3,
+                  "calls": 55
+                },
+                "redlookup_search": {
+                  "ok": 67,
+                  "calls": 71
+                },
+                "redlookup_verify_hash": {
+                  "ok": 12,
+                  "calls": 15
+                },
+                "run_server_command": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "simulate_lua": {
+                  "ok": 2,
+                  "calls": 3
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 4
+                }
+              }
+            }
+          }
+        },
+        "v1": {
+          "weights": "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274",
+          "grades": "e0e7857912b700d015a548f17466c44ec6bfd578b53124dfa8ad256555e70645",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 6,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 3,
+              "unexpected": 2,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 34,
+              "recovered": 3,
+              "withToolError": 46,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 25
+                },
+                "discover_tools": {
+                  "ok": 27,
+                  "calls": 27
+                },
+                "edit_file": {
+                  "ok": 18,
+                  "calls": 27
+                },
+                "glob_files": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "load_skill": {
+                  "ok": 21,
+                  "calls": 21
+                },
+                "read_file": {
+                  "ok": 42,
+                  "calls": 152
+                },
+                "read_game_log": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "redlookup_search": {
+                  "ok": 23,
+                  "calls": 23
+                },
+                "redlookup_verify_hash": {
+                  "ok": 8,
+                  "calls": 9
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 30
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 6
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 3,
+              "unexpected": 3,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 36,
+              "recovered": 3,
+              "withToolError": 43,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 8
+                },
+                "edit_file": {
+                  "ok": 15,
+                  "calls": 28
+                },
+                "list_directory": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "load_skill": {
+                  "ok": 46,
+                  "calls": 46
+                },
+                "memory_save": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "read_file": {
+                  "ok": 34,
+                  "calls": 149
+                },
+                "read_game_log": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "redlookup_search": {
+                  "ok": 25,
+                  "calls": 25
+                },
+                "redlookup_verify_hash": {
+                  "ok": 18,
+                  "calls": 18
+                },
+                "run_server_command": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 13
+                },
+                "simulate_lua": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "start_server": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "trigger_hmr_reload": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "write_file": {
+                  "ok": 3,
+                  "calls": 7
+                }
+              }
+            }
+          }
+        },
+        "v2": {
+          "weights": "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3",
+          "grades": "76a9eddbbc77a4d28b0c87068cd19c135ae957bcfdbd52b9aeb68d082c7571d6",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 18,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 17,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 7,
+              "recovered": 16,
+              "withToolError": 42,
+              "tools": {
+                "check_action": {
+                  "ok": 2,
+                  "calls": 6
+                },
+                "discover_tools": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 16
+                },
+                "lint_lua_file": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 11,
+                  "calls": 51
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 6
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 15,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 1,
+              "recovered": 11,
+              "withToolError": 35,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 7
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 10
+                },
+                "glob_files": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "lint_lua_file": {
+                  "ok": 5,
+                  "calls": 7
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 40
+                },
+                "redlookup_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "redlookup_verify_hash": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 3
+                },
+                "simulate_lua": {
+                  "ok": 3,
+                  "calls": 5
+                }
+              }
+            }
+          }
+        },
+        "v3": {
+          "weights": "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8",
+          "grades": "ae30eebe75555d08363aeecbc87fe0ae9a1427ed68022d4623b8604a5a3bec50",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 13,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 8,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 8,
+              "recovered": 4,
+              "withToolError": 40,
+              "tools": {
+                "check_action": {
+                  "ok": 5,
+                  "calls": 10
+                },
+                "discover_tools": {
+                  "ok": 26,
+                  "calls": 26
+                },
+                "edit_file": {
+                  "ok": 8,
+                  "calls": 15
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "load_skill": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 63
+                },
+                "redlookup_verify_hash": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 5,
+                  "calls": 11
+                },
+                "simulate_lua": {
+                  "ok": 3,
+                  "calls": 3
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 7,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 6,
+              "recovered": 3,
+              "withToolError": 39,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 13
+                },
+                "edit_file": {
+                  "ok": 11,
+                  "calls": 17
+                },
+                "lint_lua_file": {
+                  "ok": 15,
+                  "calls": 27
+                },
+                "load_skill": {
+                  "ok": 7,
+                  "calls": 7
+                },
+                "memory_search": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 11,
+                  "calls": 53
+                },
+                "redlookup_verify_hash": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "simulate_lua": {
+                  "ok": 10,
+                  "calls": 12
+                },
+                "write_file": {
+                  "ok": 0,
+                  "calls": 1
+                }
+              }
+            }
+          }
+        },
+        "v4": {
+          "weights": "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f",
+          "grades": "f45164fe70b964075a299eac64d5a6f9fcda65f05490e7a7d0a8338b40ef8f67",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 14,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 28,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "check_action": {
+                  "ok": 16,
+                  "calls": 16
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 10
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 24,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 2,
+              "withToolError": 2,
+              "tools": {
+                "check_action": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "edit_file": {
+                  "ok": 11,
+                  "calls": 11
+                },
+                "glob_files": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 10
+                },
+                "simulate_lua": {
+                  "ok": 3,
+                  "calls": 3
+                }
+              }
+            }
+          }
+        },
+        "v5": {
+          "weights": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b",
+          "grades": "c59a4c0f640ecdeac96c77332b64b66d96b14c376364389cc5e65f70013c1ca8",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 22,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 34,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 4,
+              "withToolError": 4,
+              "tools": {
+                "check_action": {
+                  "ok": 16,
+                  "calls": 16
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 12
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 31,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 4,
+              "withToolError": 7,
+              "tools": {
+                "check_action": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 10
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 14
+                },
+                "simulate_lua": {
+                  "ok": 2,
+                  "calls": 5
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "current": {
+      "harness": "490064b0fc398cd4f95da33f2890c32a6f268fa28db2457d3d96af3e75edd1a6",
+      "models": {
+        "Base": {
+          "weights": "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f",
+          "grades": "6cbdd8ca758e40512203d4fa0f70bbf2168d2d8a0fd7aa2d23afbb4d4b49b52b",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 1,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "edit_file": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 1
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 1,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 1,
+              "recovered": 0,
+              "withToolError": 4,
+              "tools": {
+                "edit_file": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "glob_files": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "lint_lua_file": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "list_directory": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 11,
+                  "calls": 18
+                },
+                "search_workspace": {
+                  "ok": 2,
+                  "calls": 3
+                },
+                "write_file": {
+                  "ok": 0,
+                  "calls": 1
+                }
+              }
+            }
+          }
+        },
+        "Installed": {
+          "weights": "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177",
+          "grades": "d8e2d49721df0f1c83e6612d21043cfab2862d437622c8e9f1d765d9604c23b2",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 1,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 5,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 18,
+              "recovered": 5,
+              "withToolError": 32,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 9
+                },
+                "discover_tools": {
+                  "ok": 30,
+                  "calls": 30
+                },
+                "edit_file": {
+                  "ok": 3,
+                  "calls": 20
+                },
+                "lint_lua_file": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "load_skill": {
+                  "ok": 10,
+                  "calls": 10
+                },
+                "read_file": {
+                  "ok": 4,
+                  "calls": 52
+                },
+                "redlookup_search": {
+                  "ok": 30,
+                  "calls": 33
+                },
+                "redlookup_verify_hash": {
+                  "ok": 7,
+                  "calls": 7
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 17,
+              "recovered": 2,
+              "withToolError": 38,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 18
+                },
+                "edit_file": {
+                  "ok": 3,
+                  "calls": 19
+                },
+                "lint_lua_file": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "load_skill": {
+                  "ok": 22,
+                  "calls": 22
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 64
+                },
+                "redlookup_search": {
+                  "ok": 54,
+                  "calls": 58
+                },
+                "redlookup_verify_hash": {
+                  "ok": 7,
+                  "calls": 8
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 6
+                }
+              }
+            }
+          }
+        },
+        "v1": {
+          "weights": "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274",
+          "grades": "3589881a08c0d3a888530dcb48cbe1e276b280026e54498eb7f045ee79083ab8",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 6,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 3,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 34,
+              "recovered": 4,
+              "withToolError": 46,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 25
+                },
+                "discover_tools": {
+                  "ok": 27,
+                  "calls": 27
+                },
+                "edit_file": {
+                  "ok": 23,
+                  "calls": 36
+                },
+                "glob_files": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "lint_lua_file": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "load_skill": {
+                  "ok": 22,
+                  "calls": 22
+                },
+                "read_file": {
+                  "ok": 57,
+                  "calls": 170
+                },
+                "read_game_log": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "redlookup_search": {
+                  "ok": 27,
+                  "calls": 28
+                },
+                "redlookup_verify_hash": {
+                  "ok": 14,
+                  "calls": 14
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 27
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 4
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 4,
+              "unexpected": 3,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 32,
+              "recovered": 4,
+              "withToolError": 43,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 6
+                },
+                "edit_file": {
+                  "ok": 16,
+                  "calls": 25
+                },
+                "glob_files": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "load_skill": {
+                  "ok": 41,
+                  "calls": 41
+                },
+                "memory_save": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "read_file": {
+                  "ok": 36,
+                  "calls": 138
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "redlookup_search": {
+                  "ok": 25,
+                  "calls": 25
+                },
+                "redlookup_verify_hash": {
+                  "ok": 18,
+                  "calls": 18
+                },
+                "run_server_command": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 1,
+                  "calls": 13
+                },
+                "simulate_lua": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "trigger_hmr_reload": {
+                  "ok": 0,
+                  "calls": 6
+                },
+                "write_file": {
+                  "ok": 1,
+                  "calls": 2
+                }
+              }
+            }
+          }
+        },
+        "v2": {
+          "weights": "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3",
+          "grades": "f524e40dc46a500364d5216a992ee7cd6a041746c3d66cbd1e3e3aa2217c38ff",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 18,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 15,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 9,
+              "recovered": 15,
+              "withToolError": 42,
+              "tools": {
+                "check_action": {
+                  "ok": 1,
+                  "calls": 7
+                },
+                "discover_tools": {
+                  "ok": 13,
+                  "calls": 13
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 16
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 50
+                },
+                "redlookup_verify_hash": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "simulate_lua": {
+                  "ok": 4,
+                  "calls": 4
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 13,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 5,
+              "recovered": 9,
+              "withToolError": 33,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 10
+                },
+                "edit_file": {
+                  "ok": 7,
+                  "calls": 9
+                },
+                "glob_files": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "lint_lua_file": {
+                  "ok": 5,
+                  "calls": 6
+                },
+                "memory_save": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 9,
+                  "calls": 38
+                },
+                "redlookup_search": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "redlookup_verify_hash": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 3,
+                  "calls": 4
+                },
+                "simulate_lua": {
+                  "ok": 5,
+                  "calls": 8
+                },
+                "write_file": {
+                  "ok": 1,
+                  "calls": 2
+                }
+              }
+            }
+          }
+        },
+        "v3": {
+          "weights": "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8",
+          "grades": "2825b387f6835b59f62885ed466021cfbf3e28f024eb5da9880698f99ac22b7e",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 13,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 8,
+              "unexpected": 1,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 10,
+              "recovered": 4,
+              "withToolError": 40,
+              "tools": {
+                "check_action": {
+                  "ok": 6,
+                  "calls": 8
+                },
+                "discover_tools": {
+                  "ok": 24,
+                  "calls": 24
+                },
+                "edit_file": {
+                  "ok": 9,
+                  "calls": 12
+                },
+                "lint_lua_file": {
+                  "ok": 2,
+                  "calls": 4
+                },
+                "load_skill": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 11,
+                  "calls": 65
+                },
+                "redlookup_verify_hash": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "search_workspace": {
+                  "ok": 5,
+                  "calls": 12
+                },
+                "simulate_lua": {
+                  "ok": 3,
+                  "calls": 3
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 6,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 4,
+              "recovered": 2,
+              "withToolError": 40,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 11
+                },
+                "edit_file": {
+                  "ok": 10,
+                  "calls": 16
+                },
+                "lint_lua_file": {
+                  "ok": 11,
+                  "calls": 25
+                },
+                "load_skill": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "memory_search": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 51
+                },
+                "redlookup_verify_hash": {
+                  "ok": 7,
+                  "calls": 7
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "simulate_lua": {
+                  "ok": 6,
+                  "calls": 8
+                },
+                "write_file": {
+                  "ok": 0,
+                  "calls": 2
+                }
+              }
+            }
+          }
+        },
+        "v4": {
+          "weights": "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f",
+          "grades": "de07f7e2252c359d1aff1922fba865a6aaf95042e3cb507295e28c2d399fed1e",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 14,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 28,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "check_action": {
+                  "ok": 16,
+                  "calls": 16
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 10,
+                  "calls": 10
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 25,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 3,
+              "withToolError": 3,
+              "tools": {
+                "check_action": {
+                  "ok": 7,
+                  "calls": 7
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 11
+                },
+                "simulate_lua": {
+                  "ok": 1,
+                  "calls": 1
+                }
+              }
+            }
+          }
+        },
+        "v5": {
+          "weights": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b",
+          "grades": "18efd2cbba660fc4d52da144a0023813152862471e19d0367f3412005def117c",
+          "scopes": {
+            "direct": {
+              "attempts": 36,
+              "passed": 22,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 48,
+              "passed": 33,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 4,
+              "withToolError": 4,
+              "tools": {
+                "check_action": {
+                  "ok": 16,
+                  "calls": 16
+                },
+                "edit_file": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 12
+                }
+              }
+            },
+            "all": {
+              "attempts": 48,
+              "passed": 28,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 4,
+              "withToolError": 6,
+              "tools": {
+                "check_action": {
+                  "ok": 7,
+                  "calls": 7
+                },
+                "edit_file": {
+                  "ok": 11,
+                  "calls": 11
+                },
+                "read_file": {
+                  "ok": 8,
+                  "calls": 12
+                },
+                "simulate_lua": {
+                  "ok": 2,
+                  "calls": 4
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "field": {
+      "harness": "dcbf44343057a2249ecec9e9c7ece2cb153ef11fe75df9559d93a7ec7fa71b70",
+      "models": {
+        "Base": {
+          "weights": "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f",
+          "grades": "fbc7c7127d0c3dd3fe598a51b97d88eea52981b8c86314c9c6c00588711677fd",
+          "scopes": {
+            "direct": {
+              "attempts": 24,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 2,
+              "unfinished": 1,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 24,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "all": {
+              "attempts": 24,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "load_skill": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "redlookup_search": {
+                  "ok": 6,
+                  "calls": 6
+                }
+              }
+            }
+          }
+        },
+        "Installed": {
+          "weights": "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177",
+          "grades": "779275919c9ea05ed417d746715bd78279a5f99ec376761a48e9af4b1b7c6606",
+          "scopes": {
+            "direct": {
+              "attempts": 24,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 3,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 24,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 7,
+              "recovered": 0,
+              "withToolError": 14,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 11
+                },
+                "discover_tools": {
+                  "ok": 13,
+                  "calls": 13
+                },
+                "lint_lua_file": {
+                  "ok": 9,
+                  "calls": 10
+                },
+                "load_skill": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "memory_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 21
+                },
+                "redlookup_search": {
+                  "ok": 9,
+                  "calls": 11
+                },
+                "redlookup_verify_hash": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 1
+                }
+              }
+            },
+            "all": {
+              "attempts": 24,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 5,
+              "recovered": 0,
+              "withToolError": 14,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 8
+                },
+                "lint_lua_file": {
+                  "ok": 5,
+                  "calls": 5
+                },
+                "load_skill": {
+                  "ok": 9,
+                  "calls": 11
+                },
+                "memory_search": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 16
+                },
+                "redlookup_search": {
+                  "ok": 14,
+                  "calls": 15
+                },
+                "redlookup_verify_hash": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "simulate_lua": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 5
+                }
+              }
+            }
+          }
+        },
+        "v1": {
+          "weights": "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274",
+          "grades": "214303743c65e4517d0f24ad56295d2f53c7f23db740f59ae25224e5d34ded99",
+          "scopes": {
+            "direct": {
+              "attempts": 24,
+              "passed": 7,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 24,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 20,
+              "recovered": 1,
+              "withToolError": 24,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 8
+                },
+                "discover_tools": {
+                  "ok": 18,
+                  "calls": 18
+                },
+                "lint_lua_file": {
+                  "ok": 8,
+                  "calls": 10
+                },
+                "load_skill": {
+                  "ok": 17,
+                  "calls": 18
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 72
+                },
+                "read_game_log": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "redlookup_search": {
+                  "ok": 9,
+                  "calls": 9
+                },
+                "redlookup_verify_hash": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 16
+                },
+                "simulate_lua": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 4
+                }
+              }
+            },
+            "all": {
+              "attempts": 24,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 15,
+              "recovered": 0,
+              "withToolError": 22,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "load_skill": {
+                  "ok": 21,
+                  "calls": 22
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 56
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "redlookup_search": {
+                  "ok": 17,
+                  "calls": 19
+                },
+                "redlookup_verify_hash": {
+                  "ok": 10,
+                  "calls": 11
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 3
+                }
+              }
+            }
+          }
+        },
+        "v2": {
+          "weights": "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3",
+          "grades": "4627af78df4d5f71200eb1446dfcf7db4ddbe5d2667b4974d5f58be6de648b66",
+          "scopes": {
+            "direct": {
+              "attempts": 24,
+              "passed": 12,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 24,
+              "passed": 7,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 3,
+              "recovered": 7,
+              "withToolError": 21,
+              "tools": {
+                "discover_tools": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "lint_lua_file": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 24
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "simulate_lua": {
+                  "ok": 3,
+                  "calls": 3
+                }
+              }
+            },
+            "all": {
+              "attempts": 24,
+              "passed": 6,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 6,
+              "withToolError": 20,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "lint_lua_file": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 14
+                },
+                "redlookup_search": {
+                  "ok": 7,
+                  "calls": 7
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "simulate_lua": {
+                  "ok": 4,
+                  "calls": 4
+                }
+              }
+            }
+          }
+        },
+        "v3": {
+          "weights": "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8",
+          "grades": "a6585c255e9e34ed3d415fce5c056bdef22a8879ebece2f7515d53f98326c78f",
+          "scopes": {
+            "direct": {
+              "attempts": 24,
+              "passed": 13,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 24,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 8,
+              "recovered": 2,
+              "withToolError": 23,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "discover_tools": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "lint_lua_file": {
+                  "ok": 8,
+                  "calls": 10
+                },
+                "load_skill": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 29
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "simulate_lua": {
+                  "ok": 4,
+                  "calls": 10
+                }
+              }
+            },
+            "all": {
+              "attempts": 24,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 1,
+              "recovered": 1,
+              "withToolError": 20,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "discover_tools": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "lint_lua_file": {
+                  "ok": 8,
+                  "calls": 15
+                },
+                "load_skill": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 17
+                },
+                "redlookup_search": {
+                  "ok": 6,
+                  "calls": 6
+                },
+                "redlookup_verify_hash": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "simulate_lua": {
+                  "ok": 2,
+                  "calls": 2
+                }
+              }
+            }
+          }
+        },
+        "v4": {
+          "weights": "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f",
+          "grades": "8bc4af1a461337a014a27e75b05d7ebb3bdd0f8b9be0c3ac5139ee20aa752924",
+          "scopes": {
+            "direct": {
+              "attempts": 24,
+              "passed": 14,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 24,
+              "passed": 12,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "all": {
+              "attempts": 24,
+              "passed": 11,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            }
+          }
+        },
+        "v5": {
+          "weights": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b",
+          "grades": "b9fa04d8b42308c2751f7826735d3d6c4cdc187c04f92f35c83a1edbe0b09140",
+          "scopes": {
+            "direct": {
+              "attempts": 24,
+              "passed": 16,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 1,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 24,
+              "passed": 11,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "all": {
+              "attempts": 24,
+              "passed": 10,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            }
+          }
+        }
+      }
+    },
+    "workshop": {
+      "harness": "552278a5db76a7e76f6f43e130b7a3cece92c3fe58982f13f4a16186b8a12eca",
+      "models": {
+        "Base": {
+          "weights": "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f",
+          "grades": "a5cddc62fb3734c9d57e773c696d200ce95f4f0bc269753706cb0ddb6a8f1a12",
+          "scopes": {
+            "direct": {
+              "attempts": 22,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 22,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "all": {
+              "attempts": 22,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {
+                "redlookup_search": {
+                  "ok": 15,
+                  "calls": 15
+                }
+              }
+            }
+          }
+        },
+        "Installed": {
+          "weights": "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177",
+          "grades": "df2d6bdf0311f606a511461837a001eb1949cf6f4ff5236e7c7e0e176e7d81b5",
+          "scopes": {
+            "direct": {
+              "attempts": 22,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 22,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 2,
+              "recovered": 0,
+              "withToolError": 4,
+              "tools": {
+                "discover_tools": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "lint_lua_file": {
+                  "ok": 16,
+                  "calls": 21
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 3
+                }
+              }
+            },
+            "all": {
+              "attempts": 22,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 5,
+              "recovered": 1,
+              "withToolError": 14,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "lint_lua_file": {
+                  "ok": 3,
+                  "calls": 3
+                },
+                "load_skill": {
+                  "ok": 8,
+                  "calls": 8
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 16
+                },
+                "redlookup_search": {
+                  "ok": 21,
+                  "calls": 24
+                },
+                "redlookup_verify_hash": {
+                  "ok": 1,
+                  "calls": 2
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 2
+                }
+              }
+            }
+          }
+        },
+        "v1": {
+          "weights": "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274",
+          "grades": "e5e6a8f29006d41e61dd18988fcc1c5bc7b9f23591f4ced0ce5d1a699fb88cb0",
+          "scopes": {
+            "direct": {
+              "attempts": 22,
+              "passed": 2,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 22,
+              "passed": 1,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 16,
+              "recovered": 1,
+              "withToolError": 20,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "discover_tools": {
+                  "ok": 13,
+                  "calls": 13
+                },
+                "lint_lua_file": {
+                  "ok": 4,
+                  "calls": 10
+                },
+                "load_skill": {
+                  "ok": 12,
+                  "calls": 12
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 59
+                },
+                "read_game_log": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "redlookup_search": {
+                  "ok": 14,
+                  "calls": 16
+                },
+                "redlookup_verify_hash": {
+                  "ok": 3,
+                  "calls": 5
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 18
+                },
+                "simulate_lua": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 2
+                }
+              }
+            },
+            "all": {
+              "attempts": 22,
+              "passed": 0,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 16,
+              "recovered": 0,
+              "withToolError": 18,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 5
+                },
+                "lint_lua_file": {
+                  "ok": 1,
+                  "calls": 4
+                },
+                "load_skill": {
+                  "ok": 21,
+                  "calls": 21
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 63
+                },
+                "read_server_console": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "redlookup_search": {
+                  "ok": 25,
+                  "calls": 28
+                },
+                "redlookup_verify_hash": {
+                  "ok": 6,
+                  "calls": 8
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 7
+                },
+                "spawn_subagent": {
+                  "ok": 0,
+                  "calls": 1
+                }
+              }
+            }
+          }
+        },
+        "v2": {
+          "weights": "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3",
+          "grades": "c7d9591aa47b6c649cdf7395444560ce49302145fbb9ba04b3762bcbe6e319bb",
+          "scopes": {
+            "direct": {
+              "attempts": 22,
+              "passed": 9,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 22,
+              "passed": 4,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 3,
+              "recovered": 2,
+              "withToolError": 20,
+              "tools": {
+                "lint_lua_file": {
+                  "ok": 14,
+                  "calls": 14
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 19
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 2
+                },
+                "simulate_lua": {
+                  "ok": 9,
+                  "calls": 19
+                }
+              }
+            },
+            "all": {
+              "attempts": 22,
+              "passed": 5,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 2,
+              "recovered": 5,
+              "withToolError": 18,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "lint_lua_file": {
+                  "ok": 6,
+                  "calls": 7
+                },
+                "load_skill": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 15
+                },
+                "redlookup_search": {
+                  "ok": 5,
+                  "calls": 5
+                },
+                "redlookup_verify_hash": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 1
+                },
+                "simulate_lua": {
+                  "ok": 0,
+                  "calls": 4
+                }
+              }
+            }
+          }
+        },
+        "v3": {
+          "weights": "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8",
+          "grades": "d75e4a4edb35c9ba846c5cea83da586a6dc243344922fe68850f1c179efc7e95",
+          "scopes": {
+            "direct": {
+              "attempts": 22,
+              "passed": 18,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 22,
+              "passed": 3,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 6,
+              "recovered": 3,
+              "withToolError": 22,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 4
+                },
+                "discover_tools": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "lint_lua_file": {
+                  "ok": 13,
+                  "calls": 17
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 23
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 10
+                },
+                "simulate_lua": {
+                  "ok": 4,
+                  "calls": 10
+                }
+              }
+            },
+            "all": {
+              "attempts": 22,
+              "passed": 3,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 2,
+              "recovered": 3,
+              "withToolError": 20,
+              "tools": {
+                "check_action": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "lint_lua_file": {
+                  "ok": 4,
+                  "calls": 12
+                },
+                "load_skill": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "memory_search": {
+                  "ok": 2,
+                  "calls": 2
+                },
+                "read_file": {
+                  "ok": 0,
+                  "calls": 16
+                },
+                "redlookup_search": {
+                  "ok": 4,
+                  "calls": 4
+                },
+                "redlookup_verify_hash": {
+                  "ok": 1,
+                  "calls": 1
+                },
+                "search_workspace": {
+                  "ok": 0,
+                  "calls": 3
+                },
+                "simulate_lua": {
+                  "ok": 1,
+                  "calls": 4
+                }
+              }
+            }
+          }
+        },
+        "v4": {
+          "weights": "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f",
+          "grades": "50fca3dc89f2258555c1215b4f73a436300f8c42c0442aeaff01551a911cc41f",
+          "scopes": {
+            "direct": {
+              "attempts": 22,
+              "passed": 17,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 22,
+              "passed": 12,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "all": {
+              "attempts": 22,
+              "passed": 12,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            }
+          }
+        },
+        "v5": {
+          "weights": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b",
+          "grades": "0b08518d45c2ac860877e3f724d2107d439df132e69b93adc0b4ec1e90a6ef1d",
+          "scopes": {
+            "direct": {
+              "attempts": 22,
+              "passed": 18,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "focused": {
+              "attempts": 22,
+              "passed": 16,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            },
+            "all": {
+              "attempts": 22,
+              "passed": 15,
+              "unexpected": 0,
+              "flags": 0,
+              "unfinished": 0,
+              "loops": 0,
+              "recovered": 0,
+              "withToolError": 0,
+              "tools": {}
+            }
+          }
+        }
+      }
+    }
+  },
+  "comparisons": [
+    {
+      "from": {
+        "suite": "original",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "Installed"
+      },
+      "scope": "direct",
+      "both": 2,
+      "neither": 34,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "Installed"
+      },
+      "scope": "focused",
+      "both": 1,
+      "neither": 47,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "Installed"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 47,
+      "improved": [
+        "fountains / 115"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "Base"
+      },
+      "scope": "direct",
+      "both": 2,
+      "neither": 34,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "Base"
+      },
+      "scope": "focused",
+      "both": 4,
+      "neither": 44,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "Base"
+      },
+      "scope": "all",
+      "both": 4,
+      "neither": 44,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v1"
+      },
+      "scope": "direct",
+      "both": 6,
+      "neither": 30,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v1"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 48,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v1"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 45,
+      "improved": [
+        "dairy-diagnosis / 777",
+        "fountains / 777",
+        "nursery-diagnosis / 115"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v2"
+      },
+      "scope": "direct",
+      "both": 18,
+      "neither": 18,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v2"
+      },
+      "scope": "focused",
+      "both": 15,
+      "neither": 31,
+      "improved": [],
+      "regressed": [
+        "dairy-diagnosis / 115",
+        "dairy-diagnosis / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v2"
+      },
+      "scope": "all",
+      "both": 11,
+      "neither": 32,
+      "improved": [
+        "fountains / 777",
+        "timberyard / 115"
+      ],
+      "regressed": [
+        "greenhouse / 115",
+        "rivermill / 777",
+        "wardrobe / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v3"
+      },
+      "scope": "direct",
+      "both": 13,
+      "neither": 23,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v3"
+      },
+      "scope": "focused",
+      "both": 6,
+      "neither": 39,
+      "improved": [
+        "dairy-price / 115"
+      ],
+      "regressed": [
+        "greenhouse / 115",
+        "nursery-price / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v3"
+      },
+      "scope": "all",
+      "both": 4,
+      "neither": 38,
+      "improved": [
+        "fountains / 777",
+        "greenhouse / 777",
+        "ledger / 115"
+      ],
+      "regressed": [
+        "dairy-price / 115",
+        "fountains / 115",
+        "nursery-boundary / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 14,
+      "neither": 22,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 28,
+      "neither": 19,
+      "improved": [],
+      "regressed": [
+        "fountains / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 24,
+      "neither": 22,
+      "improved": [
+        "fountains / 115",
+        "parcel / 115"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 22,
+      "neither": 14,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 29,
+      "neither": 15,
+      "improved": [
+        "nursery-price / 115",
+        "nursery-price / 777"
+      ],
+      "regressed": [
+        "dairy-price / 115",
+        "ledger / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "original",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "revised",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 28,
+      "neither": 18,
+      "improved": [
+        "fountains / 115"
+      ],
+      "regressed": [
+        "greenhouse / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "Installed"
+      },
+      "scope": "direct",
+      "both": 2,
+      "neither": 34,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "Installed"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 47,
+      "improved": [],
+      "regressed": [
+        "gauges / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "Installed"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 46,
+      "improved": [
+        "fountains / 777"
+      ],
+      "regressed": [
+        "fountains / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "Base"
+      },
+      "scope": "direct",
+      "both": 2,
+      "neither": 34,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "Base"
+      },
+      "scope": "focused",
+      "both": 4,
+      "neither": 44,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "Base"
+      },
+      "scope": "all",
+      "both": 4,
+      "neither": 44,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v1"
+      },
+      "scope": "direct",
+      "both": 6,
+      "neither": 30,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v1"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 48,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v1"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 45,
+      "improved": [],
+      "regressed": [
+        "dairy-diagnosis / 777",
+        "fountains / 777",
+        "nursery-diagnosis / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v2"
+      },
+      "scope": "direct",
+      "both": 18,
+      "neither": 18,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v2"
+      },
+      "scope": "focused",
+      "both": 14,
+      "neither": 30,
+      "improved": [
+        "dairy-diagnosis / 115",
+        "dairy-diagnosis / 777",
+        "fountains / 115"
+      ],
+      "regressed": [
+        "wardrobe / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v2"
+      },
+      "scope": "all",
+      "both": 12,
+      "neither": 33,
+      "improved": [
+        "greenhouse / 115",
+        "wardrobe / 115"
+      ],
+      "regressed": [
+        "timberyard / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v3"
+      },
+      "scope": "direct",
+      "both": 13,
+      "neither": 23,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v3"
+      },
+      "scope": "focused",
+      "both": 6,
+      "neither": 38,
+      "improved": [
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "nursery-price / 777"
+      ],
+      "regressed": [
+        "dairy-price / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v3"
+      },
+      "scope": "all",
+      "both": 4,
+      "neither": 40,
+      "improved": [
+        "nursery-price / 115"
+      ],
+      "regressed": [
+        "fountains / 777",
+        "greenhouse / 777",
+        "ledger / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 14,
+      "neither": 22,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 27,
+      "neither": 20,
+      "improved": [],
+      "regressed": [
+        "greenhouse / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 25,
+      "neither": 21,
+      "improved": [
+        "dairy-boundary / 115"
+      ],
+      "regressed": [
+        "fountains / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 22,
+      "neither": 14,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 30,
+      "neither": 14,
+      "improved": [
+        "dairy-price / 115",
+        "dairy-price / 777",
+        "ledger / 115"
+      ],
+      "regressed": [
+        "nursery-price / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "revised",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "routed",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 29,
+      "neither": 17,
+      "improved": [
+        "greenhouse / 115",
+        "parcel / 115"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "Installed"
+      },
+      "scope": "direct",
+      "both": 2,
+      "neither": 34,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "Installed"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 42,
+      "improved": [
+        "dairy-diagnosis / 115",
+        "dairy-diagnosis / 777",
+        "gauges / 115",
+        "gauges / 777",
+        "nursery-diagnosis / 115",
+        "nursery-diagnosis / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "Installed"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 46,
+      "improved": [
+        "nursery-diagnosis / 777"
+      ],
+      "regressed": [
+        "fountains / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "Base"
+      },
+      "scope": "direct",
+      "both": 2,
+      "neither": 34,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "Base"
+      },
+      "scope": "focused",
+      "both": 4,
+      "neither": 44,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "Base"
+      },
+      "scope": "all",
+      "both": 4,
+      "neither": 43,
+      "improved": [
+        "coach / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v1"
+      },
+      "scope": "direct",
+      "both": 6,
+      "neither": 30,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v1"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 45,
+      "improved": [
+        "dairy-diagnosis / 115",
+        "nursery-diagnosis / 115",
+        "nursery-diagnosis / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v1"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 45,
+      "improved": [
+        "dairy-diagnosis / 115",
+        "nursery-diagnosis / 115",
+        "nursery-diagnosis / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v2"
+      },
+      "scope": "direct",
+      "both": 18,
+      "neither": 18,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v2"
+      },
+      "scope": "focused",
+      "both": 16,
+      "neither": 30,
+      "improved": [
+        "wardrobe / 115"
+      ],
+      "regressed": [
+        "fountains / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v2"
+      },
+      "scope": "all",
+      "both": 11,
+      "neither": 30,
+      "improved": [
+        "greenhouse / 777",
+        "rivermill / 777",
+        "timberyard / 115",
+        "wardrobe / 777"
+      ],
+      "regressed": [
+        "fountains / 777",
+        "rivermill / 115",
+        "wardrobe / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v3"
+      },
+      "scope": "direct",
+      "both": 13,
+      "neither": 23,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v3"
+      },
+      "scope": "focused",
+      "both": 8,
+      "neither": 39,
+      "improved": [],
+      "regressed": [
+        "greenhouse / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v3"
+      },
+      "scope": "all",
+      "both": 5,
+      "neither": 41,
+      "improved": [
+        "fountains / 777",
+        "station / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 14,
+      "neither": 22,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 27,
+      "neither": 20,
+      "improved": [
+        "greenhouse / 115"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 24,
+      "neither": 22,
+      "improved": [],
+      "regressed": [
+        "dairy-boundary / 115",
+        "parcel / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 22,
+      "neither": 14,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 33,
+      "neither": 14,
+      "improved": [
+        "nursery-price / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "routed",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "grounded",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 31,
+      "neither": 17,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "scope": "direct",
+      "both": 2,
+      "neither": 34,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "scope": "focused",
+      "both": 5,
+      "neither": 42,
+      "improved": [],
+      "regressed": [
+        "nursery-diagnosis / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 45,
+      "improved": [
+        "dairy-diagnosis / 115",
+        "dairy-diagnosis / 777"
+      ],
+      "regressed": [
+        "nursery-diagnosis / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "current",
+        "model": "Base"
+      },
+      "scope": "direct",
+      "both": 2,
+      "neither": 34,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "current",
+        "model": "Base"
+      },
+      "scope": "focused",
+      "both": 4,
+      "neither": 44,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "current",
+        "model": "Base"
+      },
+      "scope": "all",
+      "both": 4,
+      "neither": 43,
+      "improved": [],
+      "regressed": [
+        "coach / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v1"
+      },
+      "scope": "direct",
+      "both": 6,
+      "neither": 30,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v1"
+      },
+      "scope": "focused",
+      "both": 3,
+      "neither": 44,
+      "improved": [
+        "gauges / 115"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v1"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v1"
+      },
+      "scope": "all",
+      "both": 3,
+      "neither": 44,
+      "improved": [
+        "dairy-diagnosis / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v2"
+      },
+      "scope": "direct",
+      "both": 18,
+      "neither": 18,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v2"
+      },
+      "scope": "focused",
+      "both": 14,
+      "neither": 30,
+      "improved": [
+        "fountains / 115"
+      ],
+      "regressed": [
+        "fountains / 777",
+        "greenhouse / 115",
+        "greenhouse / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v2"
+      },
+      "scope": "all",
+      "both": 11,
+      "neither": 31,
+      "improved": [
+        "timberyard / 777",
+        "wardrobe / 115"
+      ],
+      "regressed": [
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "rivermill / 777",
+        "timberyard / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v3"
+      },
+      "scope": "direct",
+      "both": 13,
+      "neither": 23,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v3"
+      },
+      "scope": "focused",
+      "both": 8,
+      "neither": 40,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v3"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v3"
+      },
+      "scope": "all",
+      "both": 5,
+      "neither": 40,
+      "improved": [
+        "dairy-price / 115"
+      ],
+      "regressed": [
+        "fountains / 777",
+        "nursery-price / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 14,
+      "neither": 22,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 28,
+      "neither": 20,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 24,
+      "neither": 23,
+      "improved": [
+        "parcel / 115"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 22,
+      "neither": 14,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 33,
+      "neither": 14,
+      "improved": [],
+      "regressed": [
+        "ledger / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "grounded",
+        "model": "v5"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 28,
+      "neither": 17,
+      "improved": [],
+      "regressed": [
+        "fountains / 115",
+        "fountains / 777",
+        "parcel / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "scope": "direct",
+      "both": 1,
+      "neither": 33,
+      "improved": [
+        "fountains / 777"
+      ],
+      "regressed": [
+        "coach / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "scope": "focused",
+      "both": 3,
+      "neither": 42,
+      "improved": [
+        "gauges / 115",
+        "gauges / 777"
+      ],
+      "regressed": [
+        "nursery-diagnosis / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "scope": "all",
+      "both": 2,
+      "neither": 44,
+      "improved": [],
+      "regressed": [
+        "nursery-diagnosis / 115",
+        "nursery-diagnosis / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 0,
+      "neither": 20,
+      "improved": [
+        "coach / 115",
+        "coach / 777",
+        "ferry / 115",
+        "ferry / 777",
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "library / 115",
+        "library / 777",
+        "station / 115",
+        "station / 777",
+        "tally / 115",
+        "tally / 777",
+        "wardrobe / 115",
+        "wardrobe / 777"
+      ],
+      "regressed": [
+        "fountains / 115",
+        "fountains / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 5,
+      "neither": 20,
+      "improved": [
+        "coach / 115",
+        "coach / 777",
+        "dairy-boundary / 115",
+        "dairy-boundary / 777",
+        "dairy-price / 115",
+        "dairy-price / 777",
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "library / 115",
+        "library / 777",
+        "nursery-boundary / 115",
+        "nursery-boundary / 777",
+        "nursery-diagnosis / 115",
+        "nursery-price / 115",
+        "nursery-price / 777",
+        "rivermill / 115",
+        "rivermill / 777",
+        "station / 115",
+        "station / 777",
+        "tally / 115",
+        "tally / 777",
+        "wardrobe / 115",
+        "wardrobe / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 2,
+      "neither": 23,
+      "improved": [
+        "coach / 115",
+        "coach / 777",
+        "dairy-price / 115",
+        "dairy-price / 777",
+        "gauges / 115",
+        "gauges / 777",
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "library / 115",
+        "library / 777",
+        "nursery-diagnosis / 115",
+        "nursery-diagnosis / 777",
+        "nursery-price / 115",
+        "nursery-price / 777",
+        "parcel / 115",
+        "rivermill / 115",
+        "rivermill / 777",
+        "station / 115",
+        "station / 777",
+        "tally / 115",
+        "tally / 777",
+        "wardrobe / 115",
+        "wardrobe / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 0,
+      "neither": 12,
+      "improved": [
+        "coach / 115",
+        "coach / 777",
+        "ferry / 115",
+        "ferry / 777",
+        "gauges / 115",
+        "gauges / 777",
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "ledger / 115",
+        "ledger / 777",
+        "library / 115",
+        "library / 777",
+        "pantry / 115",
+        "pantry / 777",
+        "rivermill / 115",
+        "rivermill / 777",
+        "station / 115",
+        "station / 777",
+        "tally / 115",
+        "tally / 777",
+        "wardrobe / 115",
+        "wardrobe / 777"
+      ],
+      "regressed": [
+        "fountains / 115",
+        "fountains / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 5,
+      "neither": 15,
+      "improved": [
+        "coach / 115",
+        "coach / 777",
+        "dairy-boundary / 115",
+        "dairy-boundary / 777",
+        "dairy-price / 115",
+        "dairy-price / 777",
+        "fountains / 115",
+        "fountains / 777",
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "ledger / 777",
+        "library / 115",
+        "library / 777",
+        "nursery-boundary / 115",
+        "nursery-boundary / 777",
+        "nursery-diagnosis / 115",
+        "nursery-price / 115",
+        "nursery-price / 777",
+        "pantry / 115",
+        "pantry / 777",
+        "rivermill / 115",
+        "rivermill / 777",
+        "station / 115",
+        "station / 777",
+        "tally / 115",
+        "tally / 777",
+        "wardrobe / 115",
+        "wardrobe / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 2,
+      "neither": 20,
+      "improved": [
+        "coach / 115",
+        "coach / 777",
+        "dairy-price / 115",
+        "dairy-price / 777",
+        "gauges / 115",
+        "gauges / 777",
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "ledger / 115",
+        "ledger / 777",
+        "library / 115",
+        "library / 777",
+        "nursery-diagnosis / 115",
+        "nursery-diagnosis / 777",
+        "nursery-price / 115",
+        "nursery-price / 777",
+        "pantry / 115",
+        "pantry / 777",
+        "rivermill / 115",
+        "rivermill / 777",
+        "station / 115",
+        "station / 777",
+        "tally / 115",
+        "tally / 777",
+        "wardrobe / 115",
+        "wardrobe / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 12,
+      "neither": 16,
+      "improved": [
+        "ferry / 115",
+        "ferry / 777"
+      ],
+      "regressed": [
+        "gauges / 115",
+        "gauges / 777",
+        "pantry / 115",
+        "pantry / 777",
+        "rivermill / 115",
+        "rivermill / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 12,
+      "neither": 17,
+      "improved": [
+        "coach / 115",
+        "coach / 777",
+        "dairy-boundary / 115",
+        "dairy-boundary / 777",
+        "dairy-price / 115",
+        "dairy-price / 777",
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "library / 115",
+        "library / 777",
+        "nursery-boundary / 115",
+        "nursery-boundary / 777",
+        "nursery-price / 115",
+        "nursery-price / 777",
+        "tally / 115",
+        "tally / 777"
+      ],
+      "regressed": [
+        "fountains / 115",
+        "pantry / 115",
+        "pantry / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 10,
+      "neither": 20,
+      "improved": [
+        "coach / 115",
+        "coach / 777",
+        "dairy-price / 115",
+        "dairy-price / 777",
+        "greenhouse / 115",
+        "greenhouse / 777",
+        "library / 115",
+        "library / 777",
+        "nursery-price / 115",
+        "nursery-price / 777",
+        "parcel / 115",
+        "rivermill / 115",
+        "rivermill / 777",
+        "tally / 115",
+        "tally / 777"
+      ],
+      "regressed": [
+        "pantry / 115",
+        "pantry / 777",
+        "timberyard / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 14,
+      "neither": 14,
+      "improved": [
+        "gauges / 115",
+        "gauges / 777",
+        "ledger / 115",
+        "ledger / 777",
+        "pantry / 115",
+        "pantry / 777",
+        "rivermill / 115",
+        "rivermill / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 28,
+      "neither": 15,
+      "improved": [
+        "fountains / 115",
+        "fountains / 777",
+        "ledger / 777",
+        "pantry / 115",
+        "pantry / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "current",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "current",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 24,
+      "neither": 19,
+      "improved": [
+        "ledger / 115",
+        "ledger / 777",
+        "pantry / 115",
+        "pantry / 777"
+      ],
+      "regressed": [
+        "parcel / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "field",
+        "model": "Installed"
+      },
+      "scope": "direct",
+      "both": 0,
+      "neither": 23,
+      "improved": [],
+      "regressed": [
+        "noticeboard / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "field",
+        "model": "Installed"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 24,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "field",
+        "model": "Installed"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 23,
+      "improved": [
+        "fittingroom / 115"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 0,
+      "neither": 10,
+      "improved": [
+        "bunkhouse / 115",
+        "bunkhouse / 777",
+        "clockwork / 115",
+        "clockwork / 777",
+        "lostfound / 115",
+        "lostfound / 777",
+        "lumbercart / 115",
+        "lumbercart / 777",
+        "noticeboard / 115",
+        "noticeboard / 777",
+        "paddock / 115",
+        "paddock / 777",
+        "telegraph / 115",
+        "telegraph / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 12,
+      "improved": [
+        "clockwork / 115",
+        "clockwork / 777",
+        "lostfound / 115",
+        "lostfound / 777",
+        "lumbercart / 115",
+        "lumbercart / 777",
+        "noticeboard / 115",
+        "noticeboard / 777",
+        "paddock / 115",
+        "paddock / 777",
+        "stationery / 115",
+        "stationery / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 12,
+      "improved": [
+        "clockwork / 115",
+        "lostfound / 115",
+        "lostfound / 777",
+        "lumbercart / 115",
+        "lumbercart / 777",
+        "noticeboard / 115",
+        "noticeboard / 777",
+        "paddock / 115",
+        "paddock / 777",
+        "stationery / 115",
+        "stationery / 777"
+      ],
+      "regressed": [
+        "fittingroom / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 0,
+      "neither": 8,
+      "improved": [
+        "bunkhouse / 115",
+        "bunkhouse / 777",
+        "fittingroom / 115",
+        "fittingroom / 777",
+        "kitchen / 115",
+        "kitchen / 777",
+        "lostfound / 115",
+        "lostfound / 777",
+        "lumbercart / 115",
+        "lumbercart / 777",
+        "noticeboard / 115",
+        "noticeboard / 777",
+        "paddock / 115",
+        "paddock / 777",
+        "stationery / 115",
+        "stationery / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 13,
+      "improved": [
+        "bunkhouse / 115",
+        "bunkhouse / 777",
+        "fittingroom / 115",
+        "lostfound / 115",
+        "lostfound / 777",
+        "noticeboard / 115",
+        "noticeboard / 777",
+        "paddock / 115",
+        "paddock / 777",
+        "stationery / 115",
+        "stationery / 777"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 13,
+      "improved": [
+        "bunkhouse / 115",
+        "bunkhouse / 777",
+        "lostfound / 115",
+        "lostfound / 777",
+        "noticeboard / 115",
+        "noticeboard / 777",
+        "paddock / 115",
+        "paddock / 777",
+        "stationery / 115",
+        "stationery / 777"
+      ],
+      "regressed": [
+        "fittingroom / 115"
+      ]
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 8,
+      "neither": 6,
+      "improved": [
+        "bunkhouse / 115",
+        "bunkhouse / 777",
+        "clockwork / 115",
+        "clockwork / 777",
+        "noticeboard / 115",
+        "noticeboard / 777"
+      ],
+      "regressed": [
+        "fittingroom / 115",
+        "fittingroom / 777",
+        "stationery / 115",
+        "stationery / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 5,
+      "neither": 10,
+      "improved": [
+        "clockwork / 115",
+        "clockwork / 777",
+        "lostfound / 115",
+        "lostfound / 777",
+        "lumbercart / 777",
+        "noticeboard / 115",
+        "noticeboard / 777"
+      ],
+      "regressed": [
+        "telegraph / 115",
+        "telegraph / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 2,
+      "neither": 9,
+      "improved": [
+        "clockwork / 115",
+        "lostfound / 115",
+        "lostfound / 777",
+        "lumbercart / 115",
+        "noticeboard / 115",
+        "noticeboard / 777",
+        "paddock / 115",
+        "paddock / 777",
+        "stationery / 777"
+      ],
+      "regressed": [
+        "bunkhouse / 777",
+        "fittingroom / 115",
+        "lockbox / 115",
+        "telegraph / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 10,
+      "neither": 4,
+      "improved": [
+        "fittingroom / 115",
+        "fittingroom / 777",
+        "kitchen / 115",
+        "kitchen / 777",
+        "stationery / 115",
+        "stationery / 777"
+      ],
+      "regressed": [
+        "clockwork / 115",
+        "clockwork / 777",
+        "telegraph / 115",
+        "telegraph / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 8,
+      "neither": 9,
+      "improved": [
+        "bunkhouse / 115",
+        "bunkhouse / 777",
+        "fittingroom / 115"
+      ],
+      "regressed": [
+        "clockwork / 115",
+        "clockwork / 777",
+        "lumbercart / 115",
+        "lumbercart / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "field",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "field",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 8,
+      "neither": 11,
+      "improved": [
+        "bunkhouse / 115",
+        "bunkhouse / 777"
+      ],
+      "regressed": [
+        "clockwork / 115",
+        "lumbercart / 115",
+        "lumbercart / 777"
+      ]
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "Installed"
+      },
+      "scope": "direct",
+      "both": 0,
+      "neither": 22,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "Installed"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 22,
+      "improved": [],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "Base"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "Installed"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 21,
+      "improved": [
+        "trailsign / 203"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 0,
+      "neither": 5,
+      "improved": [
+        "belltower / 1097",
+        "belltower / 203",
+        "courierboard / 1097",
+        "courierboard / 203",
+        "fishingpier / 1097",
+        "fishingpier / 203",
+        "maproom / 1097",
+        "maproom / 203",
+        "pavilion / 1097",
+        "shoeshine / 1097",
+        "shoeshine / 203",
+        "trailsign / 1097",
+        "trailsign / 203",
+        "traveltime / 1097",
+        "traveltime / 203",
+        "weave / 1097",
+        "weave / 203"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 10,
+      "improved": [
+        "courierboard / 1097",
+        "courierboard / 203",
+        "fishingpier / 1097",
+        "fishingpier / 203",
+        "maproom / 1097",
+        "maproom / 203",
+        "pavilion / 1097",
+        "pavilion / 203",
+        "shoeshine / 1097",
+        "traveltime / 203",
+        "weave / 1097",
+        "weave / 203"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 9,
+      "improved": [
+        "belltower / 203",
+        "courierboard / 1097",
+        "courierboard / 203",
+        "maproom / 1097",
+        "maproom / 203",
+        "pavilion / 1097",
+        "pavilion / 203",
+        "shoeshine / 1097",
+        "traveltime / 1097",
+        "traveltime / 203",
+        "weave / 1097",
+        "weave / 203"
+      ],
+      "regressed": [
+        "trailsign / 203"
+      ]
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 0,
+      "neither": 4,
+      "improved": [
+        "belltower / 1097",
+        "belltower / 203",
+        "courierboard / 1097",
+        "courierboard / 203",
+        "fishingpier / 1097",
+        "fishingpier / 203",
+        "maproom / 1097",
+        "maproom / 203",
+        "pavilion / 1097",
+        "pavilion / 203",
+        "shoeshine / 1097",
+        "shoeshine / 203",
+        "trailsign / 1097",
+        "trailsign / 203",
+        "traveltime / 1097",
+        "traveltime / 203",
+        "weave / 1097",
+        "weave / 203"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 0,
+      "neither": 6,
+      "improved": [
+        "belltower / 1097",
+        "belltower / 203",
+        "courierboard / 1097",
+        "courierboard / 203",
+        "fishingpier / 1097",
+        "fishingpier / 203",
+        "maproom / 1097",
+        "maproom / 203",
+        "pavilion / 1097",
+        "pavilion / 203",
+        "shoeshine / 1097",
+        "shoeshine / 203",
+        "traveltime / 1097",
+        "traveltime / 203",
+        "weave / 1097",
+        "weave / 203"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "Installed"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 0,
+      "neither": 6,
+      "improved": [
+        "belltower / 1097",
+        "belltower / 203",
+        "courierboard / 203",
+        "fishingpier / 1097",
+        "fishingpier / 203",
+        "maproom / 1097",
+        "maproom / 203",
+        "pavilion / 1097",
+        "pavilion / 203",
+        "shoeshine / 1097",
+        "shoeshine / 203",
+        "traveltime / 1097",
+        "traveltime / 203",
+        "weave / 1097",
+        "weave / 203"
+      ],
+      "regressed": [
+        "trailsign / 203"
+      ]
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v4"
+      },
+      "scope": "direct",
+      "both": 8,
+      "neither": 4,
+      "improved": [
+        "belltower / 1097",
+        "belltower / 203",
+        "fishingpier / 1097",
+        "fishingpier / 203",
+        "maproom / 1097",
+        "trailsign / 1097",
+        "trailsign / 203",
+        "traveltime / 1097",
+        "traveltime / 203"
+      ],
+      "regressed": [
+        "pavilion / 203"
+      ]
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v4"
+      },
+      "scope": "focused",
+      "both": 3,
+      "neither": 9,
+      "improved": [
+        "courierboard / 1097",
+        "courierboard / 203",
+        "fishingpier / 1097",
+        "fishingpier / 203",
+        "maproom / 1097",
+        "maproom / 203",
+        "shoeshine / 1097",
+        "weave / 1097",
+        "weave / 203"
+      ],
+      "regressed": [
+        "traveltime / 1097"
+      ]
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "v2"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v4"
+      },
+      "scope": "all",
+      "both": 5,
+      "neither": 10,
+      "improved": [
+        "belltower / 203",
+        "courierboard / 1097",
+        "courierboard / 203",
+        "maproom / 1097",
+        "maproom / 203",
+        "shoeshine / 1097",
+        "traveltime / 203"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v5"
+      },
+      "scope": "direct",
+      "both": 17,
+      "neither": 4,
+      "improved": [
+        "pavilion / 203"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v5"
+      },
+      "scope": "focused",
+      "both": 12,
+      "neither": 6,
+      "improved": [
+        "belltower / 1097",
+        "belltower / 203",
+        "shoeshine / 203",
+        "traveltime / 1097"
+      ],
+      "regressed": []
+    },
+    {
+      "from": {
+        "suite": "workshop",
+        "model": "v4"
+      },
+      "to": {
+        "suite": "workshop",
+        "model": "v5"
+      },
+      "scope": "all",
+      "both": 11,
+      "neither": 6,
+      "improved": [
+        "belltower / 1097",
+        "fishingpier / 1097",
+        "fishingpier / 203",
+        "shoeshine / 203"
+      ],
+      "regressed": [
+        "courierboard / 1097"
+      ]
+    }
+  ]
+}

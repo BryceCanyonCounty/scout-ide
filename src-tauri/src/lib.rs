@@ -1,3 +1,7 @@
+pub mod plugins;
+mod recovery;
+mod workbench;
+mod language;
 pub mod analyzer;
 pub mod harness;
 pub mod procguard;
@@ -23,7 +27,7 @@ use harness::{
     memory::{MemoryEngine, MemoryEntry, SessionSummary},
     run_agent_turn,
     skills::{create_workspace_skill, list_skill_summaries, load_skill_by_name, ScoutSkill, SkillSummary},
-    AgentMessage, AgentTurnRequest, AgentTurnResponse, HarnessServices, ProviderHealth,
+    AgentMessage, AgentTurnRequest, HarnessServices, ProviderHealth,
 };
 use hmr::{
     find_owning_resource,
@@ -34,7 +38,7 @@ use redlookup::{RedLookupEngine, RedLookupEntry, RedLookupStats, SymbolResolutio
 use release::{
     audit_release, git_commit, git_diff, git_ignore_in_parent_repo, git_init, git_list_scripts,
     git_make_own, git_pull, git_push, git_set_identity, git_set_remote, git_setup_info, git_stage,
-    git_status, package_resource_zip, GitSetupInfo, GitStatusSummary, PackageZipResult,
+    git_status, package_checked, GitSetupInfo, GitStatusSummary, PackageZipResult,
     ReleaseAuditReport, ScriptRepoList,
 };
 use serde::{Deserialize, Serialize};
@@ -45,7 +49,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use workspace::{
     create_new_file, create_new_folder, delete_entry, list_all_workspace_files, move_to_trash, read_dir_tree,
     read_file_data_url, read_text_file, rename_entry, replace_in_workspace, reveal_in_os_explorer,
-    scaffold_redm_resource, search_in_workspace, write_text_file, FileNode, QuickFileEntry,
+    scaffold_redm_resource, search_in_workspace, FileNode, QuickFileEntry,
     ReplaceResult, ScaffoldResult, SearchHit,
 };
 
@@ -187,6 +191,20 @@ fn list_workspace_files_cmd(root_path: String, limit: Option<usize>) -> Vec<Quic
     list_all_workspace_files(&PathBuf::from(root_path), limit.unwrap_or(2500))
 }
 
+#[tauri::command(async)]
+fn read_inventory_source(root_path:String,path:String)->Result<String,String>{
+    use std::io::Read;
+    let root=Path::new(&root_path).canonicalize().map_err(|e|e.to_string())?;
+    let path=Path::new(&path).canonicalize().map_err(|e|e.to_string())?;
+    if !path.starts_with(&root) || !path.is_file() || !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("sql")||s.eq_ignore_ascii_case("lua")){
+        return Err("Choose a Lua or SQL file in the open folder.".into());
+    }
+    let mut text=String::new();
+    std::fs::File::open(path).map_err(|e|e.to_string())?.take(2_000_001).read_to_string(&mut text).map_err(|e|e.to_string())?;
+    if text.len()>2_000_000 {return Err("Inventory source exceeds 2 MB.".into())}
+    Ok(text)
+}
+
 /// Size of an attachment before it is sent: how many files, how much text.
 #[tauri::command(async)]
 fn context_attachment_info_cmd(
@@ -197,8 +215,10 @@ fn context_attachment_info_cmd(
 }
 
 #[tauri::command(async)]
-fn read_file(path: String) -> Result<String, String> {
-    read_text_file(&PathBuf::from(path)).map_err(|e| format!("{e:#}"))
+fn read_file(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let path = PathBuf::from(path);
+    let disk = read_text_file(&path).map_err(|e| format!("{e:#}"))?;
+    Ok(state.hmr.live.during_reload(&path, disk))
 }
 
 #[tauri::command(async)]
@@ -207,8 +227,31 @@ fn read_file_as_data_url(path: String) -> Result<String, String> {
 }
 
 #[tauri::command(async)]
-fn save_file(path: String, content: String) -> Result<(), String> {
-    write_text_file(&PathBuf::from(path), &content).map_err(|e| format!("{e:#}"))
+fn read_optional_file(state: State<'_, AppState>, path: String) -> Result<Option<String>, String> {
+    let path = Path::new(&path);
+    let text = harness::checkpoints::read_optional(path).map_err(|e| format!("{e:#}"))?;
+    Ok(text.map(|disk| state.hmr.live.during_reload(path, disk)))
+}
+
+#[tauri::command(async)]
+fn commit_files(
+    state: State<'_, AppState>,
+    edits: Vec<harness::checkpoints::FileEdit>,
+    studio: bool,
+    review_root: Option<String>,
+    review_kind: Option<String>,
+) -> Result<Vec<CheckpointSummary>, String> {
+    if let Some(root) = review_root.as_deref() {
+        harness::Proposal::validate(root, &edits)?;
+    }
+    let tool = match (studio, review_kind.as_deref()) {
+        (true, _) => "studio",
+        (_, Some("scout")) => "review",
+        (_, Some("rename")) => "rename",
+        (_, Some("plugin")) => "plugin",
+        _ => "editor",
+    };
+    state.checkpoints.commit(edits, tool).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command(async)]
@@ -223,12 +266,14 @@ fn create_folder_cmd(path: String) -> Result<(), String> {
 }
 
 #[tauri::command(async)]
-fn rename_path_cmd(from: String, to: String) -> Result<(), String> {
+fn rename_path_cmd(state: State<'_, AppState>, from: String, to: String) -> Result<(), String> {
+    let _permit = state.hmr.live.guard_edits([Path::new(&from), Path::new(&to)])?;
     rename_entry(&PathBuf::from(from), &PathBuf::from(to)).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command(async)]
-fn delete_path_cmd(path: String, permanent: Option<bool>) -> Result<(), String> {
+fn delete_path_cmd(state: State<'_, AppState>, path: String, permanent: Option<bool>) -> Result<(), String> {
+    let _permit = state.hmr.live.guard_edits([Path::new(&path)])?;
     let target = PathBuf::from(path);
     if permanent.unwrap_or(false) {
         delete_entry(&target).map_err(|e| format!("{e:#}"))
@@ -565,10 +610,21 @@ fn trigger_hmr_for_file(
 }
 
 #[tauri::command(async)]
+fn verify_proposal(state:State<'_,AppState>, root:String, path:String, content:String)->serde_json::Value {
+    harness::post_edit_verify_lua(&path,&content,Some(&root),&state.redlookup,&|_|{})
+}
+
+#[tauri::command(async)]
+fn simulate_resource_cmd(state: State<'_, AppState>, resource: String, task: hmr::scenario::Scenario) -> SimResult {
+    hmr::simulator::run_scenario(&resource, task, Some(&state.redlookup))
+}
+
+#[tauri::command(async)]
 fn simulate_lua_cmd(
     state: State<'_, AppState>,
     file_path: String,
     content: String,
+    debug: Option<bool>,
 ) -> SimResult {
     let p = PathBuf::from(&file_path);
     let res_name = find_owning_resource(&p).unwrap_or_else(|| "scout_playground".into());
@@ -576,7 +632,8 @@ fn simulate_lua_cmd(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "script.lua".into());
-    run_headless_lua(&res_name, &fname, &content, Some(&state.redlookup))
+    let run = if debug.unwrap_or(false) { hmr::simulator::debug_lua } else { run_headless_lua };
+    run(&res_name, &fname, &content, Some(&state.redlookup))
 }
 
 // ---------- Phase 3: Bleeding-Edge Scout Agent Harness, Memory, Skills, Checkpoints & Qwen3.5 SLM ----------
@@ -625,15 +682,17 @@ async fn run_scout_agent_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
     mut request: AgentTurnRequest,
-) -> Result<AgentTurnResponse, String> {
+) -> Result<serde_json::Value, String> {
     // A cloud model with no key sent uses the key saved in Windows Credential Manager.
     if request.provider != "slm" {
         request.api_key = secrets::key_for(&request.provider, request.api_key.take());
     }
     // Only the chat panel can show Allow / Deny, and only one panel run goes at a time.
-    let from_panel = request.origin.as_deref() == Some("panel");
+    let review = request.origin.as_deref() == Some("review-panel");
+    let from_panel = review || request.origin.as_deref() == Some("panel");
     let (run_id, cancel) = state.agent_runs.start(request.run_id.as_deref(), from_panel)?;
     let services = HarnessServices {
+        proposal: review.then(harness::Proposal::default),
         redlookup: state.redlookup.clone(),
         hmr: state.hmr.clone(),
         memory: state.memory.clone(),
@@ -646,6 +705,15 @@ async fn run_scout_agent_cmd(
     let result = tokio::task::spawn_blocking(move || {
         run_agent_turn(request, &services, &|event| {
             let _ = app.emit("scout-agent-event", RunEvent { run_id: id.clone(), event });
+        }).map(|result| {
+            let mut response = serde_json::json!(result);
+            if let Some(set) = services.proposal {
+                response["edited_files"] = serde_json::json!([]);
+                if !services.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    response["proposed"] = serde_json::json!(set.finish());
+                }
+            }
+            response
         })
     })
     .await;
@@ -735,8 +803,21 @@ fn save_scout_md_cmd(workspace_root: String, content: String) -> Result<String, 
 }
 
 #[tauri::command(async)]
-fn list_episodic_sessions_cmd(workspace_root: Option<String>) -> Vec<SessionSummary> {
-    MemoryEngine::list_sessions(workspace_root.as_deref(), 20)
+fn list_episodic_sessions_cmd(state: State<'_,AppState>, workspace_root: Option<String>) -> Vec<SessionSummary> {
+    state.memory.list_sessions(workspace_root.as_deref(), 20)
+}
+
+#[tauri::command(async)]
+fn chat_history_preference_cmd(state: State<'_,AppState>, workspace_root:Option<String>, enabled:Option<bool>) -> Result<bool,String> {
+    if let Some(value)=enabled {
+        state.memory.set_history(workspace_root.as_deref(), value).map_err(|e| e.to_string())?;
+    }
+    state.memory.history_enabled(workspace_root.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn clear_local_chat_history_cmd(state: State<'_,AppState>, workspace_root:Option<String>) -> Result<usize,String> {
+    state.memory.clear_history(workspace_root.as_deref()).map_err(|e| e.to_string())
 }
 
 // Skills IPC Commands (Progressive-Disclosure SKILL.md)
@@ -805,23 +886,16 @@ fn undo_scout_change_cmd(
 /// Undo several changes at once (a whole Replace All). Returns the files put back, and
 /// reports any that could not be, without stopping at the first.
 #[tauri::command(async)]
+fn undo_studio_cmd(state:State<'_,AppState>, root:String, checkpoint_id:String)->Result<Vec<String>,String>{
+    state.checkpoints.undo_studio(Path::new(&root),&checkpoint_id).map_err(|e|format!("{e:#}"))
+}
+
+#[tauri::command(async)]
 fn revert_checkpoints_cmd(
     state: State<'_, AppState>,
     checkpoint_ids: Vec<String>,
-) -> Result<Vec<String>, String> {
-    let mut restored = Vec::new();
-    let mut problems = Vec::new();
-    // Newest first, so a file changed twice ends up as it was at the start.
-    for id in checkpoint_ids.iter().rev() {
-        match state.checkpoints.revert(id) {
-            Ok(path) => restored.push(path),
-            Err(e) => problems.push(format!("{e:#}")),
-        }
-    }
-    if restored.is_empty() && !problems.is_empty() {
-        return Err(problems.join("; "));
-    }
-    Ok(restored)
+) -> harness::checkpoints::BatchUndo {
+    state.checkpoints.revert_batch(&checkpoint_ids)
 }
 
 #[tauri::command(async)]
@@ -832,6 +906,26 @@ fn list_redlookup_mcp_tools_cmd(mcp_url: String) -> Result<serde_json::Value, St
 #[tauri::command(async)]
 fn get_slm_status_cmd(state: State<'_, AppState>) -> SlmStatus {
     state.slm.status()
+}
+
+#[tauri::command]
+fn local_model_progress_cmd(state: State<'_, AppState>) -> Option<slm::LocalProgress> {
+    state.slm.progress()
+}
+
+#[tauri::command(async)]
+fn cancel_local_operation_cmd(state: State<'_, AppState>, generation: u64) -> bool {
+    state.slm.cancel_operation(generation)
+}
+
+#[tauri::command(async)]
+fn inspect_installed_model_cmd(state: State<'_, AppState>) -> Result<SlmStatus, String> {
+    state.slm.inspect_installed_model().map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command(async)]
+fn select_local_model_cmd(state: State<'_, AppState>, model_path: Option<String>) -> Result<SlmStatus, String> {
+    state.slm.select_model(model_path).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command(async)]
@@ -995,17 +1089,37 @@ fn audit_release_cmd(target_dir: String) -> Result<ReleaseAuditReport, String> {
 }
 
 #[tauri::command(async)]
+fn practice_copy_cmd(target_dir:String, parent:String, expected_digest:String)->Result<String,String>{
+    release::practice::create(Path::new(&target_dir),Path::new(&parent),&expected_digest).map_err(|e|format!("{e:#}"))
+}
+
+#[tauri::command(async)]
+fn startup_plan_cmd(target_dir:String, expected_digest:String, apply_token:Option<String>)->Result<release::startup::StartupPlan,String>{
+    release::startup::startup(Path::new(&target_dir),&expected_digest,apply_token.as_deref()).map_err(|e|format!("{e:#}"))
+}
+
+#[tauri::command(async)]
 fn package_resource_zip_cmd(
     target_dir: String,
     out_zip_path: Option<String>,
+    expected_digest: String,
 ) -> Result<PackageZipResult, String> {
     let out_p = out_zip_path.as_deref().map(Path::new);
-    package_resource_zip(Path::new(&target_dir), out_p).map_err(|e| format!("{e:#}"))
+    package_checked(Path::new(&target_dir), out_p, &expected_digest).map_err(|e| format!("{e:#}"))
 }
 
 // ---------- App Bootstrap ----------
 
 fn app_data_root() -> PathBuf {
+    // Test the packaged UI in a disposable profile without touching saved drafts or plugins.
+    #[cfg(debug_assertions)]
+    if let Some(root) = std::env::var_os("SCOUT_TEST_HOME").map(PathBuf::from) {
+        if root.parent() == Some(std::env::temp_dir().as_path())
+            && root.file_name().is_some_and(|s| s.to_string_lossy().starts_with("scout-e2e-"))
+        {
+            return root.join("profile");
+        }
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("scout-ide")
@@ -1070,12 +1184,15 @@ pub fn run() {
     let memory = MemoryEngine::open(data_root.join("memory.db"))
         .expect("Failed to initialize Scout 4-pillar Memory SQLite FTS5 engine");
 
+    let hmr = Arc::new(HmrManager::new());
+    let db = if cfg!(debug_assertions) { "history-dev.db" } else { "history.db" };
+    let checkpoints = CheckpointStore::open(&data_root.join(db)).with_debugger(hmr.live.clone());
     let state = AppState {
         redlookup: engine.clone(),
-        hmr: Arc::new(HmrManager::new()),
+        hmr,
         slm: Arc::new(SlmManager::new()),
         memory: Arc::new(memory),
-        checkpoints: Arc::new(CheckpointStore::new()),
+        checkpoints: Arc::new(checkpoints),
         agent_runs: Arc::new(AgentRuns::new()),
         agent_approvals: Arc::new(ApprovalBroker::new()),
     };
@@ -1087,7 +1204,9 @@ pub fn run() {
         context.config_mut().identifier.push_str(".dev");
     }
 
-    let mut builder = tauri::Builder::default();
+    let mut builder = tauri::Builder::default()
+        .manage(workbench::Workbench::default())
+        .manage(language::Language::default());
     // First, so a second launch is caught before anything else starts: it hands its arguments to
     // this instance and exits.
     #[cfg(desktop)]
@@ -1107,6 +1226,7 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .manage(state)
+        .manage(Arc::new(plugins::Plugins::new(data_root.join("plugins"))))
         .manage(preview::PreviewState::default())
         // The Interface preview's own address, so the user's page is not held to the main
         // window's Content Security Policy (see preview.rs).
@@ -1149,10 +1269,18 @@ pub fn run() {
             generate_luals_definitions,
             list_directory,
             list_workspace_files_cmd,
+            read_inventory_source,
             context_attachment_info_cmd,
             read_file,
             read_file_as_data_url,
-            save_file,
+            read_optional_file,
+            language::lua_symbols,
+            workbench::watch_workspace,
+            workbench::terminal_input,
+            workbench::open_terminal,
+            recovery::load_recovery,
+            recovery::save_recovery,
+            commit_files,
             create_file_cmd,
             create_folder_cmd,
             rename_path_cmd,
@@ -1171,6 +1299,14 @@ pub fn run() {
             get_hmr_status,
             get_hmr_logs,
             clear_hmr_logs,
+            plugins::plugin_inspect,
+            plugins::plugin_install,
+            plugins::plugin_list,
+            plugins::plugin_change,
+            plugins::plugin_run,
+            hmr::live::debug_live_status,
+            hmr::live::debug_live_attach,
+            hmr::live::debug_live_control,
             install_scout_hmr_cmd,
             start_fxserver_cmd,
             stop_fxserver_cmd,
@@ -1179,7 +1315,9 @@ pub fn run() {
             restart_redm_cmd,
             send_fxserver_cmd,
             trigger_hmr_for_file,
+            verify_proposal,
             simulate_lua_cmd,
+            simulate_resource_cmd,
             check_ai_providers_cmd,
             run_scout_agent_cmd,
             stop_scout_agent_cmd,
@@ -1191,6 +1329,8 @@ pub fn run() {
             read_scout_md_cmd,
             save_scout_md_cmd,
             list_episodic_sessions_cmd,
+            chat_history_preference_cmd,
+            clear_local_chat_history_cmd,
             list_skills_cmd,
             read_skill_cmd,
             create_workspace_skill_cmd,
@@ -1200,8 +1340,13 @@ pub fn run() {
             undo_scout_change_cmd,
             answer_scout_approval_cmd,
             revert_checkpoints_cmd,
+            undo_studio_cmd,
             list_redlookup_mcp_tools_cmd,
             get_slm_status_cmd,
+            local_model_progress_cmd,
+            cancel_local_operation_cmd,
+            inspect_installed_model_cmd,
+            select_local_model_cmd,
             start_slm_cmd,
             stop_slm_cmd,
             slm_install_plan_cmd,
@@ -1222,6 +1367,8 @@ pub fn run() {
             git_push_cmd,
             git_pull_cmd,
             audit_release_cmd,
+            startup_plan_cmd,
+            practice_copy_cmd,
             package_resource_zip_cmd,
             preview::set_interface_preview_cmd,
         ])

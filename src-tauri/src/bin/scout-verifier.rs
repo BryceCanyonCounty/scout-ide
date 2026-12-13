@@ -6,7 +6,10 @@
 
 use anyhow::{bail, Context, Result};
 use scout_ide_lib::analyzer::{classify_file_context, lint_lua_content};
-use scout_ide_lib::hmr::simulator::{check_lua_syntax, run_headless_lua};
+use scout_ide_lib::hmr::{
+    scenario::{Evidence, Scenario, Script},
+    simulator::{check_lua_syntax, run_headless_lua, run_scenario},
+};
 use scout_ide_lib::redlookup::RedLookupEngine;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -18,6 +21,7 @@ use std::sync::Arc;
 struct VerifyRequest {
     code: String,
     file_path: Option<String>,
+    task: Option<Scenario>,
 }
 
 #[derive(Debug, Serialize)]
@@ -27,6 +31,11 @@ struct VerifyResponse {
     lint_errors: usize,
     lint_warnings: usize,
     sim_ok: bool,
+    grading: &'static str,
+    behavior_ok: Option<bool>,
+    evidence: Option<Evidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sim_error: Option<String>,
     reward: f64,
 }
 
@@ -85,11 +94,22 @@ fn main() {
     let lint_warnings = diags.iter().filter(|d| d.severity == "warning").count();
 
     // 3. Headless Cfx/RedM Lua 5.4 Simulator execution
-    let sim_ok = if syntax_ok {
-        run_headless_lua("rlvr_eval", &file_path, &req.code, Some(&redlookup)).ok
-    } else {
-        false
-    };
+    let requested = req
+        .task
+        .as_ref()
+        .is_some_and(|task| !task.actions.is_empty());
+    let sim = syntax_ok.then(|| match req.task {
+        Some(mut task) => {
+            // Instructor-supplied fixtures precede the submission. Never let outputs supply the oracle.
+            task.scripts.push(Script {
+                path: file_path.clone(),
+                code: req.code,
+            });
+            run_scenario("rlvr_eval", task, Some(&redlookup))
+        }
+        None => run_headless_lua("rlvr_eval", &file_path, &req.code, Some(&redlookup)),
+    });
+    let sim_ok = sim.as_ref().is_some_and(|s| s.ok);
 
     // Composite RLVR Reward in [-1.0, 1.0]
     let mut reward = 0.0_f64;
@@ -112,12 +132,31 @@ fn main() {
         reward += 0.20;
     }
 
+    let evidence = sim.as_ref().and_then(|s| s.evidence.clone());
+    let behavior_ok = requested.then(|| {
+        sim_ok
+            && evidence
+                .as_ref()
+                .is_some_and(|e| !e.checks.is_empty() && e.checks.iter().all(|c| c.passed))
+    });
+    reward = match behavior_ok {
+        Some(true) => 0.6 + 0.4 * reward,
+        Some(false) => (0.3 * reward - 0.6).min(-0.3),
+        None => reward.min(0.4),
+    };
+    if !sim_ok || !syntax_ok || unverified_hashes > 0 || lint_errors > 0 {
+        reward = reward.min(0.0);
+    }
     let resp = VerifyResponse {
+        grading: if requested { "behavior" } else { "structure" },
+        behavior_ok,
+        evidence,
         syntax_ok,
         unverified_hashes,
         lint_errors,
         lint_warnings,
         sim_ok,
+        sim_error: sim.and_then(|s| s.error),
         reward: reward.clamp(-1.0, 1.0),
     };
     println!("{}", serde_json::to_string(&resp).unwrap());

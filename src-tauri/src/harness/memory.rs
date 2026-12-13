@@ -2,8 +2,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -54,6 +53,19 @@ impl MemoryEngine {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS chat_turns (
+                seq INTEGER PRIMARY KEY,
+                workspace_key TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS chat_by_resource ON chat_turns(workspace_key, session_id, seq);
+            CREATE TABLE IF NOT EXISTS chat_preferences (
+                workspace_key TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,6 +133,7 @@ impl MemoryEngine {
         };
 
         let conn = self.conn.lock().unwrap();
+        let previous = workspace_root.and_then(|_| Self::markdown(&conn, &ws_key).ok());
         // Upsert by (workspace_key, lower(title)) to avoid duplicate memory bloat
         let existing_id: Option<i64> = conn
             .query_row(
@@ -155,10 +168,8 @@ impl MemoryEngine {
             updated_at: now,
             hit_count: 0,
         };
-        drop(conn);
-
-        if let Some(ws) = workspace_root {
-            let _ = self.sync_markdown_mirror(Path::new(ws));
+        if let (Some(ws), Some(before)) = (workspace_root, previous) {
+            let _ = Self::sync_markdown_mirror(&conn, Path::new(ws), &ws_key, &before);
         }
 
         Ok(entry)
@@ -166,15 +177,23 @@ impl MemoryEngine {
 
     pub fn delete_memory(&self, id: i64, workspace_root: Option<&str>) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        let changed = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
-        drop(conn);
-        if let Some(ws) = workspace_root {
-            let _ = self.sync_markdown_mirror(Path::new(ws));
+        let key = Self::workspace_key(workspace_root);
+        let previous = workspace_root.and_then(|_| Self::markdown(&conn, &key).ok());
+        let changed = conn.execute(
+            "DELETE FROM memories WHERE id = ?1 AND workspace_key = ?2",
+            params![id, key],
+        )?;
+        if let (Some(ws), Some(before)) = (workspace_root.filter(|_| changed > 0), previous) {
+            let _ = Self::sync_markdown_mirror(&conn, Path::new(ws), &key, &before);
         }
         Ok(changed > 0)
     }
 
-    pub fn list_memories(&self, workspace_root: Option<&str>, limit: usize) -> Result<Vec<MemoryEntry>> {
+    pub fn list_memories(
+        &self,
+        workspace_root: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
         let ws_key = Self::workspace_key(workspace_root);
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -277,7 +296,10 @@ impl MemoryEngine {
                 out.push_str("## Semantic Memory Index (call `memory_search` for full details)\n");
                 for m in items {
                     let preview: String = m.content.replace('\n', " ").chars().take(120).collect();
-                    out.push_str(&format!("- [#{}][{}] {}: {}\n", m.id, m.category, m.title, preview));
+                    out.push_str(&format!(
+                        "- [#{}][{}] {}: {}\n",
+                        m.id, m.category, m.title, preview
+                    ));
                 }
                 out.push('\n');
             }
@@ -285,23 +307,65 @@ impl MemoryEngine {
         out
     }
 
-    /// Mirror workspace semantic memories into human-editable `.scout/memory/MEMORY.md`
-    pub fn sync_markdown_mirror(&self, workspace_root: &Path) -> Result<()> {
-        let items = self.list_memories(workspace_root.to_str(), 100)?;
-        let dir = workspace_root.join(".scout").join("memory");
-        fs::create_dir_all(&dir)?;
+    // Render with the same connection lock as the mutation. A different database
+    // or a hand edit can own the Markdown file even when its name looks familiar.
+    fn markdown(conn: &Connection, key: &str) -> Result<String> {
         let mut md = String::from("# Scout Semantic Memory\n\nAuto-synced by Scout IDE. Edit via Scout Memory drawer or `memory_save` tool.\n\n");
-        for m in items {
-            md.push_str(&format!(
-                "### [{}] {} (id:{})\n{}\n",
-                m.category, m.title, m.id, m.content
-            ));
-            if !m.tags.is_empty() {
-                md.push_str(&format!("_Tags: {}_\n", m.tags));
+        let mut stmt = conn.prepare(
+            "SELECT category, title, id, content, tags FROM memories
+             WHERE workspace_key = ?1 ORDER BY updated_at DESC, id DESC LIMIT 100",
+        )?;
+        let mut rows = stmt.query([key])?;
+        while let Some(row) = rows.next()? {
+            let category: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let id: i64 = row.get(2)?;
+            let content: String = row.get(3)?;
+            let tags: String = row.get(4)?;
+            md.push_str(&format!("### [{category}] {title} (id:{id})\n{content}\n"));
+            if !tags.is_empty() {
+                md.push_str(&format!("_Tags: {tags}_\n"));
             }
             md.push('\n');
         }
-        fs::write(dir.join("MEMORY.md"), md)?;
+        Ok(md)
+    }
+
+    // SQLite is authoritative. Never create a missing workspace, follow a link
+    // out of it, or replace Markdown that differs from the pre-edit snapshot.
+    fn sync_markdown_mirror(
+        conn: &Connection,
+        workspace_root: &Path,
+        key: &str,
+        previous: &str,
+    ) -> Result<()> {
+        if !workspace_root.is_absolute() || key == "global" {
+            return Ok(());
+        }
+        let root = workspace_root.canonicalize()?;
+        let mut folder = root.clone();
+        for name in [".scout", "memory"] {
+            let child = folder.join(name);
+            if !child.try_exists()? {
+                fs::create_dir(&child)?;
+            }
+            folder = child.canonicalize()?;
+            if !folder.starts_with(&root) || !folder.is_dir() {
+                return Ok(());
+            }
+        }
+        let path = folder.join("MEMORY.md");
+        let next = Self::markdown(conn, key)?;
+        if !path.try_exists()? {
+            return crate::workspace::create_new_file(&path, &next);
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_file()
+            && meta.len() == previous.len() as u64
+            && fs::read(&path)? == previous.as_bytes()
+        {
+            crate::workspace::atomic_write(&path, next.as_bytes())?;
+        }
         Ok(())
     }
 
@@ -327,59 +391,117 @@ impl MemoryEngine {
         Ok(p.to_string_lossy().to_string())
     }
 
-    // ---------- Episodic Memory (Persisted JSONL Sessions) ----------
+    // Keep automatic history beside the IDE's own memory database, even when
+    // the resource is read-only or the user discards a proposed edit.
+    pub fn history_enabled(&self, workspace_root: Option<&str>) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT coalesce((SELECT enabled FROM chat_preferences WHERE workspace_key=?1),1)",
+            [Self::workspace_key(workspace_root)],
+            |row| row.get(0),
+        )?)
+    }
 
-    fn sessions_dir(workspace_root: Option<&str>) -> PathBuf {
-        if let Some(ws) = workspace_root {
-            PathBuf::from(ws).join(".scout").join("sessions")
-        } else {
-            dirs::data_local_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("scout-ide")
-                .join("sessions")
-        }
+    pub fn set_history(&self, workspace_root: Option<&str>, enabled: bool) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO chat_preferences VALUES (?1,?2) ON CONFLICT(workspace_key) DO UPDATE SET enabled=excluded.enabled",
+            params![Self::workspace_key(workspace_root),enabled],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_history(&self, workspace_root: Option<&str>) -> Result<usize> {
+        Ok(self.conn.lock().unwrap().execute(
+            "DELETE FROM chat_turns WHERE workspace_key=?1",
+            [Self::workspace_key(workspace_root)],
+        )?)
     }
 
     pub fn append_episodic_turn(
+        &self,
         workspace_root: Option<&str>,
         session_id: &str,
         turn: &EpisodicTurn,
     ) -> Result<()> {
-        let dir = Self::sessions_dir(workspace_root);
-        fs::create_dir_all(&dir)?;
-        // Chat history is private: keep it out of the user's Git commits and published repos.
-        let ignore = dir.join(".gitignore");
-        if workspace_root.is_some() && !ignore.exists() {
-            let _ = fs::write(&ignore, "# Scout chat history stays on this PC.\n*\n");
-        }
-        let safe_id: String = session_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let fname = if safe_id.is_empty() {
-            "default.jsonl".to_string()
-        } else {
-            format!("{}.jsonl", safe_id)
-        };
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(fname))?;
-        writeln!(f, "{}", serde_json::to_string(turn)?)?;
+        let key = Self::workspace_key(workspace_root);
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO chat_turns (workspace_key,session_id,recorded_at,body)
+             SELECT ?1,?2,?3,?4 WHERE coalesce((SELECT enabled FROM chat_preferences WHERE workspace_key=?1),1)",
+            params![key,session_id,turn.timestamp,serde_json::to_string(turn)?],
+        )?;
         Ok(())
     }
 
-    pub fn list_sessions(workspace_root: Option<&str>, limit: usize) -> Vec<SessionSummary> {
-        let dir = Self::sessions_dir(workspace_root);
-        let Ok(rd) = fs::read_dir(&dir) else {
-            return Vec::new();
+    // Older versions wrote JSONL. Read these without migrating or writing
+    // anything into a server, and never follow links out of a selected root.
+    fn legacy_files(workspace_root: Option<&str>) -> Vec<PathBuf> {
+        let Some((base, dir)) = workspace_root
+            .map(|s| {
+                let base = PathBuf::from(s);
+                let dir = base.join(".scout").join("sessions");
+                (base, dir)
+            })
+            .or_else(|| {
+                dirs::data_local_dir().map(|d| {
+                    let root = d.join("scout-ide");
+                    let dir = root.join("sessions");
+                    (root, dir)
+                })
+            })
+        else {
+            return vec![];
         };
-        let mut out = Vec::new();
-        for ent in rd.filter_map(|e| e.ok()) {
-            let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
+        let (Ok(root), Ok(dir)) = (base.canonicalize(), dir.canonicalize()) else {
+            return vec![];
+        };
+        if !dir.starts_with(root) {
+            return vec![];
+        }
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+            .collect()
+    }
+
+    fn local_sessions(
+        &self,
+        workspace_root: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = conn.prepare(
+            "WITH groups_by_id AS (
+                SELECT session_id, MAX(recorded_at) AS stamp, COUNT(*) AS turns, MIN(seq) AS first
+                FROM chat_turns WHERE workspace_key=?1 GROUP BY session_id ORDER BY stamp DESC LIMIT ?2
+            )
+            SELECT g.session_id,g.stamp,g.turns,substr(json_extract(c.body,'$.prompt'),1,90)
+            FROM groups_by_id g JOIN chat_turns c ON c.seq=g.first")?;
+        let rows = sql.query_map(
+            params![Self::workspace_key(workspace_root), limit as i64],
+            |r| {
+                Ok(SessionSummary {
+                    id: r.get(0)?,
+                    updated_at: r.get(1)?,
+                    turns: r.get(2)?,
+                    preview: r.get(3)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn list_sessions(&self, workspace_root: Option<&str>, limit: usize) -> Vec<SessionSummary> {
+        if !self.history_enabled(workspace_root).unwrap_or(false) {
+            return vec![];
+        }
+        let mut out = self
+            .local_sessions(workspace_root, limit)
+            .unwrap_or_default();
+        for p in Self::legacy_files(workspace_root) {
             let Ok(raw) = fs::read_to_string(&p) else {
                 continue;
             };
@@ -399,6 +521,11 @@ impl MemoryEngine {
                 .first()
                 .map(|t| t.prompt.chars().take(90).collect())
                 .unwrap_or_default();
+            if let Some(newer) = out.iter_mut().find(|s| s.id == id) {
+                newer.turns += turns.len();
+                newer.preview = preview;
+                continue;
+            }
             out.push(SessionSummary {
                 id,
                 updated_at: last.timestamp.clone(),
@@ -412,21 +539,38 @@ impl MemoryEngine {
     }
 
     pub fn search_episodic_sessions(
+        &self,
         workspace_root: Option<&str>,
         query: &str,
         limit: usize,
     ) -> Vec<EpisodicTurn> {
+        if limit == 0 || !self.history_enabled(workspace_root).unwrap_or(false) {
+            return vec![];
+        }
         let q = query.to_ascii_lowercase();
-        let dir = Self::sessions_dir(workspace_root);
-        let Ok(rd) = fs::read_dir(&dir) else {
-            return Vec::new();
-        };
         let mut hits = Vec::new();
-        for ent in rd.filter_map(|e| e.ok()) {
-            let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
+        {
+            let conn = self.conn.lock().unwrap();
+            let Ok(mut sql) = conn.prepare(
+                "SELECT body FROM chat_turns WHERE workspace_key=?1 AND
+                 (instr(lower(json_extract(body,'$.prompt')),?2)>0 OR instr(lower(json_extract(body,'$.reply')),?2)>0)
+                 ORDER BY seq DESC LIMIT ?3") else { return vec![] };
+            let Ok(rows) = sql.query_map(
+                params![Self::workspace_key(workspace_root), q, limit as i64],
+                |row| row.get::<_, String>(0),
+            ) else {
+                return vec![];
+            };
+            for body in rows.flatten() {
+                if let Ok(turn) = serde_json::from_str::<EpisodicTurn>(&body) {
+                    hits.push(turn)
+                }
             }
+        }
+        if hits.len() >= limit {
+            return hits;
+        }
+        for p in Self::legacy_files(workspace_root) {
             if let Ok(raw) = fs::read_to_string(&p) {
                 for line in raw.lines() {
                     if let Ok(turn) = serde_json::from_str::<EpisodicTurn>(line) {
@@ -451,11 +595,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_history_folder_is_kept_out_of_git() {
-        let ws = std::env::temp_dir().join(format!("scout_sessions_ignore_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&ws);
-        fs::create_dir_all(&ws).unwrap();
-        let ws_str = ws.to_string_lossy().to_string();
+    fn chat_history_is_local_scoped_and_optional() {
+        let db = MemoryEngine::open(":memory:".into()).unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let ws_str = ws.path().to_str().unwrap();
+        let root = Some(ws_str);
         let turn = EpisodicTurn {
             timestamp: "2026-12-09T00:00:00Z".into(),
             prompt: "hi".into(),
@@ -464,21 +608,79 @@ mod tests {
             edited_files: vec![],
             tools_used: vec![],
         };
-        MemoryEngine::append_episodic_turn(Some(&ws_str), "s1", &turn).unwrap();
-        let ignore = fs::read_to_string(ws.join(".scout").join("sessions").join(".gitignore")).unwrap();
-        assert!(ignore.lines().any(|l| l.trim() == "*"));
-        let _ = fs::remove_dir_all(&ws);
+        db.append_episodic_turn(root, "s1", &turn).unwrap();
+        assert_eq!(fs::read_dir(ws.path()).unwrap().count(), 0);
+        assert_eq!(db.list_sessions(root, 10)[0].preview, "hi");
+        assert_eq!(db.search_episodic_sessions(root, "HELLO", 1).len(), 1);
+        assert!(db
+            .search_episodic_sessions(Some("other"), "hello", 1)
+            .is_empty());
+        db.set_history(root, false).unwrap();
+        db.append_episodic_turn(root, "s2", &turn).unwrap();
+        assert!(db.list_sessions(root, 10).is_empty());
+        assert!(db.search_episodic_sessions(root, "hello", 1).is_empty());
+        let legacy = ws.path().join(".scout/sessions");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join("old.jsonl"),
+            serde_json::to_string(&turn).unwrap(),
+        )
+        .unwrap();
+        db.set_history(root, true).unwrap();
+        assert_eq!(db.list_sessions(root, 10).len(), 2);
+        assert_eq!(db.clear_history(Some("other")).unwrap(), 0);
+        assert_eq!(db.clear_history(root).unwrap(), 1);
+        assert_eq!(db.list_sessions(root, 10)[0].id, "old");
+        assert!(legacy.join("old.jsonl").is_file());
+        let note = db.save_memory(root, "fact", "name", "content", "").unwrap();
+        assert!(!db.delete_memory(note.id, Some("other")).unwrap());
+        assert!(db.delete_memory(note.id, root).unwrap());
+    }
+
+    #[test]
+    fn markdown_notes_only_replace_the_previous_database_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_str();
+        let path = temp.path().join(".scout/memory/MEMORY.md");
+        let db = MemoryEngine::open(":memory:".into()).unwrap();
+        db.save_memory(None, "fact", "private global", "irrelevant", "")
+            .unwrap();
+        db.save_memory(root, "fact", "counter", "first", "")
+            .unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("first"));
+        let saved = db
+            .save_memory(root, "fact", "counter", "second", "")
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("second"));
+        assert!(!text.contains("private global"));
+        let other = MemoryEngine::open(":memory:".into()).unwrap();
+        other
+            .save_memory(root, "fact", "test", "isolated", "")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+
+        let edited = text.replace("second", "manual");
+        fs::write(&path, &edited).unwrap();
+        db.save_memory(root, "fact", "counter", "third", "")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert!(db.delete_memory(saved.id, root).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        let missing = temp.path().join("not-a-workspace");
+        db.save_memory(missing.to_str(), "fact", "test", "missing", "")
+            .unwrap();
+        assert!(!missing.exists());
     }
 
     #[test]
     fn saves_searches_and_deletes_semantic_memories() {
-        let tmp = std::env::temp_dir().join(format!("scout_mem_test_{}.db", std::process::id()));
-        let _ = fs::remove_file(&tmp);
-        let mem = MemoryEngine::open(tmp.clone()).unwrap();
-
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_str();
+        let mem = MemoryEngine::open(":memory:".into()).unwrap();
         let saved = mem
             .save_memory(
-                Some("C:/RedM/FeatherServer"),
+                root,
                 "pitfall",
                 "Invisible RedM Ped Fix",
                 "Always call Citizen.InvokeNative(0x283978A15512B2FE, ped, true) after CreatePed.",
@@ -487,16 +689,15 @@ mod tests {
             .unwrap();
         assert!(saved.id > 0);
 
-        let hits = mem
-            .search_memories(Some("C:/RedM/FeatherServer"), "invisible ped", 5)
-            .unwrap();
+        let hits = mem.search_memories(root, "invisible ped", 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].content.contains("0x283978A15512B2FE"));
 
-        let idx = mem.build_prompt_memory_index(Some("C:/RedM/FeatherServer"));
+        let idx = mem.build_prompt_memory_index(root);
         assert!(idx.contains("Invisible RedM Ped Fix"));
 
-        assert!(mem.delete_memory(saved.id, None).unwrap());
-        let _ = fs::remove_file(&tmp);
+        assert!(!mem.delete_memory(saved.id, None).unwrap());
+        assert!(mem.delete_memory(saved.id, root).unwrap());
+        assert!(mem.list_memories(root, 10).unwrap().is_empty());
     }
 }

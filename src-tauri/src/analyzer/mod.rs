@@ -1,4 +1,5 @@
 pub mod formatter;
+pub mod index;
 
 use crate::hmr::simulator::check_lua_syntax;
 use crate::redlookup::{normalize_hex, RedLookupEngine};
@@ -65,6 +66,7 @@ pub struct WorkspaceAnalysis {
     pub events: Vec<EventNode>,
     pub diagnostics: Vec<Diagnostic>,
     pub total_files: usize,
+    pub symbols: Vec<index::Symbol>,
 }
 
 fn has_txdata_server_cfg(root: &Path) -> bool {
@@ -117,10 +119,59 @@ static RE_QUOTED_STRING: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"['"]([a-zA-Z0-9_]{3,64})['"]"#).unwrap());
 static RE_WAIT_ZERO: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b(?:Citizen\.)?Wait\s*\(\s*0\s*\)").unwrap());
-static RE_SQL_CONCAT: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"(?:MySQL\.(?:query|scalar|single|insert|update|execute|prepare)|exports\.oxmysql)[^\n]*\.\."#)
+static RE_SQL_CALL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\b(?:(?:MySQL|exports\.oxmysql|FeatherSQL)[.:](?:query|scalar|single|insert|update|execute|prepare)(?:\.await)?|(?:FeatherDB|DB)\.(?:query|one|value|insert|exec))\s*\(")
         .unwrap()
 });
+
+/// Only the first argument forms the statement. A concatenated bound value,
+/// a string containing dot characters and Lua's varargs are distinct from `..`.
+fn sql_concatenation(content: &str) -> BTreeMap<usize, (usize, usize)> {
+    let mut lines = BTreeMap::new();
+    if !content.contains("..") || !RE_SQL_CALL.is_match(content) {
+        return lines;
+    }
+    let masked = formatter::lua_code_mask(content);
+    let mut line = 1;
+    let mut line_start = 0;
+    let bytes = masked.as_bytes();
+    let mut calls = RE_SQL_CALL.find_iter(&masked).peekable();
+    let mut next = None;
+    let mut active = None;
+    let mut stack = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if calls.peek().is_some_and(|m| m.start() == i) {
+            let call = calls.next().unwrap();
+            let col = i - line_start + 1;
+            let len = call.as_str().lines().next().unwrap_or("").len();
+            next = Some((line, col, col + len));
+        }
+        match bytes[i] {
+            b'\n' => {
+                line += 1;
+                line_start = i + 1;
+            }
+            b'(' | b'{' | b'[' => {
+                stack.push((active, next.is_some()));
+                active = next.take().or(active);
+            }
+            b')' | b'}' | b']' => active = stack.pop().and_then(|(parent, _)| parent),
+            b',' if stack.last().is_some_and(|(_, driver)| *driver) => active = None,
+            b'.' if bytes.get(i + 1) == Some(&b'.') => {
+                if bytes.get(i + 2) == Some(&b'.') {
+                    i += 2;
+                } else if let Some((row, start, end)) = active {
+                    lines.entry(row).or_insert((start, end));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    lines
+}
+
 static RE_NET_EVENT_DEF: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"(?:RegisterNetEvent|RegisterServerEvent|AddEventHandler)\s*\(\s*['"]([^'"]+)['"]"#)
         .unwrap()
@@ -326,6 +377,7 @@ pub fn lint_lua_content(
     }
 
     let lines: Vec<&str> = content.lines().collect();
+    let sql_concat = sql_concatenation(content);
     let mut in_tight_loop = false;
     let mut loop_start_line = 0usize;
 
@@ -391,18 +443,18 @@ pub fn lint_lua_content(
             }
         }
 
-        // 4. Security: SQL string concatenation in oxmysql
-        if let Some(m) = RE_SQL_CONCAT.find(line) {
+        // 4. SQL string concatenation in a driver call.
+        if let Some(&(col, end_col)) = sql_concat.get(&line_no) {
             diags.push(Diagnostic {
                 code: "SEC001".into(),
                 severity: "error".into(),
                 category: "security".into(),
-                message: "String concatenation (`..`) detected inside a MySQL/oxmysql query — SQL injection risk.".into(),
-                suggestion: Some("Use parameterized `?` placeholders with `MySQL.prepare.await('SELECT ... WHERE id = ?', { id })`.".into()),
+                message: "The SQL statement joins text with `..`. Check how its values are supplied.".into(),
+                suggestion: Some("Use `?` placeholders for data and pass the values as separate driver parameters.".into()),
                 file_path: file_path.into(),
                 line: line_no,
-                col: m.start() + 1,
-                end_col: m.end() + 1,
+                col,
+                end_col,
             });
         }
 
@@ -517,11 +569,15 @@ pub fn analyze_workspace(
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut fw_map: BTreeMap<String, (&'static str, Vec<String>)> = BTreeMap::new();
     let mut total_files = 0usize;
+    let mut symbols = vec![];
+    let mut versions = BTreeMap::new();
+    let mut previous = redlookup.map(|r| index::Index::load(root, &r.meta("data_version").unwrap_or_default())).unwrap_or_default();
+    let mut cache = index::Index {key: previous.key.clone(), ..Default::default()};
+    let mut changed = false;
 
     // 1. Discover resources via fxmanifest.lua
     let mut resource_roots: Vec<(String, PathBuf, Option<String>)> = Vec::new();
     for entry in WalkDir::new(root)
-        .max_depth(6)
         .into_iter()
         .filter_entry(|e| !is_ignored_dir(e.file_name().to_string_lossy().as_ref()))
         .filter_map(|e| e.ok())
@@ -546,13 +602,19 @@ pub fn analyze_workspace(
         }
     }
 
+    resource_roots.sort_by(|a,b|a.1.cmp(&b.1));
+    resource_roots.dedup_by(|a,b|a.1==b.1);
+    let resource_paths:BTreeSet<_>=resource_roots.iter().map(|(_,dir,_)|dir.clone()).collect();
+    let plain_folder=resource_roots.is_empty() && !root.join("server.cfg").exists();
+    if plain_folder { resource_roots.push((String::new(),root.to_owned(),None)); }
+
     // 2. Inspect each resource
     for (res_name, res_dir, category) in &resource_roots {
         let lower_name = res_name.to_ascii_lowercase();
         record_framework(&mut fw_map, &lower_name, res_name);
 
         let manifest_path = res_dir.join("fxmanifest.lua");
-        let manifest_content = fs::read_to_string(&manifest_path).unwrap_or_default();
+        let manifest_content = fs::read_to_string(&manifest_path).or_else(|_| fs::read_to_string(res_dir.join("__resource.lua"))).unwrap_or_default();
         let game = if manifest_content.contains("'rdr3'") || manifest_content.contains("\"rdr3\"") {
             Some("rdr3".into())
         } else if manifest_content.contains("'gta5'") || manifest_content.contains("\"gta5\"") {
@@ -566,31 +628,13 @@ pub fn analyze_workspace(
         let has_stream = res_dir.join("stream").is_dir();
 
         let mut file_count = 0usize;
-        let mut deps = Vec::new();
-        for dep_name in [
-            "oxmysql",
-            "ox_lib",
-            "feather-core",
-            "feather-menu",
-            "vorp_core",
-            "vorp_inventory",
-            "bcc-utils",
-            "rsg-core",
-            "redem_roleplay",
-            "jo_libs",
-            "uiprompt",
-            "uifeed",
-        ] {
-            if manifest_content.contains(dep_name) {
-                deps.push(dep_name.to_string());
-            }
-        }
+        let (deps, version) = index::manifest(&manifest_content);
+        if let Some(v) = version { versions.insert(res_name.clone(), v); }
 
         // Scan Lua files inside this resource (cap diagnostics per workspace for responsiveness)
         for file_entry in WalkDir::new(res_dir)
-            .max_depth(5)
             .into_iter()
-            .filter_entry(|e| !is_ignored_dir(e.file_name().to_string_lossy().as_ref()))
+            .filter_entry(|e| (e.depth()==0 || !resource_paths.contains(e.path())) && !is_ignored_dir(e.file_name().to_string_lossy().as_ref()))
             .filter_map(|e| e.ok())
         {
             if !file_entry.file_type().is_file() {
@@ -598,30 +642,30 @@ pub fn analyze_workspace(
             }
             file_count += 1;
             let p = file_entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("lua") {
-                continue;
-            }
-            // Skip huge minified/generated files (>300KB)
-            if file_entry.metadata().map(|m| m.len()).unwrap_or(0) > 300_000 {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(p) {
-                let p_str = p.to_string_lossy().to_string();
-                let ctx = classify_file_context(&p_str);
-
-                // Extract events / RPCs / exports
-                if events.len() < 4000 {
-                    extract_events(&content, res_name, &p_str, &ctx, &mut events);
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext,"lua"|"sql") { continue; }
+            let Ok(meta) = file_entry.metadata() else { continue };
+            if meta.len() > 300_000 { continue; }
+            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            let path = p.to_string_lossy().to_string();
+            let facts = match previous.files.remove(&path) {
+                Some(f) if modified > 0 && f.modified == modified && f.size == meta.len() => f,
+                _ => {
+                    let Ok(content) = fs::read_to_string(p) else { continue };
+                    changed = true;
+                    let mut f = index::parse(&content, &path, res_name, ext=="lua", redlookup);
+                    f.size = meta.len();
+                    f.modified = modified;
+                    f
                 }
-
-                // Run RedM linter (cap at 500 workspace-wide diagnostics; active file always gets full lint)
-                if diagnostics.len() < 500 {
-                    let mut file_diags = lint_lua_content(&p_str, &content, &ctx, redlookup);
-                    diagnostics.append(&mut file_diags);
-                }
-            }
+            };
+            events.extend(facts.events.iter().cloned());
+            symbols.extend(facts.symbols.iter().cloned());
+            diagnostics.extend(facts.diagnostics.iter().cloned());
+            cache.files.insert(path, facts);
         }
 
+        if plain_folder { continue; }
         resources.push(ResourceInfo {
             name: res_name.clone(),
             path: res_dir.to_string_lossy().to_string(),
@@ -636,6 +680,9 @@ pub fn analyze_workspace(
         });
     }
 
+    changed |= previous.versions!=versions;
+    cache.versions=versions.clone();
+    if redlookup.is_some() { cache.publish(changed || !previous.files.is_empty()); }
     resources.sort_by(|a, b| a.name.cmp(&b.name));
 
     let frameworks = fw_map
@@ -646,7 +693,7 @@ pub fn analyze_workspace(
             FrameworkBadge {
                 id,
                 label: label.to_string(),
-                version_hint: None,
+                version_hint: res_list.iter().find_map(|name| versions.get(name).cloned()),
                 resources: res_list,
             }
         })
@@ -663,6 +710,7 @@ pub fn analyze_workspace(
         events,
         diagnostics,
         total_files,
+        symbols,
     }
 }
 
@@ -743,7 +791,7 @@ fn record_framework(
 fn is_ignored_dir(name: &str) -> bool {
     matches!(
         name,
-        "node_modules" | ".git" | "target" | "dist" | ".nuxt" | ".vite" | "cache" | ".cache"
+        "node_modules" | ".git" | ".scout" | "target" | "dist" | ".nuxt" | ".vite" | "cache" | ".cache" | "raw_corpus"
     )
 }
 
@@ -752,6 +800,35 @@ use std::path::PathBuf;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_sql_statements_from_bound_values_varargs_and_examples() {
+        for src in [
+            "return MySQL.query.await(sql, {...})",
+            "DB.query('SELECT 1', first .. last)",
+            "MySQL.insert.await([[INSERT INTO title VALUES ('a..b')]], {})",
+            "--[[\r\n DB.query('SELECT ' .. name)\r\n]]",
+            "example=\"MySQL.query('SELECT ' .. name)\"",
+            "MySQL.query('SELECT 1') -- a .. b",
+            "FeatherDB.query(sql, binding) print(a .. b)",
+        ] {
+            assert!(sql_concatenation(src).is_empty(), "{src}");
+        }
+        for src in [
+            "MySQL.query.await('SELECT ' .. field)",
+            "DB.query(\r\n  'SELECT x, y FROM t WHERE x=' .. field, value)",
+            "FeatherDB.exec([[UPDATE t SET x=]] .. field)",
+            "exports.oxmysql:execute('SELECT ' .. field)",
+            "MySQL.query(sql, {...}) MySQL.update('UPDATE ' .. name)",
+        ] {
+            assert_eq!(sql_concatenation(src).len(), 1, "{src}");
+        }
+        let source = "local name='é\\n'\r\nlocal a=[=[\nvalue]=] DB.query('SELECT ' .. field)";
+        let masked = formatter::lua_code_mask(source);
+        assert_eq!(masked.len(), source.len());
+        assert_eq!(masked.find("DB.query"), source.find("DB.query"));
+        assert_eq!(sql_concatenation(source).get(&3).unwrap().0, 10);
+    }
 
     #[test]
     fn catches_redm_manifest_security_and_resmon_issues() {
@@ -795,18 +872,15 @@ end)
     }
 
     #[test]
-    fn scans_local_feather_server_if_present() {
-        let feather = PathBuf::from(r"C:\Users\blood\RedM\FeatherServer");
-        if !feather.exists() {
-            return;
-        }
-        let analysis = analyze_workspace(&feather, None);
-        assert!(!analysis.resources.is_empty(), "expected resources in FeatherServer");
-        assert!(
-            analysis.frameworks.iter().any(|f| f.id == "feather" || f.id == "ox"),
-            "expected Feather or Overextended detected, got {:?}",
-            analysis.frameworks
-        );
+    fn detects_feather_inside_a_grouped_server_resource() {
+        let workspace = tempfile::tempdir().unwrap();
+        let folder = workspace.path().join("resources").join("[core]").join("feather-core");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(workspace.path().join("server.cfg"), "ensure feather-core\n").unwrap();
+        fs::write(folder.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'rdr3'\n").unwrap();
+        let analysis = analyze_workspace(workspace.path(), None);
+        assert!(analysis.resources.iter().any(|r| r.name == "feather-core"));
+        assert!(analysis.frameworks.iter().any(|f| f.id == "feather"));
     }
 
     #[test]

@@ -29,8 +29,11 @@ pub fn resolve_in_workspace(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
+            // Said so that a question which needs no file still gets answered: told only to
+            // "ask the user to open a folder", a small model drops the question and does that.
             "No folder is open in Scout IDE, so there are no files to work with. \
-             Ask the user to open their server folder first."
+             If the request needs the user's files, ask them to open their server folder. \
+             If it is a question you can answer without a file, answer it now."
                 .to_string()
         })?;
     let raw = raw.trim();

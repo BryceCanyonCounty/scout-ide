@@ -162,6 +162,47 @@ pub fn find_intended_new_path(root: &Path, raw: &str) -> Option<PathBuf> {
     Some(fixed)
 }
 
+/// Offer file names to the built-in model after a failed read. Never read their
+/// contents, guess a replacement or follow a new directory link. Suggestions
+/// are deliberately incomplete and stay in the requested folder.
+pub(super) fn nearby_scripts(root: &str, raw: &str) -> Vec<String> {
+    use super::paths::{resolve_in_workspace, Access};
+    let Ok(path) = resolve_in_workspace(Some(root), raw, Access::Read) else {
+        return vec![];
+    };
+    if !matches!(path.try_exists(), Ok(false))
+        || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lua"))
+    {
+        return vec![];
+    }
+    let Some(folder) = path.parent() else { return vec![] };
+    let Ok(relative) = folder.strip_prefix(root) else { return vec![] };
+    if relative.components().any(|part| {
+        let s = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+        s.starts_with('.') || SKIP_DIRS.contains(&s.as_str())
+    }) {
+        return vec![];
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else { return vec![] };
+    let mut files = vec![];
+    for entry in entries.take(256).flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) { continue; }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".lua") || lower.starts_with('.') || name.len() > 80
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            || ["password", "credential", "token", "secret", "webhook", "apikey", "api_key", "private", "license"]
+                .iter().any(|word| lower.contains(word))
+        {
+            continue;
+        }
+        files.push(name)
+    }
+    files.sort_by_key(|name| name.to_ascii_lowercase());
+    files.truncate(8);
+    files
+}
+
 /// `path` shown relative to `root` with `/`, for messages to the model.
 pub fn rel_label(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)

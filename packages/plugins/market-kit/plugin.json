@@ -1,0 +1,84 @@
+{
+  "api": 1,
+  "id": "scout.market-kit",
+  "name": "Market Kit",
+  "version": "1.0.0",
+  "description": "Add an example wallet, choose market goods by name, connect an order bell and run a checkout test suite.",
+  "permissions": [
+    "studio.extend",
+    "panel"
+  ],
+  "commands": [
+    {
+      "id": "guide",
+      "title": "How to try Market Kit"
+    }
+  ],
+  "studio": {
+    "api": 1,
+    "adapters": [
+      {
+        "id": "credits",
+        "label": "Example market credits",
+        "resource": "scout_market_wallet",
+        "contract": 1
+      }
+    ],
+    "fields": [
+      {
+        "id": "goods",
+        "label": "Market goods",
+        "field": "item",
+        "choices": [
+          {
+            "label": "Bread",
+            "value": "bread"
+          },
+          {
+            "label": "Coffee",
+            "value": "coffee"
+          },
+          {
+            "label": "Lantern oil",
+            "value": "lantern_oil"
+          }
+        ]
+      },
+      {
+        "id": "materials",
+        "label": "Baking supplies",
+        "field": "ingredient",
+        "choices": [
+          {
+            "label": "Wheat flour",
+            "value": "flour"
+          },
+          {
+            "label": "Cornmeal",
+            "value": "cornmeal"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "bell",
+        "label": "Ring the market bell",
+        "event": "scout_market_wallet:bell"
+      }
+    ],
+    "cases": [
+      {
+        "id": "checkout",
+        "label": "Market checkout",
+        "tests": [
+          "low",
+          "exact",
+          "above",
+          "duplicate",
+          "retry"
+        ]
+      }
+    ]
+  }
+}

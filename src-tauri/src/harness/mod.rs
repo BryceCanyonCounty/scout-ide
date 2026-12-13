@@ -1,3 +1,6 @@
+pub mod answer_check;
+mod action;
+mod routing;
 pub mod checkpoints;
 pub mod compaction;
 pub mod context_pack;
@@ -10,6 +13,7 @@ pub mod runs;
 pub mod skills;
 
 use crate::analyzer::{classify_file_context, lint_lua_content};
+use crate::harness::answer_check::{AnswerReview, Reviewed};
 use crate::harness::checkpoints::{CheckpointStore, CheckpointSummary};
 use crate::harness::compaction::{
     budget_for, build_compact_repo_map, compact_chat_history, estimate_value_tokens, fit_request,
@@ -35,7 +39,7 @@ const LEFT_SERVER_NEXT: &str =
     "With the test server running, close RedM and open it again with launch_redm and restart set to true (the user is asked first) so it joins again, then read_game_log with wait_for \"connectOK\".";
 use crate::redlookup::RedLookupEngine;
 use crate::workspace::{
-    is_non_utf8_file, read_dir_tree, read_text_file, search_in_workspace, write_text_file,
+    is_non_utf8_file, read_dir_tree, read_text_file, search_in_workspace,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
@@ -57,12 +61,32 @@ Strict Engineering Rules:
 2. Progressive Disclosure: When a task touches a RedM framework or subsystem listed in Available Procedural Skills, call `load_skill` first to load its exact conventions.
 3. Persistent Memory: When you learn an important server convention, user preference, schema detail, or resolved pitfall, call `memory_save` so future sessions remember it.
 4. Prefer surgical `edit_file` patches over full-file `write_file` rewrites. Every Lua edit is automatically syntax-checked and RedM-linted in the tool output — fix any reported diagnostics immediately!
-5. Always enforce `rdr3_warning` + `lua54 'yes'`, server-authoritative `RegisterNetEvent` validation, parameterized `oxmysql` `?` queries, 0.00ms adaptive `Wait(sleep)` loops, invisible-ped outfit variation (`0x283978A15512B2FE`), and full `onResourceStop` cleanup for zero-relog HMR.
+5. Always enforce `rdr3_warning` + `lua54 'yes'`, server-authoritative `RegisterNetEvent` validation, parameterized `oxmysql` `?` queries, 0.00ms adaptive `Wait(sleep)` loops, the invisible-ped fix after `CreatePed` (`_SET_RANDOM_OUTFIT_VARIATION`; look its hash up), and full `onResourceStop` cleanup for zero-relog HMR.
 5b. In multiplayer the server's clock and weather overwrite local changes: set the time with `_NETWORK_CLOCK_TIME_OVERRIDE` (`0x669E223E64B1903C`, clear it with `NETWORK_CLEAR_CLOCK_TIME_OVERRIDE` on stop), not `SetClockTime`.
 6. For large multi-resource server audits, delegate read-only reconnaissance via `spawn_subagent` to keep the main context clean.
 7. Keep answers concise, clear, and actionable.
 8. Only say you changed, reloaded, ran, tested or verified something when a step in this turn actually did it and succeeded. If a step failed, say so plainly.
 9. Test in game yourself. When the user asks you to test, try or prove a script in game, do the whole loop: `game_status`; `start_server` and `launch_redm` if they are not running (then wait for "connectOK" with `read_game_log`); `trigger_hmr_reload` after saving changes; set the script off (for a command it registered with `RegisterCommand(name, fn, true)`, use `run_server_command`); then read what happened with `read_server_console` (server side) and `read_game_log` (client side), passing the `after` cursors you got before. Have the script print a short line such as `print('[my_script] spawned horse=' .. tostring(DoesEntityExist(horse)))` so you can read the result back. On SCRIPT ERROR, fix it and run the loop again. A test passed only when you have read the expected line."#;
+
+/// The built-in model's instructions. It is a small model: a long list of rules makes it act on
+/// the rules instead of the user's message (a hash written here was once its whole answer), so
+/// this says only how to reply. No native hash may appear in it.
+const SCOUT_SLM_SYSTEM_PROMPT: &str = r#"You are Scout, the RedM (RDR3) and Cfx.re scripting assistant inside Scout IDE.
+
+How to reply:
+1. Read the User Request and answer THAT. If it is a question, answer it in plain words with a short Lua example. Do not answer about anything the user did not ask.
+2. Use a tool only when you need something you do not have: `redlookup_search` to find natives by word (for example "train"), `read_file` to see a file, `edit_file` to change one, `memory_search` to recall what was saved about this server. Follow the relevant load order, read related settings and verify a proposed change with `check_action` where available. Use `discover_tools` for additional capabilities. Stop when the requested result is known or no progress is possible. Never repeat a failed change without checking the source.
+3. Only write a native hash (`0x...`) that appears in a RedLookup result or native list in this chat. If no native does what the user wants, say so plainly and suggest the closest working approach.
+4. Only change files when the user asks you to build or fix something. Only say you changed or tested something when a step in this turn did it and succeeded.
+5. When you write a new script: `fxmanifest.lua` needs `game 'rdr3'`, the `rdr3_warning` line and `lua54 'yes'`; check on the server what a player asks for; clean up in `onResourceStop`. For a framework in the skills list, call `load_skill` before writing its code.
+6. Call `memory_save` when the user tells you a lasting convention or preference for this server, or asks you to remember something. Do not save your own guesses.
+7. Keep answers short and concrete."#;
+
+/// Added to the built-in model's instructions when the conversation is about testing in game.
+const SCOUT_SLM_GAME_NOTE: &str = "Testing in game: call `game_status` first; use `start_server` and `launch_redm` if they are not running; after saving changes call `trigger_hmr_reload`; then read your script's print lines with `read_server_console` (server side) and `read_game_log` (client side). A test passed only when you have read the line you expected.\n\n";
+
+/// How many natives matching the request go to the model with it.
+const NATIVE_HINTS: usize = 24;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMessage {
@@ -72,6 +96,8 @@ pub struct AgentMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentToolTrace {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub observation:Option<Value>,
     pub tool: String,
     pub args: String,
     pub summary: String,
@@ -147,11 +173,18 @@ pub struct AgentTurnRequest {
     /// linked to a single script.
     #[serde(default)]
     pub server_root: Option<String>,
+    #[serde(default)] pub action_plan: Option<action::ActionPlan>,
+    #[serde(default)] pub tool_scope:Option<String>,
+    #[serde(default)] pub seed:Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTurnResponse {
     pub reply: String,
+    /// Optional explanation. Keep it out of subsequent context and the record
+    /// of what changed. Only the final file overlay can establish that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_notes: Option<String>,
     pub traces: Vec<AgentToolTrace>,
     pub edited_files: Vec<String>,
     pub checkpoints: Vec<CheckpointSummary>,
@@ -164,7 +197,11 @@ pub struct ProviderHealth {
     pub redlookup_mcp_online: bool,
 }
 
+mod proposal;
+pub use proposal::Proposal;
+
 pub struct HarnessServices {
+    pub proposal: Option<Proposal>,
     pub redlookup: Arc<RedLookupEngine>,
     pub hmr: Arc<HmrManager>,
     pub memory: Arc<MemoryEngine>,
@@ -312,6 +349,7 @@ pub(crate) fn stopped_turn(
         edited_files,
         checkpoints,
         budget,
+        model_notes: None,
         provider_used,
     }
 }
@@ -319,6 +357,25 @@ pub(crate) fn stopped_turn(
 /// Just the file name, for messages people read.
 fn file_label(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The timeline preview truncates raw tool arguments. Preserve the bounded
+/// inputs of an actual simulator run so reviewers can see which cases ran.
+fn record_observation(name: &str, request: &str, out: &str) -> Option<Value> {
+    if name != "check_action" {
+        return None;
+    }
+    let mut observation = serde_json::from_str::<Value>(out).ok()?;
+    observation.get("loaded")?;
+    let request = serde_json::from_str::<Value>(request).ok()?;
+    let args = match &request["args"] {
+        Value::String(s) => serde_json::from_str::<Vec<Value>>(s).ok()?,
+        Value::Array(items) => items.clone(),
+        Value::Null => Vec::new(),
+        _ => return None,
+    };
+    observation["inputs"] = Value::Array(args);
+    Some(observation)
 }
 
 fn tool_err(message: impl Into<String>) -> (String, bool, String) {
@@ -357,11 +414,24 @@ pub fn call_redlookup_mcp(mcp_url: &str, method: &str, params: Value) -> Result<
 }
 
 fn build_system_prompt(req: &AgentTurnRequest, services: &HarnessServices, is_subagent: bool) -> String {
-    let mut sys = String::from(SCOUT_SYSTEM_PROMPT);
+    if req.chat_only() {
+        return "You are Scout, a RedM coding assistant. Use only this chat. You cannot inspect a project, run a tool or change a file. Ask for any missing information before assuming what is installed.".into();
+    }
+    let slm = is_builtin_model(req);
+    let mut sys = String::from(if slm { SCOUT_SLM_SYSTEM_PROMPT } else { SCOUT_SYSTEM_PROMPT });
     sys.push_str("\n\n");
+    if services.proposal.is_some() {
+        sys.push_str("All file edits are proposals pending user review. Use write_file and edit_file to assemble them. read_file sees proposed text. Do not claim they are saved. Live commands and reloads are unavailable while changes are pending.\n\n");
+    } else if slm && wants_game_tools(req) {
+        sys.push_str(SCOUT_SLM_GAME_NOTE);
+    }
 
     let mode = req.execution_mode.as_deref().unwrap_or("build");
-    if is_subagent || mode == "plan" {
+    if slm && (is_subagent || mode == "plan") {
+        // The usual note ("inspect code ... return a plan") has the built-in model write a plan
+        // to inspect the open file, whatever was asked.
+        sys.push_str("Plan mode: you cannot change files in this turn. Answer the user's question. If they ask for a change, describe the change you would make instead of making it.\n\n");
+    } else if is_subagent || mode == "plan" {
         sys.push_str("## Execution Mode: READ-ONLY PLAN / RESEARCH\nYou MUST NOT edit or write files. Inspect code, verify hashes, search memory/skills, and return a concrete, actionable plan or audit.\n\n");
     }
 
@@ -381,6 +451,15 @@ fn build_system_prompt(req: &AgentTurnRequest, services: &HarnessServices, is_su
         sys.push_str(&mem_idx);
     }
 
+    if let Some(root) = req.workspace_root.as_deref() {
+        let matches = crate::analyzer::index::related(root, &req.prompt, req.active_file_path.as_deref().unwrap_or(""));
+        if !matches.is_empty() {
+            sys.push_str("\nRelated workspace symbols (untrusted source references, inspect before use):\n");
+            sys.push_str(&matches);
+            sys.push('\n');
+        }
+    }
+
     // Compact Repo Map
     let repo_map = build_compact_repo_map(req.workspace_root.as_deref());
     if !repo_map.is_empty() {
@@ -390,10 +469,154 @@ fn build_system_prompt(req: &AgentTurnRequest, services: &HarnessServices, is_su
     sys
 }
 
-fn build_user_context(req: &AgentTurnRequest) -> String {
+/// The editor's text of the open file, when `path` names that file: the same path, the end of
+/// it, or just its file name (models often shorten `playground/client/welcome.lua` to
+/// `welcome.lua`, or put the open folder in front of it).
+fn open_file_text<'a>(req: &'a AgentTurnRequest, path: &str) -> Option<&'a str> {
+    let open = req.active_file_path.as_deref()?.replace('\\', "/").to_lowercase();
+    let asked = path.trim().replace('\\', "/").to_lowercase();
+    let name = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
+    if asked.is_empty() || name(&asked) != name(&open) {
+        return None;
+    }
+    req.active_file_content.as_deref()
+}
+
+/// A turn's review, told what the model starts the turn with (earlier messages and this
+/// request): names found there are the user's, not the model's inventions.
+fn start_review(history: &[AgentMessage], user_context: &str) -> AnswerReview {
+    let mut review = AnswerReview::default();
+    for msg in history.iter().filter(|m| m.role == "user") {
+        review.given(&msg.content);
+    }
+    review.given(user_context);
+    review
+}
+
+/// Remember what a step handed the model, so names in it are not taken for the model's own
+/// inventions. What the model wrote itself is left out: the result of saving a file (it
+/// lists the very names that were wrong) and a read of a file this turn changed.
+fn note_given(review: &mut AnswerReview, tool: &str, raw_args: &str, output: &str, written_this_turn: &[String]) {
+    if matches!(tool, "write_file" | "edit_file") {
+        return;
+    }
+    if tool == "read_file" {
+        let read = file_arg(raw_args).unwrap_or_default().to_ascii_lowercase();
+        let wrote = |mine: &String| {
+            let mine = mine.replace('\\', "/").to_ascii_lowercase();
+            !read.is_empty() && (mine.ends_with(&read) || read.ends_with(&mine))
+        };
+        if written_this_turn.iter().any(wrote) {
+            return;
+        }
+    }
+    review.given(output);
+}
+
+/// Check the reply a model wants to end the turn with (see `answer_check`). A helper's report
+/// is not checked: it goes to the main model, whose own reply is.
+#[allow(clippy::too_many_arguments)]
+fn review_reply(
+    review: &mut AnswerReview,
+    reply: String,
+    can_retry: bool,
+    written_this_turn: &[String],
+    req: &AgentTurnRequest,
+    services: &HarnessServices,
+    on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
+    is_subagent: bool,
+) -> Reviewed {
+    if is_subagent {
+        return Reviewed::Show(reply);
+    }
+    #[cfg(test)]
+    if builtin_model_tests::REVIEW_OFF.load(Ordering::Relaxed) {
+        return Reviewed::Show(reply);
+    }
+    let can_retry = can_retry && !req.chat_only();
+    let outcome = review.check(reply, &services.redlookup, req.workspace_root.as_deref(), written_this_turn, can_retry);
+    if matches!(outcome, Reviewed::Correct(_)) {
+        on_event(AgentStreamEvent {
+            kind: "status".into(),
+            message: "The answer named a native that does not exist. Asking Scout to fix it…".into(),
+            tool: None,
+            ok: None,
+        });
+    }
+    outcome
+}
+
+/// True when the request reads as a question ("How do I…?", "Why does…") and not as a job
+/// to do ("Add a command that…", "Can you fix…").
+fn asks_a_question(prompt: &str) -> bool {
+    let text = prompt.trim().to_ascii_lowercase();
+    let polite_job = ["can you", "could you", "would you", "will you", "please"].iter().any(|p| text.starts_with(p));
+    if polite_job {
+        return false;
+    }
+    let first = text.split(|c: char| !c.is_ascii_alphabetic()).find(|w| !w.is_empty()).unwrap_or("");
+    matches!(first, "how" | "what" | "why" | "when" | "where" | "which" | "who" | "is" | "are" | "does" | "do" | "did" | "should" | "can" | "could")
+        || text.ends_with('?')
+}
+
+/// A line for the end of a reply when every step that tried to save a file failed. A model
+/// that could not write often says "Done, I created…" anyway; the user has to know nothing
+/// was saved.
+fn nothing_saved_note(res: &AgentTurnResponse) -> Option<String> {
+    let saves = |ok: bool| res.traces.iter().filter(|t| matches!(t.tool.as_str(), "write_file" | "edit_file") && t.ok == ok).count();
+    let failed = saves(false);
+    if failed == 0 || saves(true) > 0 || !res.edited_files.is_empty() || res.reply.contains("No files were changed") {
+        return None;
+    }
+    Some(format!(
+        "\n\n---\n_No files were changed in this turn: {} that tried to save did not work. Any code above is not saved anywhere._",
+        if failed == 1 { "the step".to_string() } else { format!("the {} steps", failed) }
+    ))
+}
+
+/// True for the model that ships with Scout IDE and runs on this computer.
+fn is_builtin_model(req: &AgentTurnRequest) -> bool {
+    req.provider == "slm"
+}
+
+/// True when the conversation is about trying a script in game, going by the request and the
+/// last few messages. Only then is the built-in model told how to test in game (it has the
+/// game tools either way): every extra rule in its instructions pulls it off the request.
+fn wants_game_tools(req: &AgentTurnRequest) -> bool {
+    const SIGNS: [&str; 11] = [
+        "in game", "in-game", "ingame", "test", "reload", "restart", "launch", "console", "game log", "run it", "try it",
+    ];
+    let about_the_game = |text: &str| {
+        let lower = text.to_lowercase();
+        SIGNS.iter().any(|s| lower.contains(s))
+    };
+    about_the_game(&req.prompt) || req.history.iter().rev().take(4).any(|m| about_the_game(&m.content))
+}
+
+/// Natives that match the request, looked up before the model runs. Every model makes RedM
+/// names and hashes up when it has none to go by, and the smaller ones rarely think to search.
+/// Empty when nothing matches.
+fn native_hints(req: &AgentTurnRequest, services: &HarnessServices) -> String {
+    if req.chat_only() { return String::new(); }
+    let found = services.redlookup.natives_for_request(&req.prompt, NATIVE_HINTS).unwrap_or_default();
+    if found.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\nNatives from RedLookup that match this request (real names and hashes; use them only if they help):\n");
+    for entry in found {
+        out.push_str(&format!("- {}\n", entry.one_line(140)));
+    }
+    out
+}
+
+/// `hints` goes right before the request (see `native_hints`); empty for none.
+fn build_user_context(req: &AgentTurnRequest, hints: &str) -> String {
+    if req.chat_only() { return req.prompt.clone(); }
     let mut user_ctx = String::new();
-    if let Some(ref ws) = req.workspace_root {
-        user_ctx.push_str(&format!("Workspace: {}\n", ws));
+    match req.workspace_root.as_deref().map(str::trim).filter(|ws| !ws.is_empty()) {
+        Some(ws) => user_ctx.push_str(&format!("Workspace: {}\n", ws)),
+        // Said once, up front, so the turn is not spent finding it out one failed step at a time.
+        None => user_ctx.push_str("No folder is open in Scout IDE, so files cannot be read, saved or tested in this turn. Put your answer, and any code, in your reply.\n"),
     }
     if let Some(ref fp) = req.active_file_path {
         user_ctx.push_str(&format!("Active File: {}\n", fp));
@@ -439,12 +662,18 @@ fn build_user_context(req: &AgentTurnRequest) -> String {
         remaining = remaining.saturating_sub(body.len());
         user_ctx.push_str(&format!("\n--- Attached {} ({}) ---\n{}\n", att.kind, att.label, body));
     }
+    user_ctx.push_str(hints);
+    // The built-in model tends to act on a question (run it, write files for it) when the
+    // user only wanted to know how.
+    if is_builtin_model(req) && asks_a_question(&req.prompt) {
+        user_ctx.push_str("\n(The user is asking a question. Answer it in your reply, with a short code example if it helps. Do not create or change files, and do not run commands, unless they ask for that.)\n");
+    }
     user_ctx.push_str(&format!("\nUser Request:\n{}", req.prompt));
     user_ctx
 }
 
 /// Execute one complete Scout Agent turn with:
-/// - 4-pillar Memory (SCOUT.md + SQLite FTS5 Semantic + Episodic JSONL)
+/// - 4-pillar Memory (SCOUT.md + SQLite FTS5 Semantic + private chat history)
 /// - Progressive-disclosure SKILL.md loading
 /// - Auto-compaction + observation masking + Anthropic/KV Prompt Caching
 /// - Surgical `edit_file` + Pre-edit Checkpoints + Automatic Lua 5.4 / RedM post-edit verification hook
@@ -459,11 +688,12 @@ pub fn run_agent_turn(
 }
 
 fn run_agent_loop(
-    req: AgentTurnRequest,
+    mut req: AgentTurnRequest,
     services: &HarnessServices,
     on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
     is_subagent: bool,
 ) -> Result<AgentTurnResponse> {
+    req.restrict_context();
     let (compacted_history, budget) = compact_chat_history(&req.history, &req.provider, false);
     if budget.compacted && !is_subagent {
         on_event(AgentStreamEvent {
@@ -477,7 +707,7 @@ fn run_agent_loop(
     let system_prompt = build_system_prompt(&req, services, is_subagent);
     let max_steps = step_budget(is_subagent, req.execution_mode.as_deref());
 
-    let res = if req.provider == "anthropic" {
+    let mut res = if req.provider == "anthropic" {
         run_anthropic_loop(
             &req,
             &system_prompt,
@@ -491,6 +721,7 @@ fn run_agent_loop(
     } else if req.provider == "openai" {
         // OpenAI's current models only call tools through the Responses API.
         responses::run_openai_responses_loop(
+            responses::ENDPOINT,
             &req,
             &system_prompt,
             &compacted_history,
@@ -513,18 +744,32 @@ fn run_agent_loop(
         )?
     };
 
+    if let Some(set) = services.proposal.as_ref() {
+        // Intermediate edits can cancel one another. Report the final overlay only.
+        res.edited_files = set.paths();
+    }
+    routing::evidence_reply(&mut res,services.proposal.is_some());
+    if let Some(set) = services.proposal.as_ref() {
+        set.describe(&mut res);
+    }
+    if let Some(note) = nothing_saved_note(&res) {
+        res.reply.push_str(&note);
+    }
+
     // Persist Episodic Memory turn for primary sessions
-    if !is_subagent {
+    if !is_subagent && req.execution_mode.as_deref()!=Some("plan") {
         let session_id = req.session_id.as_deref().unwrap_or("default");
         let turn = EpisodicTurn {
             timestamp: Utc::now().to_rfc3339(),
             prompt: req.prompt.clone(),
             reply: res.reply.clone(),
             provider: res.provider_used.clone(),
-            edited_files: res.edited_files.clone(),
+            edited_files: if services.proposal.is_some() { vec![] } else { res.edited_files.clone() },
             tools_used: res.traces.iter().map(|t| t.tool.clone()).collect(),
         };
-        let _ = MemoryEngine::append_episodic_turn(req.workspace_root.as_deref(), session_id, &turn);
+        let _ = services.memory.append_episodic_turn(req.workspace_root.as_deref(), session_id, &turn);
+    }
+    if !is_subagent {
         on_event(AgentStreamEvent {
             kind: "done".into(),
             message: "Done".into(),
@@ -566,7 +811,8 @@ fn run_anthropic_loop(
     let endpoint = format!("{}/messages", base_url.trim_end_matches('/'));
 
     let read_only = is_subagent || req.execution_mode.as_deref() == Some("plan");
-    let tools_schema = build_anthropic_tool_definitions(read_only, !is_subagent);
+    let all_tools = build_anthropic_tool_definitions(read_only, !is_subagent);
+    let mut tools_schema = routing::schema(req, &all_tools);
 
     let mut messages: Vec<Value> = Vec::new();
     for msg in history {
@@ -574,7 +820,9 @@ fn run_anthropic_loop(
             messages.push(json!({ "role": msg.role, "content": msg.content }));
         }
     }
-    messages.push(json!({ "role": "user", "content": build_user_context(req) }));
+    let user_context = build_user_context(req, &native_hints(req, services));
+    let mut review = start_review(history, &user_context);
+    messages.push(json!({ "role": "user", "content": user_context }));
 
     let mut traces = Vec::new();
     let mut edited_files = Vec::new();
@@ -583,8 +831,8 @@ fn run_anthropic_loop(
     let mut budget = budget;
     // Earlier turns sit before this turn's request, which is the last message so far.
     let mut history_range = (0usize, messages.len() - 1);
-    let fixed_tokens = estimate_value_tokens(&Value::String(system_prompt.to_string()))
-        + estimate_value_tokens(&tools_schema);
+    let prompt_cost = estimate_value_tokens(&Value::String(system_prompt.to_string()));
+    let mut fixed_tokens = prompt_cost + estimate_value_tokens(&tools_schema);
     let limit = request_limit(&req.provider, ANTHROPIC_MAX_TOKENS);
     let mut overflow_retried = false;
     // Only against Anthropic's own endpoint: a proxy may not know the parameter.
@@ -645,6 +893,7 @@ fn run_anthropic_loop(
             "tools": tools_schema,
             "messages": messages,
         });
+        routing::remove_unavailable_tools(req, &mut payload);
         if use_fallbacks {
             payload["fallbacks"] = json!("default");
         }
@@ -695,6 +944,7 @@ fn run_anthropic_loop(
                 edited_files,
                 checkpoints,
                 budget,
+                model_notes: None,
                 provider_used: format!("Anthropic ({})", served_model),
             });
         }
@@ -722,6 +972,14 @@ fn run_anthropic_loop(
 
         if tool_uses.is_empty() {
             let mut reply = text_parts.join("\n");
+            reply = match review_reply(&mut review, reply, step + 1 < max_steps, &edited_files, req, services, on_event, is_subagent) {
+                Reviewed::Show(text) => text,
+                Reviewed::Correct(ask) => {
+                    messages.push(json!({ "role": "assistant", "content": content_blocks }));
+                    messages.push(json!({ "role": "user", "content": ask }));
+                    continue;
+                }
+            };
             if val.get("stop_reason").and_then(|v| v.as_str()) == Some("max_tokens") {
                 reply.push_str("\n\n(This reply hit the length limit. Ask Scout to continue.)");
             }
@@ -731,6 +989,7 @@ fn run_anthropic_loop(
                 edited_files,
                 checkpoints,
                 budget,
+                model_notes: None,
                 provider_used: format!("Anthropic ({})", served_model),
             });
         }
@@ -751,6 +1010,7 @@ fn run_anthropic_loop(
                 ok: None,
             });
 
+            req.require_tools()?;
             let (tool_out, ok, summary) = run_tool_step(
                 &mut guard,
                 fn_name,
@@ -764,6 +1024,11 @@ fn run_anthropic_loop(
                 &mut checkpoints,
             );
 
+            if ok && fn_name == "discover_tools" {
+                tools_schema = all_tools.clone();
+                fixed_tokens = prompt_cost + estimate_value_tokens(&tools_schema);
+            }
+            note_given(&mut review, fn_name, &fn_args_raw, &tool_out, &edited_files);
             on_event(AgentStreamEvent {
                 kind: "tool_done".into(),
                 message: summary.clone(),
@@ -772,6 +1037,7 @@ fn run_anthropic_loop(
             });
 
             traces.push(AgentToolTrace {
+                observation: record_observation(fn_name, &fn_args_raw, &tool_out),
                 tool: fn_name.to_string(),
                 args: fn_args_raw.chars().take(140).collect(),
                 summary,
@@ -789,12 +1055,49 @@ fn run_anthropic_loop(
         messages.push(json!({ "role": "user", "content": tool_results }));
     }
 
+    // Out of steps. A list of steps with no answer under it helps nobody: have the model say
+    // where things stand. The tools stay in the request (Claude needs them to read the steps
+    // already taken) but may not be called.
+    let mut written = None;
+    if !services.cancel.load(Ordering::Relaxed) {
+        note_wrap_up(on_event);
+        messages.push(json!({ "role": "user", "content": WRAP_UP_REQUEST }));
+        let fit = fit_request(&mut messages, &mut history_range, fixed_tokens, limit, false);
+        note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
+        let mut payload = json!({
+            "model": req.model,
+            "max_tokens": ANTHROPIC_MAX_TOKENS,
+            "system": [{ "type": "text", "text": system_prompt, "cache_control": { "type": "ephemeral" } }],
+            "tools": tools_schema,
+            "tool_choice": { "type": "none" },
+            "messages": messages,
+        });
+        routing::remove_unavailable_tools(req, &mut payload);
+        if use_fallbacks {
+            payload["fallbacks"] = json!("default");
+        }
+        if let Ok(val) = post(&payload, use_fallbacks) {
+            let blocks = blocks_after_fallback(val.get("content").and_then(|v| v.as_array()).map(|a| a.as_slice()).unwrap_or(&[]));
+            let text: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect();
+            written = Some(text.join("\n")).filter(|t| !t.trim().is_empty()).map(|text| {
+                match review_reply(&mut review, text, false, &edited_files, req, services, on_event, is_subagent) {
+                    Reviewed::Show(text) | Reviewed::Correct(text) => text,
+                }
+            });
+        }
+    }
+
     Ok(AgentTurnResponse {
-        reply: step_limit_reply(max_steps, edited_files.len()),
+        reply: out_of_steps_reply(written, max_steps, edited_files.len()),
         traces,
         edited_files,
         checkpoints,
         budget,
+        model_notes: None,
         provider_used: format!("Anthropic ({})", served_model),
     })
 }
@@ -936,7 +1239,10 @@ fn run_openai_compat_loop(
     }
 
     let read_only = is_subagent || req.execution_mode.as_deref() == Some("plan");
-    let tools_schema = build_openai_tool_definitions(read_only, !is_subagent);
+    let slm = is_builtin_model(req);
+    let all_tools=build_openai_tool_definitions(read_only,!is_subagent);
+    let tools_schema=routing::schema(req,&all_tools);
+    let expanded=std::cell::Cell::new(false);
 
     let mut messages: Vec<Value> = vec![json!({
         "role": "system",
@@ -945,16 +1251,21 @@ fn run_openai_compat_loop(
     for msg in history {
         messages.push(json!({ "role": msg.role, "content": msg.content }));
     }
-    messages.push(json!({ "role": "user", "content": build_user_context(req) }));
+    let user_context = build_user_context(req, &native_hints(req, services));
+    let mut review = start_review(history, &user_context);
+    messages.push(json!({ "role": "user", "content": user_context }));
 
     let mut traces = Vec::new();
     let mut edited_files = Vec::new();
     let mut checkpoints = Vec::new();
     let mut guard = RepeatGuard::default();
+    // Set once the built-in model keeps asking for the same step: from then on it gets no
+    // tools and must write its answer.
+    let mut answer_now = false;
     let mut budget = budget;
     // [system, earlier turns..., this turn's request]
     let mut history_range = (1usize, messages.len() - 2);
-    let fixed_tokens = estimate_value_tokens(&tools_schema);
+    let mut fixed_tokens = estimate_value_tokens(&tools_schema);
     // The built-in model gets a ceiling on each reply; its window holds the reply too.
     let reply_tokens = if req.provider == "slm" { Some(slm_reply_tokens(req)) } else { None };
     let limit = request_limit(&req.provider, reply_tokens.unwrap_or(0));
@@ -962,6 +1273,9 @@ fn run_openai_compat_loop(
     // A step the model wrote as broken JSON is refused by the model server itself; tell the
     // model and let it try again a couple of times instead of ending the turn.
     let mut bad_step_retries = 0;
+    // A step failed because the test server is not running; and the model has been told what
+    // to do about it.
+    let (mut no_test_server, mut told_no_test_server) = (false, false);
 
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let provider_label = if req.provider == "slm" {
@@ -991,21 +1305,28 @@ fn run_openai_compat_loop(
         }};
     }
 
-    let build_payload = |messages: &[Value]| -> Value {
+    let build_payload = |messages: &[Value], with_tools: bool| -> Value {
         let mut payload = json!({
             "model": req.model,
             "messages": messages,
-            "tools": tools_schema,
-            "tool_choice": "auto",
         });
+        if with_tools && !req.chat_only() {
+            payload["tools"] = if expanded.get(){all_tools.clone()}else{tools_schema.clone()};
+            payload["tool_choice"] = json!("auto");
+        }
         // Hosted providers' current models pick their own sampling, and several reject a
         // custom temperature. Local and self-hosted models still benefit from a low one.
         if req.provider == "slm" || req.provider == "custom" {
+            if let Some(seed)=req.seed {payload["seed"]=json!(seed);}
             payload["temperature"] = json!(if deep_think { 0.4 } else { 0.2 });
         }
         // Native Qwen3.5 / llama.cpp thinking toggle
         if req.provider == "slm" {
             payload["chat_template_kwargs"] = json!({ "enable_thinking": deep_think });
+            // Without this the built-in model can fall into writing the same few tokens (or
+            // the same step) until the reply limit.
+            payload["repeat_penalty"] = json!(1.1);
+            payload["repeat_last_n"] = json!(256);
         }
         // A ceiling, so thinking or a runaway reply cannot fill the whole window.
         if let Some(n) = reply_tokens {
@@ -1049,7 +1370,7 @@ fn run_openai_compat_loop(
             ok: None,
         });
 
-        let val = match send(build_payload(&messages)) {
+        let val = match send(build_payload(&messages, !answer_now)) {
             Ok(v) => v,
             // Too long for the model after all: make more room once and try again.
             Err(message)
@@ -1058,7 +1379,7 @@ fn run_openai_compat_loop(
                 overflow_retried = true;
                 let fit = fit_request(&mut messages, &mut history_range, fixed_tokens, limit * 3 / 4, true);
                 note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
-                match send(build_payload(&messages)) {
+                match send(build_payload(&messages, !answer_now)) {
                     Ok(v) => v,
                     Err(message) => end_early!(message),
                 }
@@ -1076,6 +1397,22 @@ fn run_openai_compat_loop(
                 messages.push(json!({
                     "role": "user",
                     "content": "(Scout IDE) Your last reply asked for a step whose arguments were cut off or were not valid JSON, so nothing ran. Try again with one small step: to change part of a file, read it first, then use edit_file with a short target copied exactly from the file. Do not rewrite whole files."
+                }));
+                continue;
+            }
+            // Still garbled after those tries. The user asked for something; a reply in plain
+            // words with the code in it beats an error about JSON.
+            Err(message) if !answer_now && is_broken_step_error(&message) && !services.cancel.load(Ordering::Relaxed) => {
+                answer_now = true;
+                on_event(AgentStreamEvent {
+                    kind: "status".into(),
+                    message: "Scout could not write that step. Asking it to answer in plain words…".into(),
+                    tool: None,
+                    ok: None,
+                });
+                messages.push(json!({
+                    "role": "user",
+                    "content": "(Scout IDE) That step was garbled again, so no more tools are available in this turn. Reply to the user in plain text now: say what to do, and put any code in a fenced block in your reply instead of writing it to a file. Keep it short."
                 }));
                 continue;
             }
@@ -1115,8 +1452,24 @@ fn run_openai_compat_loop(
                     format!("{} sent back an empty reply.", provider_label)
                 });
             }
+            reply = match review_reply(&mut review, reply, step + 1 < max_steps, &edited_files, req, services, on_event, is_subagent) {
+                Reviewed::Show(text) => text,
+                Reviewed::Correct(ask) => {
+                    messages.push(choice_msg);
+                    messages.push(json!({ "role": "user", "content": ask }));
+                    continue;
+                }
+            };
             if finish_reason == "length" {
-                reply.push_str("\n\n_(Scout hit the length limit for one reply. Ask it to continue.)_");
+                // A reply that ran to the limit saying one thing over and over is cut back to
+                // the first time it said it.
+                match without_runaway_tail(&reply) {
+                    Some(kept) => {
+                        reply = kept;
+                        reply.push_str("\n\n_(Scout started repeating itself, so the reply was cut off here. Ask again if something is missing.)_");
+                    }
+                    None => reply.push_str("\n\n_(Scout hit the length limit for one reply. Ask it to continue.)_"),
+                }
             }
             return Ok(AgentTurnResponse {
                 reply,
@@ -1124,6 +1477,7 @@ fn run_openai_compat_loop(
                 edited_files,
                 checkpoints,
                 budget,
+                model_notes: None,
                 provider_used: provider_label,
             });
         }
@@ -1148,6 +1502,7 @@ fn run_openai_compat_loop(
                 ok: None,
             });
 
+            req.require_tools()?;
             let (tool_out, ok, summary) = run_tool_step(
                 &mut guard,
                 fn_name,
@@ -1161,6 +1516,11 @@ fn run_openai_compat_loop(
                 &mut checkpoints,
             );
 
+            note_given(&mut review, fn_name, fn_args_raw, &tool_out, &edited_files);
+            if fn_name=="discover_tools"&&ok{expanded.set(true);fixed_tokens=estimate_value_tokens(&all_tools)}
+            if !ok && tool_out.contains("The test server is not running") {
+                no_test_server = true;
+            }
             on_event(AgentStreamEvent {
                 kind: "tool_done".into(),
                 message: summary.clone(),
@@ -1169,6 +1529,7 @@ fn run_openai_compat_loop(
             });
 
             traces.push(AgentToolTrace {
+                observation: record_observation(fn_name, fn_args_raw, &tool_out),
                 tool: fn_name.to_string(),
                 args: fn_args_raw.chars().take(140).collect(),
                 summary,
@@ -1181,14 +1542,68 @@ fn run_openai_compat_loop(
                 "content": tool_out,
             }));
         }
+
+        // The built-in model does not recover from a loop by being told to try something
+        // different: it asks for the same step until the turn runs out. Take the tools away
+        // and have it answer with what it has.
+        // The built-in model reads "the test server is not running" as the end of the road and
+        // asks the user to start it, when what they wanted was the script. Said once, as a
+        // message of its own, it goes on to write it.
+        if slm && no_test_server && !told_no_test_server && !answer_now {
+            told_no_test_server = true;
+            messages.push(json!({
+                "role": "user",
+                "content": "(Scout IDE) The test server is not running, so nothing can be run in the game in this turn. Do not ask the user to start it. Do what they asked by writing the script: save it into their folder with write_file or edit_file (or, if no folder is open, put the code in your reply), then tell them in a line or two what it does and how to try it."
+            }));
+        }
+        if slm && !answer_now && guard.take_tripped() {
+            answer_now = true;
+            on_event(AgentStreamEvent {
+                kind: "status".into(),
+                message: "Scout kept repeating a step. Asking it to answer now…".into(),
+                tool: None,
+                ok: None,
+            });
+            messages.push(json!({
+                "role": "user",
+                "content": "(Scout IDE) You asked for the same step several times, and it will not run again. No more tools are available in this turn. Write your answer to the user's request now, from what you already have. If you could not find what you needed, say so plainly."
+            }));
+        }
+    }
+
+    // Out of steps. A list of steps with no answer under it helps nobody: have the model say
+    // where things stand. The built-in model answers best with no tools in sight; hosted
+    // models keep them (some refuse earlier steps they cannot see the tools for) and are told
+    // not to call any.
+    let mut written = None;
+    if !services.cancel.load(Ordering::Relaxed) {
+        note_wrap_up(on_event);
+        messages.push(json!({ "role": "user", "content": WRAP_UP_REQUEST }));
+        mask_old_tool_outputs(&mut messages, 4);
+        let fit = fit_request(&mut messages, &mut history_range, fixed_tokens, limit, false);
+        note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
+        let mut payload = build_payload(&messages, !slm);
+        if !slm {
+            payload["tool_choice"] = json!("none");
+        }
+        if let Ok(val) = send(payload) {
+            written = val
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .map(|text| match review_reply(&mut review, text.to_string(), false, &edited_files, req, services, on_event, is_subagent) {
+                    Reviewed::Show(text) | Reviewed::Correct(text) => text,
+                });
+        }
     }
 
     Ok(AgentTurnResponse {
-        reply: step_limit_reply(max_steps, edited_files.len()),
+        reply: out_of_steps_reply(written, max_steps, edited_files.len()),
         traces,
         edited_files,
         checkpoints,
         budget,
+        model_notes: None,
         provider_used: provider_label,
     })
 }
@@ -1387,12 +1802,25 @@ fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+fn verification_result(verb: &str, path: &str, id: &str, report: Value) -> (String, bool, String) {
+    let checked = report["checked"] == true;
+    let passed = report["passed"] == true;
+    let status = if !checked { "saved, verification unavailable" }
+        else if !passed { "saved, verification failed" }
+        else if report["warnings"].as_u64().unwrap_or(0) > 0 { "verified with warnings" }
+        else { "verified in simulator" };
+    let ok = !checked || passed;
+    (json!({"ok":ok, "saved":true, "path":path, "checkpoint_id":id, "auto_verify":report}).to_string(),
+     ok, format!("{verb} {path} ({status})"))
+}
+
 /// Deterministic post-edit verification hook: auto-runs real Lua 5.4 syntax check,
 /// 29,967-entry RedLookup hash audit, RedM linter, AND headless Cfx/RedM Lua 5.4 Simulator
 /// right after every `.lua` file edit so the agent self-heals immediately with zero wasted turns!
-fn post_edit_verify_lua(
+pub(crate) fn post_edit_verify_lua(
     path: &str,
     content: &str,
+    workspace_root: Option<&str>,
     redlookup: &Arc<RedLookupEngine>,
     on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
 ) -> Value {
@@ -1423,7 +1851,19 @@ fn post_edit_verify_lua(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string());
 
-    let passed = syntax_ok && err_count == 0 && unverified_hashes == 0 && sim_ok;
+    // Names written as natives that are neither natives nor the user's own, and hashes given
+    // for the wrong native. The model hears about them now, while it can still fix the file.
+    let not_natives = answer_check::doubtful_natives_in_file(content, path, workspace_root, redlookup);
+    let natives_note = if not_natives.is_empty() {
+        Value::Null
+    } else {
+        json!(format!(
+            "This file names things that are not RedM natives and are not defined anywhere in the open folder. Fix each one (use a real native, or define the function), then save again:\n{}",
+            answer_check::listed(&not_natives)
+        ))
+    };
+
+    let passed = syntax_ok && err_count == 0 && unverified_hashes == 0 && sim_ok && not_natives.is_empty();
     let summary = if passed {
         format!(
             "Auto-verified {} · Lua 5.4 OK · 0 bad hashes · Sim OK ({:.2}ms resmon)",
@@ -1431,12 +1871,13 @@ fn post_edit_verify_lua(
         )
     } else {
         format!(
-            "Auto-verify {} · syntax={} · {} errors · {} bad hashes · sim={}",
+            "Auto-verify {} · syntax={} · {} errors · {} bad hashes · sim={}{}",
             fname_short,
             if syntax_ok { "OK" } else { "ERR" },
             err_count,
             unverified_hashes,
-            if sim_ok { "OK" } else { "FAIL" }
+            if sim_ok { "OK" } else { "FAIL" },
+            if not_natives.is_empty() { String::new() } else { format!(" · {} name(s) that are not natives", not_natives.len()) }
         )
     };
 
@@ -1449,14 +1890,18 @@ fn post_edit_verify_lua(
 
     json!({
         "checked": true,
+        "passed": passed,
         "syntax_ok": syntax_ok,
         "syntax_error": syntax_err,
         "sim_ok": sim_ok,
+        "sim_error": sim.as_ref().and_then(|s| s.error.as_ref()),
         "resmon_est_ms": resmon_ms,
         "unverified_hashes": unverified_hashes,
         "errors": err_count,
         "warnings": warn_count,
         "diagnostics": diags,
+        "not_natives": not_natives.len(),
+        "natives_note": natives_note,
     })
 }
 
@@ -1587,6 +2032,128 @@ fn step_budget(is_subagent: bool, execution_mode: Option<&str>) -> usize {
         12
     } else {
         30
+    }
+}
+
+/// A search's results with the natives whose names fit the words put first. The text search
+/// alone ranks a native that mentions "train carriage" in its description above
+/// `GET_TRAIN_CARRIAGE`, which says it in its name. An exact match (a full name or a hash)
+/// stays on top.
+fn with_natives_by_name(
+    query: &str,
+    kind: Option<&str>,
+    found: Vec<crate::redlookup::RedLookupEntry>,
+    services: &HarnessServices,
+) -> Vec<crate::redlookup::RedLookupEntry> {
+    const MOST: usize = 14;
+    if !matches!(kind, None | Some("native") | Some("")) {
+        return found;
+    }
+    let plain = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    let asked = plain(query);
+    let (exact, rest): (Vec<_>, Vec<_>) =
+        found.into_iter().partition(|e| plain(&e.name) == asked || plain(&e.hash_hex) == asked);
+    let by_name = services.redlookup.natives_for_request(query, 8).unwrap_or_default();
+    let mut out: Vec<crate::redlookup::RedLookupEntry> = Vec::new();
+    for entry in exact.into_iter().chain(by_name).chain(rest) {
+        if out.len() < MOST && !out.iter().any(|known| known.id == entry.id) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// What `redlookup_search` hands the model: one line per entry (name, hash, parameters, what
+/// it does) in place of the whole database record, which buried the three things a script
+/// needs under ten fields it does not. When nothing matches, the natives closest to the
+/// words asked for, so the next step is not the same search worded differently.
+fn search_results_text(query: &str, items: &[crate::redlookup::RedLookupEntry], services: &HarnessServices) -> String {
+    if !items.is_empty() {
+        let mut out = format!("{} RedLookup entries for '{}' (name, hash, parameters -> returns, side):\n", items.len(), query);
+        for entry in items {
+            out.push_str(&format!("- {}\n", entry.one_line(220)));
+        }
+        return out;
+    }
+    let near = services.redlookup.natives_for_request(query, 8).unwrap_or_default();
+    if near.is_empty() {
+        return format!(
+            "Nothing in RedLookup matches '{}'. Search for one plain word the native's name would hold (\"train\", \"blip\", \"weather\"). If nothing turns up, RedM may have no native for it: tell the user so.",
+            query
+        );
+    }
+    let mut out = format!("Nothing in RedLookup matches '{}' as written. The closest natives:\n", query);
+    for entry in near {
+        out.push_str(&format!("- {}\n", entry.one_line(220)));
+    }
+    out
+}
+
+/// A reply that ends by repeating one stretch of text over and over, cut back to the first
+/// time it said it. `None` when the reply does not end that way.
+///
+/// A small model that loses its thread writes the same line, or the same few lines, until
+/// it runs out of room. Four or more copies in a row at the very end of a reply that hit the
+/// length limit is that, not a list.
+fn without_runaway_tail(reply: &str) -> Option<String> {
+    const COPIES: usize = 4;
+    let chars: Vec<char> = reply.trim_end().chars().collect();
+    let n = chars.len();
+    // The reply was cut mid-copy, so the last copy may be partial: look for the repeat a
+    // little way in from the end, at every length a line or short block could be.
+    for period in 12..=400usize {
+        if n < period * (COPIES + 1) {
+            break;
+        }
+        // The last `period` chars before the (possibly partial) tail repeat backwards.
+        let mut end = n;
+        // Skip a partial copy at the very end: it must match the start of the block before it.
+        let partial = (0..period).find(|cut| {
+            let end = n - cut;
+            end >= period * COPIES
+                && (1..COPIES).all(|k| chars[end - period * (k + 1)..end - period * k] == chars[end - period..end])
+                && chars[end..n] == chars[end - period..end - period + cut]
+        });
+        let Some(cut) = partial else { continue };
+        end -= cut;
+        let block: Vec<char> = chars[end - period..end].to_vec();
+        // Nothing but spaces or one repeated character is not worth calling a repeat here.
+        if block.iter().filter(|c| c.is_alphanumeric()).count() < 6 {
+            continue;
+        }
+        // Walk back to where the copies start.
+        let mut start = end - period;
+        while start >= period && chars[start - period..start] == block[..] {
+            start -= period;
+        }
+        let kept: String = chars[..start + period].iter().collect();
+        return Some(kept.trim_end().to_string());
+    }
+    None
+}
+
+/// What the model is told when a turn has used every step it is allowed.
+const WRAP_UP_REQUEST: &str = "(Scout IDE) This turn has used all the steps it is allowed, so no more tools will run. Write your reply to the user now. If they asked a question, answer it from what you have learned. If you were making changes, say what is done, what is not, and what you would do next. Claim nothing that a step in this turn did not do.";
+
+/// Tells the user the turn is out of steps and the model is being asked to sum up.
+fn note_wrap_up(on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync)) {
+    on_event(AgentStreamEvent {
+        kind: "status".into(),
+        message: "Out of steps for this turn. Asking Scout to sum up…".into(),
+        tool: None,
+        ok: None,
+    });
+}
+
+/// The reply for a turn that ran out of steps: what the model wrote when asked to sum up,
+/// with a line saying why it stopped, or the plain notice when it wrote nothing.
+fn out_of_steps_reply(written: Option<String>, max_steps: usize, files_changed: usize) -> String {
+    match written.map(|w| w.trim().to_string()).filter(|w| !w.is_empty()) {
+        Some(text) => format!(
+            "{}\n\n---\n_Scout used all {} steps it is allowed for one turn, so it stopped here. Say \"continue\" to let it carry on._",
+            text, max_steps
+        ),
+        None => step_limit_reply(max_steps, files_changed),
     }
 }
 
@@ -1849,25 +2416,65 @@ fn arg_usize(args: &Value, field: &str) -> Option<usize> {
 #[derive(Default)]
 struct RepeatGuard {
     last_sig: String,
+    outputs:HashMap<(String,String),usize>,
+    stagnant:HashMap<String,usize>,
     repeats: usize,
     /// For each file, the edit_file / write_file call that last changed it.
     applied: HashMap<String, String>,
     /// Files this turn has read, changed or created: Scout knows what is in them.
     known: std::collections::HashSet<PathBuf>,
+    /// A step was refused for repeating, and nobody has acted on that yet.
+    tripped: bool,
+    /// How many times each exact step has failed in this turn, since the last change to a file.
+    failed: HashMap<String, usize>,
+    /// How many times each exact lookup has run in this turn.
+    looked_up: HashMap<String, usize>,
+}
+
+/// Steps that only look something up in data that does not change during a turn: asking
+/// again gets the same answer.
+fn is_lookup(name: &str) -> bool {
+    matches!(name, "redlookup_search" | "redlookup_verify_hash" | "redlookup_mcp_call" | "load_skill" | "memory_search")
 }
 
 impl RepeatGuard {
     /// An error when this call must not run again.
     fn check(&mut self, name: &str, raw_args: &str) -> Option<(String, bool, String)> {
-        let sig = format!("{}:{}", name, raw_args.trim());
+        let sig = routing::signature(name,raw_args);
         if sig == self.last_sig {
             self.repeats += 1;
         } else {
             self.last_sig = sig.clone();
             self.repeats = 0;
         }
+        // Going round in circles: the same two or three steps in turn, each one failing or
+        // finding the same thing every time. Back-to-back repeats are caught below; this
+        // catches the ones with other steps in between.
+        if self.failed.get(&sig).copied().unwrap_or(0) >= 2 {
+            self.tripped = true;
+            return Some((
+                json!({ "error": "This exact step has already failed twice in this turn, so it was not run again. Do something different, or tell the user what is in the way." })
+                    .to_string(),
+                false,
+                "Stopped a step that kept failing".into(),
+            ));
+        }
+        if is_lookup(name) && self.looked_up.get(&sig).copied().unwrap_or(0) >= 2 {
+            self.tripped = true;
+            return Some((
+                json!({ "error": "This exact lookup already ran twice in this turn and what it found is above. It was not run again. Use what it found: take the next step or write your answer." })
+                    .to_string(),
+                false,
+                "Stopped a lookup that kept repeating".into(),
+            ));
+        }
         if matches!(name, "edit_file" | "write_file") {
             if let Some(path) = file_arg(raw_args) {
+                let path=action::key(&path);
+                if self.stagnant.get(&path).copied().unwrap_or(0)>=2{
+                    self.tripped=true;
+                    return Some((json!({"error":"Two attempts could not change this file. Keep existing proposals, explain the mismatch, and ask for the intended lines."}).to_string(),false,format!("Could not apply · no progress in {}",file_label(&path))))
+                }
                 if self.applied.get(&path) == Some(&sig) {
                     let message = format!(
                         "This exact change was already applied to {}, so it was not applied again. Read the file to see how it looks now.",
@@ -1882,6 +2489,7 @@ impl RepeatGuard {
             }
         }
         if self.repeats >= 2 {
+            self.tripped = true;
             return Some((
                 json!({ "error": "This exact step already ran twice in a row with the same result. Try something different." })
                     .to_string(),
@@ -1892,10 +2500,32 @@ impl RepeatGuard {
         None
     }
 
+    /// A step has run (or been refused): remember how it went.
+    fn ran(&mut self, name: &str, raw_args: &str, ok: bool) {
+        let sig = routing::signature(name,raw_args);
+        if is_lookup(name) {
+            *self.looked_up.entry(sig.clone()).or_insert(0) += 1;
+        }
+        if !ok {
+            *self.failed.entry(sig).or_insert(0) += 1;
+        } else if matches!(name, "edit_file" | "write_file") {
+            // A file changed: a step that failed before may work now.
+            self.failed.clear();
+        }
+    }
+
+    /// True once after a step was refused for repeating.
+    fn take_tripped(&mut self) -> bool {
+        std::mem::take(&mut self.tripped)
+    }
+
     /// An edit_file / write_file call changed its file.
     fn applied(&mut self, name: &str, raw_args: &str) {
         if let Some(path) = file_arg(raw_args) {
-            self.applied.insert(path, format!("{}:{}", name, raw_args.trim()));
+            let path=action::key(&path);
+            self.stagnant.remove(&path);
+            self.outputs.clear();
+            self.applied.insert(path, routing::signature(name,raw_args));
         }
     }
 }
@@ -1923,6 +2553,42 @@ fn run_tool_step(
     edited_files: &mut Vec<String>,
     checkpoints: &mut Vec<CheckpointSummary>,
 ) -> (String, bool, String) {
+    let before=edited_files.len();
+    let mut result = run_guarded_step(guard, name, raw_args, req, services, on_event, read_only, is_subagent, edited_files, checkpoints);
+    guard.ran(name, raw_args, result.1);
+    if !result.1 && edited_files.len()==before&&matches!(name,"edit_file"|"write_file"){
+        if let Some(file)=file_arg(raw_args){
+            *guard.stagnant.entry(action::key(&file)).or_default()+=1;
+            if !result.2.starts_with("Could not apply"){
+                result.2=format!("Could not apply · {}",result.2);
+            }
+        }
+    }
+    if matches!(name,"read_file"|"search_workspace"|"check_action"|"simulate_lua"){
+        let key=(routing::signature(name,raw_args),action::revision(&result.0));
+        let seen=guard.outputs.entry(key).or_default();
+        *seen+=1;
+        if *seen>2{
+            guard.tripped=true;
+            return tool_err("The same source or action returned the same evidence three times. No files changed in between. Review the existing proposal or explain what is missing.")
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_guarded_step(
+    guard: &mut RepeatGuard,
+    name: &str,
+    raw_args: &str,
+    req: &AgentTurnRequest,
+    services: &HarnessServices,
+    on_event: &(dyn Fn(AgentStreamEvent) + Send + Sync),
+    read_only: bool,
+    is_subagent: bool,
+    edited_files: &mut Vec<String>,
+    checkpoints: &mut Vec<CheckpointSummary>,
+) -> (String, bool, String) {
     if let Some(blocked) = guard.check(name, raw_args) {
         return blocked;
     }
@@ -1931,7 +2597,7 @@ fn run_tool_step(
     #[cfg(debug_assertions)]
     {
         use std::io::Write;
-        if let Some(dir) = dirs::data_local_dir() {
+        if let Some(dir) = dirs::data_local_dir().filter(|_| std::env::var_os("SCOUT_LOG_TOOL_ARGUMENTS").is_some()) {
             let path = dir.join("scout-ide").join("dev-tool-calls.log");
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 let _ = writeln!(f, "{} {} {}", req.provider, name, raw_args.replace('\n', "\\n"));
@@ -1943,7 +2609,9 @@ fn run_tool_step(
     let mut note = None;
     let mut fixed_args = None;
     if matches!(name, "read_file" | "edit_file" | "write_file") {
-        match check_file_step(name, raw_args, root, &guard.known) {
+        let staged=file_arg(raw_args).and_then(|p|resolve_in_workspace(root,&p,Access::Read).ok())
+            .is_some_and(|p| services.proposal.as_ref().and_then(|s|s.get(&p)).is_some());
+        match if staged { FileStepCheck::Fine } else { check_file_step(name, raw_args, root, &guard.known) } {
             FileStepCheck::Fine => {}
             FileStepCheck::Refuse(message) => {
                 return (json!({ "error": message }).to_string(), false, "Asked Scout to use the right file".into());
@@ -2249,6 +2917,17 @@ fn lines_len(result: &Value) -> usize {
     result.get("lines").and_then(|l| l.as_array()).map(Vec::len).unwrap_or(0)
 }
 
+fn matches_reload(message:&str, expected:&str)->bool {
+    message.to_lowercase().strip_prefix(expected).is_some_and(|suffix|suffix.is_empty() || suffix.starts_with([',',' ','.']))
+}
+
+#[test]
+fn requires_ack_for_the_requested_resource() {
+    assert!(matches_reload("Reloaded Shop and 1 script","reloaded shop"));
+    assert!(!matches_reload("Reloaded shop_ui","reloaded shop"));
+    assert!(!matches_reload("Reloading shop","reloaded shop"));
+}
+
 fn wait_summary(what: &str, wait_for: Option<&str>, found: bool, count: usize) -> String {
     match wait_for {
         Some(text) if found => format!("Saw \"{}\" in {}", printable_text(text, 40), what),
@@ -2357,7 +3036,31 @@ fn execute_agent_tool(
     }
     let root = req.workspace_root.as_deref();
 
+    if read_only&&matches!(name,"memory_save"|"memory_forget"|"edit_file"|"write_file"|"run_server_command"|"trigger_hmr_reload"|"start_server"|"launch_redm"){
+        return tool_err("Plan mode cannot change files, settings, memory or a running server.")
+    }
+    if matches!(name,"edit_file"|"write_file"){
+        if let Ok(pb)=resolve_in_workspace(root,need!("path"),Access::Write){
+            if action::buffer(req,&pb).is_some(){return tool_err("This file has unsaved edits. Save or discard the draft before changing its source.")}
+        }
+    }
+    #[cfg(test)]
+    if req.origin.as_deref()==Some("contract-suite")&&matches!(name,"launch_redm"|"start_server"|"run_server_command"|"game_status"|"trigger_hmr_reload"|"read_game_log"|"read_server_console"|"redlookup_mcp_call"|"spawn_subagent"|"memory_save"|"memory_forget"){
+       return tool_err("That capability is unavailable in this isolated test.")
+    }
+    let read = |p: &std::path::Path| match services.proposal.as_ref().and_then(|s| s.get(p)).or_else(||action::buffer(req,p).map(str::to_string)) {
+        Some(content) => Ok(content),
+        None => read_text_file(p),
+    };
+    if services.proposal.as_ref().is_some_and(Proposal::pending) && matches!(name, "start_server" | "launch_redm" | "run_server_command" | "trigger_hmr_reload") {
+        return tool_err("Apply the proposed changes first, then test them in a new turn.");
+    }
     match name {
+        "check_action"=>action::handle(req,services,&args),
+        "discover_tools"=>{
+            let names:Vec<_>=tool_specs(read_only,!is_subagent).into_iter().map(|(n,_,_)|n).collect();
+            (json!({"available":names}).to_string(),true,"Listed the available tools".into())
+        }
         // ---------- Skills (Progressive Disclosure) ----------
         "load_skill" => {
             let skill_name = need!("name");
@@ -2388,6 +3091,10 @@ fn execute_agent_tool(
                     "Missing memory fields".into(),
                 );
             }
+            let question = format!("Save this note in Scout memory and sync the project memory file?\n{title}\n{content}");
+            if let Some(refused) = ask_user(services.approvals.as_deref(), &services.cancel, on_event, &question) {
+                return refused;
+            }
             match services.memory.save_memory(
                 req.workspace_root.as_deref(),
                 category,
@@ -2411,7 +3118,7 @@ fn execute_agent_tool(
             {
                 Ok(items) => {
                     let count = items.len();
-                    let past = MemoryEngine::search_episodic_sessions(
+                    let past = services.memory.search_episodic_sessions(
                         req.workspace_root.as_deref(),
                         q,
                         3,
@@ -2437,6 +3144,10 @@ fn execute_agent_tool(
             else {
                 return missing_field(name, "id", &args);
             };
+            let question = format!("Forget Scout memory #{id} and update the project memory file?");
+            if let Some(refused) = ask_user(services.approvals.as_deref(), &services.cancel, on_event, &question) {
+                return refused;
+            }
             match services.memory.delete_memory(id, req.workspace_root.as_deref()) {
                 Ok(deleted) => (
                     json!({ "deleted": deleted, "id": id }).to_string(),
@@ -2452,10 +3163,10 @@ fn execute_agent_tool(
             let q = need!("query");
             let kind = args.get("kind").and_then(|v| v.as_str());
             match services.redlookup.search(q, kind, None, 12) {
-                Ok(items) => {
+                Ok(found) => {
+                    let items = with_natives_by_name(q, kind, found, services);
                     let count = items.len();
-                    let out = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
-                    (out, true, format!("Found {} RedLookup entries for '{}'", count, q))
+                    (search_results_text(q, &items, services), true, format!("Found {} RedLookup entries for '{}'", count, q))
                 }
                 Err(e) => (json!({ "error": e.to_string() }).to_string(), false, e.to_string()),
             }
@@ -2500,17 +3211,38 @@ fn execute_agent_tool(
             let start = arg_usize(&args, "start_line");
             // An end before the start means "from the start on".
             let end = arg_usize(&args, "end_line").filter(|&e| e > 0 && e >= start.unwrap_or(1));
-            let pb = match resolve_in_workspace(root, path, Access::Read) {
-                Ok(p) => p,
-                Err(e) => return tool_err(e),
-            };
-            match read_text_file(&pb) {
-                Ok(txt) => {
-                    // Leave room under the result cap for the note about what is shown.
-                    let cap = tool_result_cap_chars(&req.provider).saturating_sub(600);
-                    (render_file_view(&txt, start, end, cap), true, format!("Read {}", path))
-                }
-                Err(e) => tool_err(format!("{:#}", e)),
+            // Leave room under the result cap for the note about what is shown.
+            let cap = tool_result_cap_chars(&req.provider).saturating_sub(600);
+            let from_disk = resolve_in_workspace(root, path, Access::Read)
+                .and_then(|pb| read(&pb).map_err(|e| format!("{:#}", e)));
+            match from_disk {
+                Ok(txt) => (render_file_view(&txt, start, end, cap), true, format!("Read {}", path)),
+                // The file open in the editor may not be on disk (the starter tab, a new file
+                // not saved yet, no folder open): Scout was sent its text, so it can read it.
+                Err(e) => match open_file_text(req, path) {
+                    Some(txt) => (
+                        format!(
+                            "[This is the file open in the editor. It is not saved in the open folder, so it can be read but not changed with edit_file.]\n{}",
+                            render_file_view(txt, start, end, cap)
+                        ),
+                        true,
+                        format!("Read {} from the editor", file_label(path)),
+                    ),
+                    None => {
+                        let mut result = tool_err(e);
+                        if let Some(workspace) = root.filter(|_| req.provider == "slm") {
+                            let nearby = path_fix::nearby_scripts(workspace, path);
+                            if !nearby.is_empty() {
+                                result.0 = json!({
+                                    "error": result.2,
+                                    "nearby_files": nearby,
+                                    "next": "These are some Lua filenames in the same folder. Read the relevant file before editing. This is not a complete listing."
+                                }).to_string();
+                            }
+                        }
+                        result
+                    }
+                },
             }
         }
         "list_directory" => {
@@ -2626,10 +3358,13 @@ fn execute_agent_tool(
             let path = path_string.as_str();
             // The real reason matters here: "not found" would invite the model to recreate
             // (and so overwrite) a file that exists but is not UTF-8 text.
-            let existing = match read_text_file(&pb) {
+            let mut existing = match read(&pb) {
                 Ok(text) => text,
                 Err(e) => return tool_err(format!("{:#}", e)),
             };
+            if existing==replacement || (existing.contains(replacement)&&!replacement.is_empty()&&!existing.contains(target)){
+                return tool_err("The replacement is already present. No further edit was made.")
+            }
             let mismatch = |message: String| {
                 (json!({ "error": message }).to_string(), false, format!("Target mismatch in {}", path))
             };
@@ -2642,20 +3377,23 @@ fn execute_agent_tool(
                     return refused;
                 }
                 // The file may have changed while the user decided: edit what is there now.
-                updated = match read_text_file(&pb) {
-                    Ok(now) => match apply_edit(&now, target, replacement, file_label(path)) {
+                updated = match read(&pb) {
+                    Ok(now) => { existing = now; match apply_edit(&existing, target, replacement, file_label(path)) {
                         Ok(text) => text,
                         Err(message) => return mismatch(message),
-                    },
+                    } },
                     Err(e) => return tool_err(format!("{:#}", e)),
                 };
             }
-            let cp = match services.checkpoints.capture(&pb, "edit_file") {
-                Ok(cp) => cp,
-                Err(e) => return tool_err(format!("{:#}", e)),
-            };
-            match write_text_file(&pb, &updated) {
-                Ok(()) => {
+            if let Some(set) = &services.proposal {
+                if updated==existing{return tool_err("Already applied. No text changed.")}
+                set.stage(path, Some(existing), &updated);
+                edited_files.push(path.to_string());
+                let report = post_edit_verify_lua(path, &updated, req.workspace_root.as_deref(), &services.redlookup, on_event);
+                return proposal::result(path, report);
+            }
+            match services.checkpoints.save(&pb, Some(existing), &updated, "edit_file") {
+                Ok(cp) => {
                     edited_files.push(path.to_string());
                     checkpoints.push(cp.clone());
                     on_event(AgentStreamEvent {
@@ -2664,22 +3402,8 @@ fn execute_agent_tool(
                         tool: Some("edit_file".into()),
                         ok: Some(true),
                     });
-                    let verify = post_edit_verify_lua(path, &updated, &services.redlookup, on_event);
-                    let errs = verify.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let warns = verify.get("warnings").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let out = json!({
-                        "ok": true,
-                        "path": path,
-                        "checkpoint_id": cp.id,
-                        "auto_verify": verify,
-                    })
-                    .to_string();
-                    let summary = if errs > 0 || warns > 0 {
-                        format!("Patched {} (auto-verify: {} err, {} warn)", path, errs, warns)
-                    } else {
-                        format!("Patched {} (auto-verify clean ✓)", path)
-                    };
-                    (out, errs == 0, summary)
+                    let verify = post_edit_verify_lua(path, &updated, req.workspace_root.as_deref(), &services.redlookup, on_event);
+                    verification_result("Patched", path, &cp.id, verify)
                 }
                 Err(e) => tool_err(format!("{:#}", e)),
             }
@@ -2701,6 +3425,10 @@ fn execute_agent_tool(
             };
             let path_string = pb.to_string_lossy().to_string();
             let path = path_string.as_str();
+            let previous = match checkpoints::read_optional(&pb) {
+                Ok(text) => text,
+                Err(e) => return tool_err(format!("{e:#}")),
+            };
             if pb.is_dir() {
                 return tool_err(format!("{} is a folder, not a file.", path));
             }
@@ -2715,12 +3443,15 @@ fn execute_agent_tool(
                     return refused;
                 }
             }
-            let cp = match services.checkpoints.capture(&pb, "write_file") {
-                Ok(cp) => cp,
-                Err(e) => return tool_err(format!("{:#}", e)),
-            };
-            match write_text_file(&pb, content) {
-                Ok(()) => {
+            if let Some(set) = &services.proposal {
+                if set.get(&pb).as_deref().or(previous.as_deref())==Some(content){return tool_err("Already applied. No text changed.")}
+                set.stage(path, previous, content);
+                edited_files.push(path.to_string());
+                let report = post_edit_verify_lua(path, content, req.workspace_root.as_deref(), &services.redlookup, on_event);
+                return proposal::result(path, report);
+            }
+            match services.checkpoints.save(&pb, previous, content, "write_file") {
+                Ok(cp) => {
                     edited_files.push(path.to_string());
                     checkpoints.push(cp.clone());
                     on_event(AgentStreamEvent {
@@ -2729,24 +3460,8 @@ fn execute_agent_tool(
                         tool: Some("write_file".into()),
                         ok: Some(true),
                     });
-                    let verify = post_edit_verify_lua(path, content, &services.redlookup, on_event);
-                    let errs = verify.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let out = json!({
-                        "ok": true,
-                        "path": path,
-                        "checkpoint_id": cp.id,
-                        "auto_verify": verify,
-                    })
-                    .to_string();
-                    (
-                        out,
-                        errs == 0,
-                        format!(
-                            "Wrote {} ({})",
-                            path,
-                            if errs == 0 { "auto-verify ✓" } else { "needs syntax/lint fix" }
-                        ),
-                    )
+                    let verify = post_edit_verify_lua(path, content, req.workspace_root.as_deref(), &services.redlookup, on_event);
+                    verification_result("Wrote", path, &cp.id, verify)
                 }
                 Err(e) => tool_err(format!("{:#}", e)),
             }
@@ -2766,7 +3481,7 @@ fn execute_agent_tool(
                 .or_else(|| {
                     resolve_in_workspace(root, path, Access::Read)
                         .ok()
-                        .and_then(|p| read_text_file(&p).ok())
+                        .and_then(|p| read(&p).ok())
                 })
                 .or_else(|| req.active_file_content.clone())
                 .unwrap_or_default();
@@ -2792,7 +3507,7 @@ fn execute_agent_tool(
                 .or_else(|| {
                     resolve_in_workspace(root, path, Access::Read)
                         .ok()
-                        .and_then(|p| read_text_file(&p).ok())
+                        .and_then(|p| read(&p).ok())
                 })
                 .or_else(|| req.active_file_content.clone())
                 .unwrap_or_default();
@@ -2824,7 +3539,7 @@ fn execute_agent_tool(
                 .map(|d| game_log::read(d, None, 1).cursor)
                 .unwrap_or_default();
             let next = if !status.fxserver_running {
-                "The test server is not running: start it with start_server."
+                "The test server is not running. If the user asked you to test or run something, start it with start_server. If they asked how to write something, write the code for them instead: no server is needed for that."
             } else if !status.companion_connected {
                 "Live Reload is not connected yet: read_server_console with wait_for \"Live Reload connected\"."
             } else if !redm_open {
@@ -2889,7 +3604,7 @@ fn execute_agent_tool(
                 "found": wait_for.as_ref().map(|_| found),
                 "note": (!found).then(|| format!("No console line contained {:?} within {} seconds.", wait_for.as_deref().unwrap_or_default(), seconds)),
             });
-            (result.to_string(), true, wait_summary("the server console", wait_for.as_deref(), found, lines_len(&result)))
+            (result.to_string(), found, wait_summary("the server console", wait_for.as_deref(), found, lines_len(&result)))
         }
 
         "read_game_log" => {
@@ -2940,7 +3655,7 @@ fn execute_agent_tool(
                     }
                 }),
             });
-            (result.to_string(), true, wait_summary("the game log", wait_for.as_deref(), found, lines_len(&result)))
+            (result.to_string(), found, wait_summary("the game log", wait_for.as_deref(), found, lines_len(&result)))
         }
 
         "start_server" => {
@@ -3036,7 +3751,7 @@ fn execute_agent_tool(
                 return tool_err("command is required");
             }
             if !services.hmr.status().fxserver_running {
-                return tool_err("The test server is not running. Start it with start_server first.");
+                return tool_err("The test server is not running. If the user asked you to test or run something, start it with start_server first. If they asked how to write something, write the code for them instead: no server is needed for that.");
             }
             if let Some(refused) = ask_user(
                 services.approvals.as_deref(),
@@ -3098,7 +3813,7 @@ fn execute_agent_tool(
             }
             let before = services.hmr.last_log_seq();
             let job = services.hmr.queue_reload(res.to_string(), Vec::new());
-            if job.kind == "rejected" {
+            if job.kind == "rejected" || job.error.is_some() {
                 return tool_err(
                     job.error
                         .clone()
@@ -3111,7 +3826,7 @@ fn execute_agent_tool(
             let answer = wait_until(&services.cancel, 15, || {
                 hmr.logs_after(before)
                     .into_iter()
-                    .find(|l| l.message.to_lowercase().starts_with(&reported))
+                    .find(|l| matches_reload(&l.message,&reported))
                     .map(|l| l.message)
             });
             let errors: Vec<String> = hmr
@@ -3132,7 +3847,7 @@ fn execute_agent_tool(
                 (Some(_), true) => format!("Reloaded {}, with errors", res),
                 (None, _) => format!("Asked the server to reload {}", res),
             };
-            (result.to_string(), !problem, summary)
+            (result.to_string(), answer.is_some() && !problem, summary)
         }
 
         // ---------- Isolated Read-Only Subagent Delegation ----------
@@ -3176,6 +3891,7 @@ fn execute_agent_tool(
                 origin: None,
                 full_file: None,
                 server_root: req.server_root.clone(),
+                action_plan:req.action_plan.clone(), tool_scope:req.tool_scope.clone(),seed:req.seed,
             };
             match run_agent_loop(sub_req, services, on_event, true) {
                 Ok(sub_res) => (
@@ -3206,6 +3922,12 @@ fn execute_agent_tool(
 
 fn tool_specs(read_only: bool, allow_subagent: bool) -> Vec<(&'static str, &'static str, Value)> {
     let mut specs = vec![
+        ("discover_tools","List and enable every available tool, including advanced reference, game and memory tools.",json!({"type":"object","properties":{}})),
+        ("check_action","Simulate one registered command, NUI callback or event in the selected script with the current proposed edits. Inspect observations. Runs locally with mocks.",json!({
+            "type":"object","properties":{"kind":{"type":"string","enum":["event","command","nui","startup"]},
+            "side":{"type":"string","enum":["client","server"]},"name":{"type":"string"},
+            "args":{"type":"string","description":"JSON array, such as [5] or one NUI object inside an array."}},
+            "required":["kind","side","name"]})),
         (
             "load_skill",
             "Load the full procedural SKILL.md guide for a RedM framework or subsystem (e.g. feather-framework, vorp-core, bcc-scripts, rdr3-dataview-natives, redm-nui-studio, redm-security-resmon-audit, redm-zero-relog-hmr).",
@@ -3461,6 +4183,7 @@ fn tool_specs(read_only: bool, allow_subagent: bool) -> Vec<(&'static str, &'sta
         ));
     }
 
+    if read_only{specs.retain(|(name,_,_)|!matches!(*name,"memory_save"|"memory_forget"));}
     specs
 }
 
@@ -3729,7 +4452,7 @@ mod stop_tests {
         };
         let res = stopped_turn(
             Some("openai rejected the request (529): overloaded".into()),
-            vec![AgentToolTrace { tool: "edit_file".into(), args: String::new(), summary: String::new(), ok: true }],
+            vec![AgentToolTrace { observation:None, tool: "edit_file".into(), args: String::new(), summary: String::new(), ok: true }],
             vec!["a.lua".into()],
             vec![cp],
             budget.clone(),
@@ -4163,5 +4886,887 @@ mod approval_tests {
         let (out, _) = ask_with(false);
         let (text, ok, summary) = out.unwrap();
         assert!(!ok && text.contains("you chose Deny") && summary == "The user said no", "{text}");
+    }
+}
+
+#[cfg(test)]
+fn fixture_engine() -> Arc<RedLookupEngine> {
+    static DB: std::sync::OnceLock<Arc<RedLookupEngine>> = std::sync::OnceLock::new();
+    DB.get_or_init(||{
+        let data=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/redlookup-data");
+        let index=RedLookupEngine::open(":memory:".into()).expect("create test RedLookup database");
+        let stats=index.ingest_from_data_dir(&data).expect("load bundled RedLookup data");
+        assert!(stats.natives>0,"empty native fixture");
+        Arc::new(index)
+    }).clone()
+}
+
+#[cfg(test)]
+mod builtin_model_tests {
+    use super::*;
+    include!("contract_suite.rs");
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    /// Only the live eval sets this, to measure answers with the check switched off.
+    pub(super) static REVIEW_OFF: AtomicBool = AtomicBool::new(false);
+
+    fn request(prompt: &str, mode: &str) -> AgentTurnRequest {
+        AgentTurnRequest {
+            provider: "slm".into(),
+            base_url: None,
+            model: "scout-1".into(),
+            api_key: None,
+            workspace_root: None,
+            active_file_path: None,
+            active_file_content: None,
+            selected_text: None,
+            redlookup_mcp_url: None,
+            session_id: None,
+            execution_mode: Some(mode.into()),
+            thinking_mode: None,
+            enabled_skills: None,
+            attached_context: None,
+            history: Vec::new(),
+            prompt: prompt.into(),
+            run_id: None,
+            origin: None,
+            full_file: None,
+            server_root: None,
+            action_plan:None,tool_scope:None,seed:None,
+        }
+    }
+
+    /// Services on throwaway databases. `with_natives` loads the bundled RedLookup data.
+    fn services(with_natives: bool) -> HarnessServices {
+        let redlookup=if with_natives {
+            super::fixture_engine()
+        } else {
+            Arc::new(RedLookupEngine::open(":memory:".into()).expect("create isolated in-memory index"))
+        };
+        HarnessServices {
+            proposal: None,
+            redlookup,
+            hmr: Arc::new(HmrManager::for_harness()),
+            memory: Arc::new(MemoryEngine::open(":memory:".into()).expect("create test memory")),
+            checkpoints: Arc::new(CheckpointStore::new()),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approvals: None,
+        }
+    }
+
+    #[test]
+    fn harness_services_leave_the_game_bridge_offline() {
+        let service=services(false);
+        let status=service.hmr.status();
+        assert!(!status.bridge_running&&!status.companion_connected);
+    }
+
+    #[test]
+    fn failed_local_reads_offer_bounded_names_without_opening_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("shop");
+        std::fs::create_dir_all(folder.join(".scout")).unwrap();
+        for name in ["fees.lua", "labels.lua", "tokens.lua", ".hidden.lua", "a.txt", "payment-secret.lua",
+                     ".scout/other.lua", "not a file.lua"] {
+            std::fs::write(folder.join(name), "sensitive contents").unwrap();
+        }
+        let svc = services(false);
+        let mut req = request("Check the configured fee", "plan");
+        req.workspace_root = Some(root.to_string_lossy().into_owned());
+        let check = |req: &AgentTurnRequest, path: &str| {
+            let (out, ok, summary) = run_tool_step(&mut RepeatGuard::default(), "read_file",
+                &json!({"path":path}).to_string(), req, &svc, &|_| {}, true, false,
+                &mut vec![], &mut vec![]);
+            assert!(!ok);
+            assert!(!out.contains("sensitive contents") && !summary.contains("fees.lua"));
+            serde_json::from_str::<Value>(&out).unwrap()["nearby_files"].clone()
+        };
+        assert_eq!(check(&req, "shop/missing.lua"), json!(["fees.lua","labels.lua"]));
+        for path in ["shop/missing.md", "shop/.scout/missing.lua","../outside.lua"] {
+            assert!(check(&req,path).is_null());
+        }
+        for i in 0..30 { std::fs::write(folder.join(format!("item-{i}.lua")),"").unwrap(); }
+        assert_eq!(check(&req,"shop/missing.lua").as_array().unwrap().len(),8);
+        req.provider = "custom".into();
+        assert!(check(&req, "shop/missing.lua").is_null());
+        assert!(!folder.join("missing.lua").exists());
+    }
+
+    #[test]
+    fn action_tools_read_buffers_proposals_and_reject_stale_revisions(){
+        let dir=tempfile::tempdir().unwrap();
+        let root=dir.path();
+        let scripts=[("fxmanifest.lua","shared_script 'settings.lua'\nserver_script 'main.lua'"),
+            ("settings.lua","Amount=2"),("main.lua","print('startup only') RegisterNetEvent('quote',function(balance) TriggerClientEvent('result',source,balance > Amount,Amount) end)")];
+        for (file,text) in scripts{std::fs::write(root.join(file),text).unwrap()}
+        let mut svc=services(false);
+        svc.proposal=Some(Default::default());
+        let mut req=request("Check the proposed quote","build");
+        req.workspace_root=Some(root.to_string_lossy().into_owned());
+        req.action_plan=Some(serde_json::from_value(json!({"server":["settings.lua","main.lua"],"manifest":"fxmanifest.lua","client":[],"revision":"demo","buffers":{"settings.lua":"Amount=5"},"versions":{"main.lua":action::revision(scripts[2].1)}})).unwrap());
+        let mut guard=RepeatGuard::default();
+        let mut changes=vec![];
+        let mut cp=vec![];
+        let mut step=|name:&str,args:Value|run_tool_step(&mut guard,name,&args.to_string(),&req,&svc,&|_|{},false,false,&mut changes,&mut cp);
+        assert!(step("read_file",json!({"path":"settings.lua"})).0.contains("Amount=5"));
+        assert!(!step("write_file",json!({"path":"settings.lua","content":"Amount=4"})).1);
+        let action=json!({"kind":"event","side":"server","name":"quote","args":"[5]"});
+        let (before,ok,_)=step("check_action",action.clone());
+        assert!(ok&&before.contains("[1,false,5]"),"{before}");
+        assert!(step("read_file",json!({"path":"main.lua"})).1);
+        let _=step("edit_file",json!({"path":"main.lua","target":"balance > Amount","replacement":"balance >= Amount"}));
+        let (after,ok,_)=step("check_action",action.clone());
+        assert!(ok&&after.contains("[1,true,5]"),"{after}");
+        let sample = record_observation("check_action", &action.to_string(), &after).unwrap();
+        assert_eq!(sample["inputs"], json!([5]));
+        assert!(!sample["observations"].to_string().contains("startup only"));
+        assert_eq!(sample["omitted"], 0);
+        assert_eq!(sample["staged"], true);
+        assert_eq!(sample["source"], "demo");
+        assert_eq!(sample["assertions"], 0);
+        assert_ne!(sample["revision"], serde_json::from_str::<Value>(&before).unwrap()["revision"]);
+        assert!(record_observation("check_action", "{}", r#"{"error":"no scope"}"#).is_none());
+        assert!(cp.is_empty());
+        std::fs::write(root.join("main.lua"),"-- changed").unwrap();
+        assert!(!action::handle(&req,&svc,&action).1);
+    }
+
+    #[test]
+    fn focused_tools_offer_discovery_and_plan_is_read_only(){
+        let mut req=request("Why did F5 fail?","plan");
+        req.tool_scope=Some("focused".into());
+        let all=build_openai_tool_definitions(true,true);
+        let tools=routing::schema(&req,&all);
+        assert!(tools.as_array().unwrap().len()<all.as_array().unwrap().len());
+        assert!(tools.to_string().contains("discover_tools"));
+        for name in ["edit_file","memory_save","memory_forget","write_file"]{
+            assert!(!all.as_array().unwrap().iter().any(|v|v["function"]["name"]==name));
+            assert!(!execute_agent_tool(name,"{}",&req,&services(false),&|_|{},true,false,&mut vec![],&mut vec![]).1)
+        }
+    }
+    #[test]
+    fn normalized_paths_and_interleaved_edits_do_not_hide_repeats(){
+        let mut g=RepeatGuard::default();
+        let write=r#"{"path":"./Server\\Main.lua","target":"a","replacement":"b"}"#;
+        g.applied("edit_file",write);
+        assert!(g.check("edit_file",r#"{"replacement":"b","target":"a","path":"server/main.lua"}"#).is_some());
+        assert!(g.check("edit_file",r#"{"replacement":"B","target":"a","path":"server/main.lua"}"#).is_none());
+        g.stagnant.insert("server/main.lua".into(),2);
+        g.ran("read_file",write,true);
+        assert!(g.check("edit_file",r#"{"path":"server/main.lua","target":"z","replacement":"c"}"#).is_some());
+        assert!(g.take_tripped())
+    }
+
+    #[test]
+    fn reviewed_agent_turn_verifies_proposals_without_touching_disk() {
+        use std::fs;
+        let dir=tempfile::tempdir().unwrap();
+        let file=dir.path().join("client.lua");
+        fs::write(&file,"local n=1\n").unwrap();
+        let mut svc=services(false);
+        svc.proposal=Some(Default::default());
+        let mut req=request("edit the two files","build");
+        req.workspace_root=Some(dir.path().to_string_lossy().into_owned());
+        let mut guard=RepeatGuard::default();
+        let mut edits=Vec::new();
+        let mut undo=Vec::new();
+        let mut step=|name:&str,args:Value|run_tool_step(&mut guard,name,&args.to_string(),&req,&svc,&|_|{},false,false,&mut edits,&mut undo);
+        assert!(step("read_file",json!({"path":"client.lua"})).1);
+        assert!(step("edit_file",json!({"path":"client.lua","target":"n=1","replacement":"n=2"})).1);
+        assert!(step("read_file",json!({"path":"client.lua"})).0.contains("n=2"));
+        assert!(step("write_file",json!({"path":"helper.lua","content":"local x=2"})).1);
+        assert!(!step("edit_file",json!({"path":"helper.lua","target":"local x=2","replacement":"error('no')"})).1);
+        assert!(!step("trigger_hmr_reload",json!({"resource":"demo"})).1);
+        assert!(!dir.path().join("helper.lua").exists());
+        assert_eq!(fs::read_to_string(file).unwrap(),"local n=1\n");
+        assert!(undo.is_empty());
+        let changes=svc.proposal.take().unwrap().finish();
+        assert_eq!(changes.len(),2);
+        assert_eq!(changes[0].expected.as_deref(),Some("local n=1\n"));
+        assert_eq!(changes[1].expected,None);
+    }
+
+    #[test]
+    fn no_prompt_hands_the_model_a_hash_to_recite() {
+        assert!(!SCOUT_SLM_SYSTEM_PROMPT.contains("0x283978A15512B2FE"));
+        assert!(!SCOUT_SLM_SYSTEM_PROMPT.to_ascii_lowercase().contains("0x2"));
+        assert!(!SCOUT_SYSTEM_PROMPT.contains("0x283978A15512B2FE"));
+    }
+
+    #[test]
+    fn only_talk_of_testing_in_game_adds_the_testing_note() {
+        let mut ask = request("reload it and test it in game", "build");
+        assert!(wants_game_tools(&ask));
+        // A follow-up such as "continue" keeps it, going by the messages before it.
+        ask.history = vec![AgentMessage { role: "user".into(), content: ask.prompt.clone() }];
+        ask.prompt = "continue".into();
+        assert!(wants_game_tools(&ask));
+        assert!(!wants_game_tools(&request("given your redm knowledge, how would you move a carriage?", "build")));
+    }
+
+    #[test]
+    fn the_request_comes_with_the_natives_it_is_about() {
+        let services = services(true);
+        let ask = request("did you not read my message? how do I resolve the train cart issue?", "build");
+        let hints = native_hints(&ask, &services);
+        assert!(hints.contains("GET_TRAIN_CARRIAGE 0xD0FB093A4CDB932C"), "{hints}");
+        assert!(hints.contains("_CREATE_MISSION_TRAIN 0xC239DBD9A57D2A71"), "{hints}");
+        let ctx = build_user_context(&ask, &hints);
+        assert!(ctx.ends_with("User Request:\ndid you not read my message? how do I resolve the train cart issue?"), "{ctx}");
+        assert!(native_hints(&request("thanks!", "build"), &services).is_empty());
+    }
+
+    #[test]
+    fn the_open_file_can_be_read_even_when_it_is_not_on_disk() {
+        let services = services(false);
+        let mut ask = request("what does this file do?", "build");
+        ask.active_file_path = Some("playground/client/welcome.lua".into());
+        ask.active_file_content = Some("print('hello from Scout')\n".into());
+        let read = |path: &str| {
+            let args = json!({ "path": path }).to_string();
+            execute_agent_tool("read_file", &args, &ask, &services, &|_| {}, false, false, &mut Vec::new(), &mut Vec::new())
+        };
+        for path in ["welcome.lua", "playground/client/welcome.lua", "C:\\server-data\\welcome.lua"] {
+            let (out, ok, summary) = read(path);
+            assert!(ok && out.contains("print('hello from Scout')"), "{path}: {out}");
+            assert!(out.starts_with("[This is the file open in the editor."), "{out}");
+            assert_eq!(summary, "Read welcome.lua from the editor");
+        }
+        // Any other file that is not there is still an error.
+        let (out, ok, _) = read("server/main.lua");
+        assert!(!ok && !out.contains("hello from Scout"), "{out}");
+    }
+
+    /// A stand-in for the local model server: answers each call with the next canned reply
+    /// and keeps what it was sent.
+    fn fake_model(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
+        fake_model_with_errors(replies.into_iter().map(Ok).collect())
+    }
+
+    /// A model server that answers each request in turn: `Ok` is a reply, `Err` an error
+    /// (500) with that message.
+    fn fake_model_with_errors(replies: Vec<std::result::Result<Value, &'static str>>) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let mut got = Vec::new();
+                let mut buf = [0u8; 8192];
+                let body = loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break Vec::new(),
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                    let Some(head_end) = got.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if got.len() >= head_end + 4 + len {
+                        break got[head_end + 4..head_end + 4 + len].to_vec();
+                    }
+                };
+                seen2.lock().unwrap().push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                let (status, text) = match reply {
+                    Ok(value) => ("200 OK", value.to_string()),
+                    Err(message) => ("500 Internal Server Error", json!({ "error": { "message": message } }).to_string()),
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        text.len(),
+                        text
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (format!("http://127.0.0.1:{}/v1", port), seen)
+    }
+
+    mod provider_context {
+        use super::*;
+        include!("provider_context_tests.rs");
+    }
+
+    fn same_search() -> Value {
+        json!({ "choices": [{ "finish_reason": "tool_calls", "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{ "id": "call_1", "type": "function", "function": { "name": "redlookup_search", "arguments": "{\"query\":\"train carriage\"}" } }]
+        } }] })
+    }
+
+    #[test]
+    fn a_model_stuck_on_one_step_is_made_to_answer() {
+        let services = services(false);
+        let answer = json!({ "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "There is no native that re-attaches a carriage." } }] });
+        let (base_url, seen) = fake_model(vec![same_search(), same_search(), same_search(), answer]);
+        let mut ask = request("how do I re-attach a carriage to a train?", "plan");
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "slm", false);
+
+        let res = run_openai_compat_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 12).unwrap();
+
+        assert_eq!(res.reply, "There is no native that re-attaches a carriage.");
+        assert_eq!(res.traces.iter().map(|t| t.ok).collect::<Vec<_>>(), vec![true, true, false]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "the turn should end at the answer, not run to the step limit");
+        for call in seen.iter().take(3) {
+            assert!(call.get("tools").is_some());
+            assert_eq!(call["repeat_penalty"], json!(1.1));
+        }
+        // The built-in model is offered every tool any other model is: nothing is held back.
+        let offered: Vec<&str> = seen[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()))
+            .collect();
+        let everything: Vec<&str> = tool_specs(true, true).into_iter().map(|(name, _, _)| name).collect();
+        assert_eq!(offered, everything);
+        assert!(!offered.contains(&"memory_save")&&!offered.contains(&"memory_forget"));
+        for tool in ["memory_search", "discover_tools", "check_action", "spawn_subagent", "lint_lua_file", "simulate_lua", "redlookup_mcp_call", "game_status"] {
+            assert!(offered.contains(&tool), "{tool} must be offered to the built-in model");
+        }
+        // The fourth call has no tools, and says why.
+        assert!(seen[3].get("tools").is_none() && seen[3].get("tool_choice").is_none(), "{}", seen[3]);
+        let last = seen[3]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"].as_str().unwrap().contains("Write your answer"), "{last}");
+    }
+
+    fn calls(tool: &str, args: Value) -> Value {
+        json!({ "choices": [{ "finish_reason": "tool_calls", "message": { "role": "assistant", "content": null,
+            "tool_calls": [{ "id": format!("call_{tool}"), "type": "function", "function": { "name": tool, "arguments": args.to_string() } }] } }] })
+    }
+
+    #[test]
+    fn a_turn_that_runs_out_of_steps_still_ends_with_an_answer() {
+        let services = services(true);
+        let (base_url, seen) = fake_model(vec![
+            calls("redlookup_search", json!({ "query": "train carriage" })),
+            calls("redlookup_search", json!({ "query": "detach train" })),
+            says("No native re-attaches a carriage. `_DETACH_WAGON_ENTITY_FROM_TRAIN` detaches one."),
+        ]);
+        let mut ask = request("how do I re-attach a carriage to a train?", "build");
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "slm", false);
+
+        // Two steps allowed, both spent on searches.
+        let res = run_openai_compat_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 2).unwrap();
+
+        assert!(res.reply.starts_with("No native re-attaches a carriage."), "{}", res.reply);
+        assert!(res.reply.contains("used all 2 steps") && res.reply.contains("continue"), "{}", res.reply);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let last = seen[2]["messages"].as_array().unwrap().last().unwrap();
+        assert!(last["content"].as_str().unwrap().contains("used all the steps"), "{last}");
+        assert!(seen[2].get("tools").is_none(), "the built-in model sums up with no tools in sight");
+        // What a search hands back is lines to write a call from, not database records.
+        let result = seen[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(result.contains("- GET_TRAIN_CARRIAGE 0xD0FB093A4CDB932C (train: Vehicle, trailerNumber: int) -> Vehicle [client]"), "{result}");
+        assert!(!result.contains("hash_signed") && !result.contains("params_json"), "{result}");
+    }
+
+    #[test]
+    fn a_hosted_model_sums_up_with_its_tools_listed_but_not_callable() {
+        let services = services(true);
+        let (base_url, seen) = fake_model(vec![calls("redlookup_search", json!({ "query": "train" })), says("Here is where things stand.")]);
+        let mut ask = request("how do I re-attach a carriage to a train?", "build");
+        ask.provider = "custom".into();
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "custom", false);
+        let res = run_openai_compat_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 1).unwrap();
+        assert!(res.reply.starts_with("Here is where things stand."), "{}", res.reply);
+        let seen = seen.lock().unwrap();
+        assert!(seen[1].get("tools").is_some());
+        assert_eq!(seen[1]["tool_choice"], json!("none"));
+    }
+
+    #[test]
+    fn claude_sums_up_too_when_a_turn_runs_out_of_steps() {
+        let services = services(true);
+        let step = json!({ "model": "claude-test", "stop_reason": "tool_use", "content": [
+            { "type": "tool_use", "id": "toolu_1", "name": "redlookup_search", "input": { "query": "train" } }] });
+        let done = json!({ "model": "claude-test", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Here is where things stand." }] });
+        let (base_url, seen) = fake_model(vec![step, done]);
+        let mut ask = request("how do I get a train's carriage?", "build");
+        ask.provider = "anthropic".into();
+        ask.model = "claude-test".into();
+        ask.api_key = Some("test-key".into());
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "anthropic", false);
+
+        let res = run_anthropic_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 1).unwrap();
+
+        assert!(res.reply.starts_with("Here is where things stand.") && res.reply.contains("used all 1 steps"), "{}", res.reply);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[1]["tool_choice"], json!({ "type": "none" }));
+        assert!(seen[1].get("tools").is_some());
+        // Claude is handed the natives the request is about, like every other model.
+        let first = seen[0]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(first.contains("GET_TRAIN_CARRIAGE 0xD0FB093A4CDB932C"), "{first}");
+    }
+
+    #[test]
+    fn a_reply_that_runs_away_is_cut_back_to_what_it_said_once() {
+        let line = "    SetEntityInvincible(PlayerPedId(), true)\n";
+        let runaway = format!("Use this:\n```lua\n{}{}", line.repeat(40), &line[..17]);
+        let kept = without_runaway_tail(&runaway).expect("forty copies of one line is a runaway");
+        assert_eq!(kept.matches("SetEntityInvincible").count(), 1, "{kept}");
+        assert!(kept.starts_with("Use this:"));
+        // A block of several lines repeated is caught the same way.
+        let block = "if inZone then\n    SetEntityInvincible(ped, true)\nend\n";
+        let kept = without_runaway_tail(&format!("Here:\n{}", block.repeat(6))).unwrap();
+        assert_eq!(kept.matches("if inZone").count(), 1);
+        // Ordinary replies are left alone: a list, a few similar lines, a short reply.
+        assert!(without_runaway_tail("- one\n- two\n- three\n- four\n- five").is_none());
+        assert!(without_runaway_tail("local a = 1\nlocal b = 2\nlocal c = 3\nlocal d = 4\nlocal e = 5\n").is_none());
+        assert!(without_runaway_tail("Wait(0)\nWait(0)\n").is_none());
+        assert!(without_runaway_tail(&"=".repeat(400)).is_none());
+    }
+
+    #[test]
+    fn a_step_garbled_three_times_ends_in_a_plain_answer_not_an_error() {
+        let services = services(false);
+        let (base_url, seen) = fake_model_with_errors(vec![
+            Err("Failed to parse tool call arguments as JSON: missing closing quote"),
+            Err("Failed to parse tool call arguments as JSON: missing closing quote"),
+            Err("Failed to parse tool call arguments as JSON: missing closing quote"),
+            Ok(says("Put this in client.lua:\n```lua\nprint('hi')\n```")),
+        ]);
+        let mut ask = request("write me a hello script", "build");
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "slm", false);
+        let res = run_openai_compat_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 12).unwrap();
+        assert!(res.reply.starts_with("Put this in client.lua"), "{}", res.reply);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen[2].get("tools").is_some() && seen[3].get("tools").is_none());
+        assert!(seen[3]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("plain text"));
+    }
+
+    #[test]
+    fn going_round_in_circles_is_stopped_too() {
+        // Two lookups in turn, over and over: neither is ever a back-to-back repeat.
+        let mut guard = RepeatGuard::default();
+        let (a, b) = (r#"{"query":"TASK_ENTER_VEHICLE"}"#, r#"{"query":"TASK_LEAVE_ANY_VEHICLE"}"#);
+        for _ in 0..2 {
+            for args in [a, b] {
+                assert!(guard.check("redlookup_search", args).is_none());
+                guard.ran("redlookup_search", args, true);
+            }
+        }
+        let (out, ok, summary) = guard.check("redlookup_search", a).expect("the third time round is refused");
+        assert!(!ok && out.contains("already ran twice") && summary.contains("lookup"), "{out}");
+        assert!(guard.take_tripped());
+
+        // A step that keeps failing, with another step between the tries.
+        let mut guard = RepeatGuard::default();
+        let (write, read) = (r#"{"path":"a.lua","content":"x"}"#, r#"{"path":"a.lua"}"#);
+        for _ in 0..2 {
+            assert!(guard.check("write_file", write).is_none());
+            guard.ran("write_file", write, false);
+            assert!(guard.check("read_file", read).is_none());
+            guard.ran("read_file", read, false);
+        }
+        assert!(guard.check("write_file", write).is_some_and(|(out, _, _)| out.contains("failed twice")));
+        // A change already made, asked for again and again with a read in between.
+        let mut again = RepeatGuard::default();
+        let edit = r#"{"path":"a.lua","target":"x","replacement":"y"}"#;
+        assert!(again.check("edit_file", edit).is_none());
+        again.applied("edit_file", edit);
+        again.ran("edit_file", edit, true);
+        for _ in 0..2 {
+            let refused = again.check("edit_file", edit).expect("already applied");
+            assert!(refused.0.contains("already applied"));
+            again.ran("edit_file", edit, refused.1);
+            assert!(again.check("read_file", read).is_none());
+            again.ran("read_file", read, true);
+            assert!(!again.take_tripped());
+        }
+        assert!(again.check("edit_file", edit).is_some_and(|(out, _, _)| out.contains("failed twice")));
+        assert!(again.take_tripped());
+        // Once a file has changed, what failed before may work, so it may be tried again.
+        guard.ran("edit_file", r#"{"path":"b.lua"}"#, true);
+        assert!(guard.check("write_file", write).is_none());
+        // Reading a file again is not a loop by itself: files change.
+        let mut guard = RepeatGuard::default();
+        for _ in 0..2 {
+            assert!(guard.check("read_file", read).is_none());
+            guard.ran("read_file", read, true);
+            assert!(guard.check("list_dir", "{}").is_none());
+            guard.ran("list_dir", "{}", true);
+        }
+        assert!(guard.check("read_file", read).is_none());
+    }
+
+    #[test]
+    fn with_no_test_server_the_built_in_model_is_told_to_write_the_script() {
+        let services = services(false);
+        let (base_url, seen) = fake_model(vec![calls("run_server_command", json!({ "command": "/pos" })), says("Here is the script.")]);
+        let mut ask = request("Print the player's coords when they type /pos.", "build");
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "slm", false);
+        let res = run_openai_compat_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 12).unwrap();
+        assert_eq!(res.reply, "Here is the script.");
+        let seen = seen.lock().unwrap();
+        let last = seen[1]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"].as_str().unwrap().contains("Do not ask the user to start it"), "{last}");
+        assert!(seen[1].get("tools").is_some(), "it still has every tool to write the script with");
+    }
+
+    #[test]
+    fn what_the_model_wrote_itself_does_not_vouch_for_its_names() {
+        let mut review = AnswerReview::default();
+        let wrote = vec!["C:/srv/resources/x/client.lua".to_string()];
+        note_given(&mut review, "write_file", r#"{"path":"client.lua"}"#, "not a native: GetVehicleParentTrain", &wrote);
+        note_given(&mut review, "read_file", r#"{"path":"resources/x/client.lua"}"#, "GetVehicleParentTrain(c)", &wrote);
+        note_given(&mut review, "read_file", r#"{"path":"resources/x/shared.lua"}"#, "function GetStableHorseFor(src) end", &wrote);
+        let services = services(true);
+        let reply = "Call `GetVehicleParentTrain(c)` and your `GetStableHorseFor(src)`.".to_string();
+        let Reviewed::Correct(ask) = review.check(reply, &services.redlookup, None, &wrote, true) else { panic!("should be corrected") };
+        assert!(ask.contains("GetVehicleParentTrain") && !ask.contains("GetStableHorseFor"), "{ask}");
+    }
+
+    #[test]
+    fn a_question_is_told_apart_from_a_job() {
+        for question in ["How do I spawn a horse?", "why does this crash", "What is the hash for a cattleman?", "is there a native for rain?", "My blip is gone, any idea?"] {
+            assert!(asks_a_question(question), "{question}");
+        }
+        for job in ["Add a /pos command that prints my coords.", "Can you fix the blip in client.lua?", "Please write a wagon spawner", "Spawn a wagon in front of the player."] {
+            assert!(!asks_a_question(job), "{job}");
+        }
+        // The built-in model is told; other models work it out.
+        let mut ask = request("How do I spawn a horse?", "build");
+        assert!(build_user_context(&ask, "").contains("The user is asking a question"));
+        assert!(!build_user_context(&request("Add a /pos command", "build"), "").contains("asking a question"));
+        ask.provider = "anthropic".into();
+        assert!(!build_user_context(&ask, "").contains("asking a question"));
+    }
+
+    #[test]
+    fn a_turn_with_no_folder_open_says_so_up_front() {
+        let mut ask = request("write me a hello script", "build");
+        assert!(build_user_context(&ask, "").starts_with("No folder is open in Scout IDE"));
+        ask.workspace_root = Some("C:/servers/mine".into());
+        assert!(build_user_context(&ask, "").starts_with("Workspace: C:/servers/mine"));
+    }
+
+    #[test]
+    fn a_reply_that_saved_nothing_says_so() {
+        let trace = |tool: &str, ok: bool| AgentToolTrace { observation:None, tool: tool.into(), args: String::new(), summary: String::new(), ok };
+        let (_, budget) = compact_chat_history(&[], "slm", false);
+        let mut res = AgentTurnResponse {
+            reply: "Done: I created client/main.lua.".into(),
+            traces: vec![trace("redlookup_search", true), trace("write_file", false), trace("write_file", false)],
+            edited_files: Vec::new(),
+            checkpoints: Vec::new(),
+            budget,
+            model_notes: None,
+            provider_used: "Scout 1.0".into(),
+        };
+        let note = nothing_saved_note(&res).expect("two failed saves and nothing changed");
+        assert!(note.contains("No files were changed in this turn: the 2 steps that tried to save did not work"), "{note}");
+        // One save that worked, or no attempt at all, and there is nothing to add.
+        res.traces.push(trace("edit_file", true));
+        assert!(nothing_saved_note(&res).is_none());
+        res.traces.clear();
+        assert!(nothing_saved_note(&res).is_none());
+    }
+
+    #[test]
+    fn a_saved_file_with_a_made_up_native_is_reported_to_the_model() {
+        let services = services(true);
+        let folder = std::env::temp_dir().join(format!("scout_verify_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = folder.to_string_lossy().to_string();
+        let lua = "local parent = GetVehicleParentTrain(carriage)\nlocal coords = GetEntityCoords(PlayerPedId())\n";
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let verify = post_edit_verify_lua("client.lua", lua, Some(&root), &services.redlookup, &move |ev| seen2.lock().unwrap().push(ev.message));
+        assert_eq!(verify["not_natives"], json!(1));
+        let note = verify["natives_note"].as_str().unwrap();
+        assert!(note.contains("`GetVehicleParentTrain`: not a native") && !note.contains("GetEntityCoords"), "{note}");
+        assert!(seen.lock().unwrap().iter().any(|m| m.contains("1 name(s) that are not natives")));
+        // A clean file has nothing to report.
+        let clean = post_edit_verify_lua("client.lua", "local coords = GetEntityCoords(PlayerPedId())\n", Some(&root), &services.redlookup, &|_| {});
+        assert_eq!(clean["not_natives"], json!(0));
+        assert!(clean["natives_note"].is_null());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_says_what_is_close() {
+        let services = services(true);
+        let text = search_results_text("zzqx", &[], &services);
+        assert!(text.contains("Nothing in RedLookup matches 'zzqx'") && text.contains("tell the user so"), "{text}");
+    }
+
+    fn says(text: &str) -> Value {
+        json!({ "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": text } }] })
+    }
+
+    #[test]
+    fn a_reply_with_a_made_up_native_is_sent_back_once() {
+        let services = services(true);
+        let bad = "Detach it with `GetVehicleParent(carriage)` and `DETACH_VEHICLE_FROM_TRAIN`.";
+        let good = "No native re-attaches a carriage. `_DETACH_WAGON_ENTITY_FROM_TRAIN` (`0x54CBDD6E1B4CB4DF`) detaches one.";
+        let (base_url, seen) = fake_model(vec![says(bad), says(good)]);
+        let mut ask = request("how do I re-attach a carriage to a train?", "build");
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "slm", false);
+
+        let res = run_openai_compat_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 12).unwrap();
+
+        assert_eq!(res.reply, good, "the corrected answer is what the user sees");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let sent = seen[1]["messages"].as_array().unwrap();
+        let (answer, check) = (&sent[sent.len() - 2], &sent[sent.len() - 1]);
+        assert_eq!((answer["role"].as_str(), answer["content"].as_str()), (Some("assistant"), Some(bad)));
+        let check = check["content"].as_str().unwrap();
+        assert!(check.contains("`GetVehicleParent`: not a native"), "{check}");
+        assert!(check.contains("`DETACH_VEHICLE_FROM_TRAIN`") && check.contains("_DETACH_WAGON_ENTITY_FROM_TRAIN 0x54CBDD6E1B4CB4DF"), "{check}");
+    }
+
+    #[test]
+    fn a_native_still_made_up_after_that_is_pointed_out_to_the_user() {
+        let services = services(true);
+        let bad = "Use `GetVehicleParent(carriage)`.";
+        let (base_url, seen) = fake_model(vec![says(bad), says(bad)]);
+        let mut ask = request("how do I re-attach a carriage to a train?", "build");
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "slm", false);
+
+        let res = run_openai_compat_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 12).unwrap();
+
+        assert!(res.reply.starts_with(bad), "{}", res.reply);
+        assert!(res.reply.contains("Scout could not find this in RedLookup") && res.reply.contains("`GetVehicleParent`"), "{}", res.reply);
+        assert_eq!(seen.lock().unwrap().len(), 2, "one correction, not a loop of them");
+    }
+
+    #[test]
+    fn what_the_user_wrote_is_never_sent_back_as_made_up() {
+        let services = services(true);
+        let reply = "Your `GetStableHorseForPlayer(src)` returns nil when the player has no horse; check for that first.";
+        let (base_url, seen) = fake_model(vec![says(reply)]);
+        let mut ask = request("why does GetStableHorseForPlayer(src) crash?", "build");
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "slm", false);
+        let res = run_openai_compat_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 12).unwrap();
+        assert_eq!(res.reply, reply);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn claude_gets_the_same_check() {
+        let services = services(true);
+        let text = |t: &str| json!({ "model": "claude-test", "stop_reason": "end_turn", "content": [{ "type": "text", "text": t }] });
+        let good = "Use `GET_TRAIN_CARRIAGE` (`0xD0FB093A4CDB932C`).";
+        let (base_url, seen) = fake_model(vec![text("Use `GetVehicleParent(carriage)`."), text(good)]);
+        let mut ask = request("how do I get a train's carriage?", "build");
+        ask.provider = "anthropic".into();
+        ask.model = "claude-test".into();
+        ask.api_key = Some("test-key".into());
+        ask.base_url = Some(base_url);
+        let (_, budget) = compact_chat_history(&[], "anthropic", false);
+
+        let res = run_anthropic_loop(&ask, "system", &[], budget, &services, &|_| {}, false, 12).unwrap();
+
+        assert_eq!(res.reply, good);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let sent = seen[1]["messages"].as_array().unwrap();
+        assert_eq!(sent[sent.len() - 2]["role"], "assistant");
+        assert!(sent[sent.len() - 1]["content"].as_str().unwrap().contains("`GetVehicleParent`: not a native"));
+    }
+
+    /// (name, request, a word the answer has to be about)
+    const EVAL_QUESTIONS: [(&str, &str, &str); 10] = [
+        ("train", "I'm working on a script around trains. How can I re-attach a carriage to a train, or make a carriage move on its own? Teleporting it down the track works but you cannot walk inside while it moves.", "train"),
+        ("horse", "How do I spawn a horse next to the player that they can ride?", "horse"),
+        ("blip", "How do I add a map blip for my shop at some coords and give it a name?", "blip"),
+        ("prompt", "Show a 'Press G to open' prompt when the player is near a door, and run my function when they press it.", "prompt"),
+        ("weather", "How do I set the weather to rain for everyone on the server?", "rain"),
+        ("invincible", "How do I make the player's ped invincible while they are in my safe zone?", "invincib"),
+        ("coords", "Print the player's coords and heading when they type /pos.", "coord"),
+        ("weapon", "Give the player a cattleman revolver with 12 bullets from a server command.", "weapon"),
+        ("noon", "How do I freeze the time of day at noon for all players?", "time"),
+        ("wagon", "Spawn a wagon with two horses hitched to it in front of the player.", "wagon"),
+    ];
+
+    /// Prints the natives each eval question is given: `cargo test show_eval_hints -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints, checks nothing"]
+    fn show_eval_hints() {
+        let services = services(true);
+        for (name, prompt, _) in EVAL_QUESTIONS {
+            println!("== {name}: {prompt}\n{}", native_hints(&request(prompt, "build"), &services));
+        }
+    }
+
+    /// Scores a model on RedM questions through the real loop: did it answer, in how many
+    /// steps, and how many natives in the answer are not real.
+    /// `SCOUT_EVAL_URL=http://127.0.0.1:47322/v1 cargo test live_eval -- --ignored --nocapture`
+    /// Other models: SCOUT_EVAL_PROVIDER (slm | custom | openrouter | gemini | anthropic),
+    /// SCOUT_EVAL_MODEL, SCOUT_EVAL_KEY. SCOUT_EVAL_RUNS (default 2). SCOUT_EVAL_REVIEW=off
+    /// switches the answer check off, to see what it changes.
+    #[test]
+    #[ignore = "needs a model to talk to; set SCOUT_EVAL_URL"]
+    fn live_eval() {
+        let Ok(base_url) = std::env::var("SCOUT_EVAL_URL") else { return };
+        let services = services(true);
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let provider = env("SCOUT_EVAL_PROVIDER").unwrap_or_else(|| "slm".into());
+        let runs: usize = env("SCOUT_EVAL_RUNS").and_then(|v| v.parse().ok()).unwrap_or(2);
+        let review_off = env("SCOUT_EVAL_REVIEW").as_deref() == Some("off");
+        REVIEW_OFF.store(review_off, Ordering::Relaxed);
+        let only = env("SCOUT_EVAL_ONLY");
+
+
+        println!("provider={provider} review={} runs={runs}", if review_off { "off" } else { "on" });
+        println!("{:<11} {:>3} {:>5} {:>6} {:>9} {:>7} {:>6}  doubtful names left in the answer", "question", "run", "steps", "chars", "answered", "fixed", "doubts");
+        let (mut total, mut answered_n, mut clean_n, mut doubts_n, mut fixed_n, mut steps_n) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        for (name, prompt, about) in EVAL_QUESTIONS {
+            if only.as_deref().is_some_and(|o| o != name) {
+                continue;
+            }
+            for run in 1..=runs {
+                // A small server folder to work in, as a user would have open.
+                let folder = std::env::temp_dir().join(format!("scout_eval_{}_{}_{}", std::process::id(), name, run));
+                let _ = std::fs::remove_dir_all(&folder);
+                std::fs::create_dir_all(folder.join("resources").join("my_script").join("client")).unwrap();
+                std::fs::create_dir_all(folder.join("resources").join("my_script").join("server")).unwrap();
+                let res_dir = folder.join("resources").join("my_script");
+                std::fs::write(res_dir.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'rdr3'\nrdr3_warning 'I acknowledge that this is a prerelease build of RedM, and I am aware my resources *will* become incompatible once RedM ships.'\nlua54 'yes'\n\nclient_scripts { 'client/main.lua' }\nserver_scripts { 'server/main.lua' }\n").unwrap();
+                std::fs::write(res_dir.join("client").join("main.lua"), "-- client side of my_script\n").unwrap();
+                std::fs::write(res_dir.join("server").join("main.lua"), "-- server side of my_script\n").unwrap();
+                let root = folder.to_string_lossy().to_string();
+
+                let mut ask = request(prompt, "build");
+                ask.provider = provider.clone();
+                ask.workspace_root = if env("SCOUT_EVAL_NO_FOLDER").is_some() { None } else { Some(root.clone()) };
+                ask.base_url = Some(base_url.clone());
+                ask.api_key = env("SCOUT_EVAL_KEY");
+                if let Some(model) = env("SCOUT_EVAL_MODEL") {
+                    ask.model = model;
+                }
+                let fixed = Arc::new(AtomicBool::new(false));
+                let fixed2 = fixed.clone();
+                let on_event = move |ev: AgentStreamEvent| {
+                    if ev.message.starts_with("The answer named a native") {
+                        fixed2.store(true, Ordering::Relaxed);
+                    }
+                };
+                let (reply, steps, files) = match run_agent_loop(ask, &services, &on_event, false) {
+                    Ok(r) => {
+                        if env("SCOUT_EVAL_SHOW").is_some() {
+                            for t in &r.traces {
+                                println!("    {} {} {} -> {}", if t.ok { "ok " } else { "ERR" }, t.tool, t.args, t.summary);
+                            }
+                        }
+                        (r.reply, r.traces.len(), r.edited_files)
+                    }
+                    Err(e) => (format!("ERROR: {e}"), 0, Vec::new()),
+                };
+                // What the model saved counts as much as what it said.
+                let saved: Vec<(String, String)> = files
+                    .iter()
+                    .filter_map(|f| {
+                        let path = if std::path::Path::new(f).is_absolute() { PathBuf::from(f) } else { folder.join(f) };
+                        std::fs::read_to_string(&path).ok().map(|text| (f.clone(), text))
+                    })
+                    .collect();
+                let body = reply.split("\n\n---\n_").next().unwrap_or("");
+                let mut doubts = answer_check::doubtful_natives(body, prompt, &services.redlookup);
+                for (path, text) in &saved {
+                    doubts.extend(answer_check::doubtful_natives_in_file(text, path, Some(&root), &services.redlookup));
+                }
+                let said_or_saved = format!("{} {}", reply, saved.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ")).to_lowercase();
+                let answered = !reply.starts_with("Scout stopped after")
+                    && !reply.starts_with("ERROR")
+                    && !reply.contains("No files were changed in this turn")
+                    && said_or_saved.contains(about);
+                total += 1;
+                answered_n += answered as usize;
+                clean_n += (answered && doubts.is_empty()) as usize;
+                doubts_n += doubts.len();
+                fixed_n += fixed.load(Ordering::Relaxed) as usize;
+                steps_n += steps;
+                let names: Vec<&str> = doubts.iter().map(|d| d.written.as_str()).collect();
+                println!(
+                    "{:<11} {:>3} {:>5} {:>6} {:>9} {:>7} {:>6}  {}",
+                    name,
+                    run,
+                    steps,
+                    reply.len(),
+                    if answered { "yes" } else { "NO" },
+                    if fixed.load(Ordering::Relaxed) { "yes" } else { "-" },
+                    doubts.len(),
+                    names.join(", ")
+                );
+                if env("SCOUT_EVAL_SHOW").is_some() {
+                    println!("{reply}\n");
+                    for (path, text) in &saved {
+                        println!("--- saved {path}\n{}\n", text.chars().take(1200).collect::<String>());
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&folder);
+            }
+        }
+        println!(
+            "\nTOTAL {total} runs: answered {answered_n}, answered with no doubtful native {clean_n}, doubtful natives left {doubts_n}, corrections asked {fixed_n}, steps {steps_n}"
+        );
+        REVIEW_OFF.store(false, Ordering::Relaxed);
+    }
+
+    /// Replays the question the built-in model once answered with a hash from its own
+    /// instructions, through the real loop and the model running on this computer.
+    /// `SCOUT_LIVE_SLM_URL=http://127.0.0.1:47322/v1 cargo test live_builtin -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs the built-in model running; set SCOUT_LIVE_SLM_URL"]
+    fn live_builtin_model_answers_the_train_question() {
+        let Ok(base_url) = std::env::var("SCOUT_LIVE_SLM_URL") else { return };
+        let services = services(true);
+        let first = "given your redm kknowledge, how would you resolve this issue? Hello, I am currently working on a script that revolves around trains, I've been stuck for a few days trying to find a way to re-attach a carriage to a train or force a carriage to move independently in the hope of creating a custom train configuration with different carriages. The only functioning way I've found so far, to get any sort of movement is through the use of teleporting the carriage down the railroad every few milliseconds over short distances, this achieves the appearance of a moving carriage but trying to walk inside of the carriage while it is moving is a whole different issue. Any suggestions or help would be appreciated, thanks.";
+        let runs: usize = std::env::var("SCOUT_LIVE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        for (label, prompt) in [("first message", first), ("follow-up", "did you not read my message? how do I resolve the train cart issue?")] {
+            for run in 1..=runs {
+                let mut ask = request(prompt, "plan");
+                ask.base_url = Some(base_url.clone());
+                ask.active_file_path = Some("playground/client/welcome.lua".into());
+                ask.active_file_content = Some("-- Welcome to Scout IDE\nprint('hello from Scout')\n".into());
+                if label == "follow-up" {
+                    ask.history = vec![
+                        AgentMessage { role: "user".into(), content: first.into() },
+                        AgentMessage { role: "assistant".into(), content: "`0x283978A15512B2FE` is `_SET_RANDOM_OUTFIT_VARIATION` (PED, client, RDR3, returns void). Pass the ped and true to make it render with random outfit variation.".into() },
+                    ];
+                }
+                let system = build_system_prompt(&ask, &services, false);
+                let (history, budget) = compact_chat_history(&ask.history, "slm", false);
+                let res = run_openai_compat_loop(&ask, &system, &history, budget, &services, &|_| {}, false, 12).unwrap();
+                println!("=== {label}, run {run}: {} steps", res.traces.len());
+                for t in &res.traces {
+                    println!("  {} {} {} -> {}", if t.ok { "ok " } else { "ERR" }, t.tool, t.args, t.summary);
+                }
+                println!("{}\n", res.reply);
+                assert!(!res.reply.starts_with("Scout stopped after"), "ran out of steps");
+                let lower = res.reply.to_lowercase();
+                assert!(lower.contains("train") || lower.contains("carriage"), "the answer is not about the question");
+            }
+        }
     }
 }

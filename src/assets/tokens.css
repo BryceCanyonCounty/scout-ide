@@ -49,7 +49,8 @@
   --text2: #d6d0c6;
   --text3: #b8b2a8;
   --muted: #a39e95;
-  --faint: #7d776e;
+  --faint: #958f86;
+  --accent-ink: color-mix(in srgb, var(--acc) 84%, #fff);
 
   --ok: #9fd8ae;
   --ok-bg: #1d2a20;
@@ -86,8 +87,9 @@
   --text: #1e1b17;
   --text2: #3a352f;
   --text3: #57514a;
-  --muted: #6b655d;
-  --faint: #8a837a;
+  --muted: #5e584f;
+  --faint: #686157;
+  --accent-ink: color-mix(in srgb, var(--acc) 54%, #120f0d);
 
   --ok: #1f6b36;
   --ok-bg: #e6f4ea;
@@ -141,6 +143,15 @@
   --acc-border: rgba(180, 140, 232, 0.42);
   --on-acc: #181026;
 }
+
+/* Light backgrounds need darker versions of each swatch for text and fills.
+   Keep the original hues for selected-row tints and map pins. */
+:root[data-theme='light'][data-accent] { --on-acc: #fff; --accent-ink: var(--acc); }
+:root[data-theme='light'][data-accent='saloon'] { --acc: #953731; }
+:root[data-theme='light'][data-accent='gold'] { --acc: #7c4c09; }
+:root[data-theme='light'][data-accent='sage'] { --acc: #256247; }
+:root[data-theme='light'][data-accent='sky'] { --acc: #285789; }
+:root[data-theme='light'][data-accent='dusk'] { --acc: #664099; }
 
 :root[data-density='compact'] {
   --row-pad: 4px;

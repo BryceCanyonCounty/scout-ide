@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import StartupReview from './StartupReview.vue'
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import {
   GitFork,
@@ -49,6 +50,9 @@ import {
 const props = defineProps<{
   workspaceRoot: string | null;
   resources: ResourceInfo[];
+  preferredTarget?:string|null
+  changedPaths?:string[]
+  dirtyPaths?:string[]
 }>();
 
 const emit = defineEmits<{
@@ -507,46 +511,67 @@ const targetOptions = computed(() => {
     });
   }
   for (const r of props.resources) {
-    opts.push({ label: `Resource: ${r.name}`, path: r.path });
+    if(!opts.some(o=>o.path===r.path))opts.push({ label: r.name, path: r.path });
   }
   return opts;
 });
 
-watch(
-  targetOptions,
-  (opts) => {
-    if (!selectedTargetDir.value && opts.length > 0) {
-      selectedTargetDir.value = opts[opts.length > 1 ? 1 : 0].path;
-    }
-  },
-  { immediate: true }
-);
+const normal=(s:string)=>s.toLowerCase().replace(/\\/g,'/').replace(/\/+$/,'')
+const affected=(paths:string[]|undefined)=>paths?.some(p=>normal(p)===normal(selectedTargetDir.value)||normal(p).startsWith(normal(selectedTargetDir.value)+'/'))
+const unsaved=computed(()=>affected(props.dirtyPaths))
+const changed=ref(false)
+let runId=0
+function expire(disk=false){
+  ++runId
+  auditReport.value=null
+  lastZip.value=null
+  auditing.value=false
+  changed.value=disk
+}
+watch(()=>props.preferredTarget,preferred=>{
+  const match=preferred && targetOptions.value.find(o=>normal(o.path)===normal(preferred))
+  if(match)selectedTargetDir.value=match.path
+})
+watch(targetOptions,opts=>{
+  if(!opts.some(o=>o.path===selectedTargetDir.value)){
+    selectedTargetDir.value=opts.find(o=>props.preferredTarget&&normal(o.path)===normal(props.preferredTarget))?.path ??
+      opts.find(o=>o.path!==props.workspaceRoot)?.path ?? opts[0]?.path ?? ''
+  }
+},{immediate:true})
+watch(selectedTargetDir,()=>{expire();if(activeSubTab.value==='release')void runAudit()},{flush:'sync'})
+watch(()=>props.changedPaths,paths=>{if(affected(paths))expire(true)},{flush:'sync'})
+watch(unsaved,()=>expire(true),{flush:'sync'})
 
 async function runAudit() {
-  const target = selectedTargetDir.value || props.workspaceRoot;
-  if (!target) {
-    emit('toast', 'Open your server folder first.');
-    return;
-  }
+  const target = selectedTargetDir.value
+  if (!target || unsaved.value) return
+  expire()
+  const id = runId
   auditing.value = true;
   try {
-    auditReport.value = await backend.auditRelease(target);
+    const report = await backend.auditRelease(target);
+    if(id===runId && selectedTargetDir.value===target && normal(report.target_dir)===normal(target))auditReport.value=report
   } catch (err) {
-    emit('toast', `Could not check ${baseName(target)} for problems. ${friendlyError(err)}`);
+    if(id===runId)emit('toast', `Could not check ${baseName(target)}. ${friendlyError(err)}`);
   } finally {
-    auditing.value = false;
+    if(id===runId)auditing.value=false
   }
 }
 
 async function buildReleaseZip() {
-  const target = selectedTargetDir.value || props.workspaceRoot;
-  if (!target) return;
+  const target = selectedTargetDir.value
+  const digest = auditReport.value?.digest
+  if (!target||!digest||unsaved.value||packaging.value) return
+  const id=runId
   packaging.value = true;
   try {
-    lastZip.value = await backend.packageResourceZip(target);
-    emit('toast', `Created ${baseName(lastZip.value.zip_path)} with ${fileCount(lastZip.value.files_included)}.`);
+    const archive = await backend.packageResourceZip(target,digest);
+    if(archive.digest!==digest)throw new Error('Archive does not match the package check.')
+    if(id!==runId)return
+    // The resource-scoped status banner is cleared on target or content changes.
+    lastZip.value=archive
   } catch (err) {
-    emit('toast', `Could not create the zip. ${friendlyError(err)}`);
+    if(id===runId){expire(true);emit('toast', `Could not create the zip. ${friendlyError(err)}`)}
   } finally {
     packaging.value = false;
   }
@@ -580,9 +605,9 @@ const scoreVerdict = computed(() => {
   const tone = report.score >= 85 ? 'good' : report.score >= 60 ? 'warn' : 'bad';
   const label =
     report.issues.length === 0
-      ? 'Ready to release'
+      ? report.digest ? 'Package files checked' : 'Sample score'
       : tone === 'good'
-        ? 'Nearly ready'
+        ? 'Review package notes'
         : tone === 'warn'
           ? 'Needs attention'
           : 'Not ready yet';
@@ -642,7 +667,7 @@ watch(
 );
 onMounted(() => {
   loadGit();
-  if (selectedTargetDir.value) runAudit();
+  if (activeSubTab.value === 'release' && selectedTargetDir.value) void runAudit();
 });
 </script>
 
@@ -1228,9 +1253,9 @@ onMounted(() => {
         <button
           type="button"
           class="rel-btn"
-          :disabled="auditing"
+          :disabled="auditing || unsaved || packaging || !selectedTargetDir"
           :aria-busy="auditing"
-          title="Look for missing manifest lines, escrow settings and leaked passwords or keys"
+          title="Look for missing required manifest lines, escrow settings and leaked passwords or keys"
           @click="runAudit"
         >
           <ShieldCheck :size="13" aria-hidden="true" /> {{ auditing ? 'Checking…' : 'Check for Problems' }}
@@ -1238,7 +1263,7 @@ onMounted(() => {
         <button
           type="button"
           class="rel-btn primary"
-          :disabled="packaging || !selectedTargetDir"
+          :disabled="packaging || !auditReport?.digest || unsaved || auditing"
           :aria-busy="packaging"
           title="Pack this into a zip file you can upload or share"
           @click="buildReleaseZip"
@@ -1247,11 +1272,14 @@ onMounted(() => {
         </button>
       </div>
 
+      <p v-if="auditing" class="release-notice" role="status">Checking files in {{ selectedTargetDir }}…</p>
+      <p v-if="unsaved" class="release-notice" role="status">Save your changes in this resource before checking the package.</p>
+      <p v-else-if="changed" class="release-notice" role="status">Files changed. Check this version before building a ZIP.</p>
       <div v-if="lastZip" class="zip-banner" role="status">
         <CheckCircle2 :size="15" class="ok" aria-hidden="true" />
         <div>
           <strong>Zip created</strong>
-          <span>{{ lastZip.zip_path }} · {{ fileCount(lastZip.files_included) }} · {{ formatSize(lastZip.size_bytes) }}</span>
+          <span>{{ lastZip.zip_path }} · {{ fileCount(lastZip.files_included) }} · {{ formatSize(lastZip.size_bytes) }} · SHA-256 {{ lastZip.archive_sha256 }}</span>
         </div>
         <button type="button" class="sm-btn" @click="revealZip">
           <FolderOpen :size="12" aria-hidden="true" /> Reveal in File Explorer
@@ -1259,6 +1287,7 @@ onMounted(() => {
       </div>
 
       <div v-if="auditReport" class="rel-grid">
+        <span class="sr-only" role="status">{{ auditReport.resource_name }} · {{ scoreVerdict.label }} · {{ auditReport.score }} out of 100.</span>
         <div class="score-card">
           <div class="score-box">
             <div
@@ -1274,10 +1303,19 @@ onMounted(() => {
           <div class="score-meta">
             <h3>{{ auditReport.resource_name }}</h3>
             <p>
-              {{ fileCount(auditReport.file_count) }} checked. This shows how ready it is to sell on Tebex or
-              upload to Cfx escrow.
+              {{ auditReport.digest?fileCount(auditReport.file_count)+' checked on disk':'Browser sample only' }}. In-game behavior, database installation and framework versions remain untested.
             </p>
-            <p class="score-help">The score is out of 100. It starts at 100 and drops for each problem found below.</p>
+            <details v-if="auditReport.digest" class="install-steps">
+              <summary>Install order and package version</summary>
+              <ol>
+                <li>Extract {{ auditReport.resource_name }} into the server’s resources folder.</li>
+                <li v-if="auditReport.dependencies.length">Start dependencies first · {{ auditReport.dependencies.join(', ') }}</li>
+                <li v-else>No literal dependencies detected. Check dynamic imports.</li>
+                <li v-if="auditReport.migrations.length">Review SQL files on a database copy. Apply the required migrations in order, skipping rollback scripts. {{ auditReport.migrations.join(', ') }}</li>
+                <li>Add <code>ensure {{ auditReport.resource_name }}</code> to the test server configuration. To disable it, remove the line and stop the resource. Database changes need their own rollback.</li>
+              </ol>
+              <code>{{ auditReport.target_dir }} · SHA-256 {{ auditReport.digest }}</code>
+            </details>
             <div class="score-pills">
               <span
                 v-for="c in auditChecks"
@@ -1294,10 +1332,17 @@ onMounted(() => {
           </div>
         </div>
 
+        <details v-if="auditReport.digest" class="issues-card contents">
+          <summary>Package contents · {{ auditReport.included.length }} files · {{ auditReport.excluded.length }} exclusions</summary>
+          <p>Scout {{ auditReport.version }} · Includes files as saved on disk. Review sensitive data and untested dependencies before sharing.</p>
+          <code v-for="path in auditReport.included" :key="path">+ {{ path }}</code>
+          <code v-for="path in auditReport.excluded" :key="path">Excluded · {{ path }}</code>
+        </details>
+        <StartupReview v-if="auditReport.digest" :key="auditReport.digest" :report="auditReport" :dirty="dirtyPaths" :changes="changedPaths" />
         <div class="issues-card">
           <h4>Problems found ({{ auditReport.issues.length }})</h4>
           <div v-if="auditReport.issues.length === 0" class="ok-banner">
-            <CheckCircle2 :size="15" aria-hidden="true" /> No problems found. Ready to release.
+            <CheckCircle2 :size="15" aria-hidden="true" /> No issues detected in the package checks.
           </div>
           <button
             v-for="(iss, idx) in auditReport.issues"
@@ -1318,10 +1363,10 @@ onMounted(() => {
           </button>
         </div>
       </div>
-      <p v-else-if="!auditing" class="rel-empty">
+      <p v-else-if="!auditing && !changed && !unsaved" class="rel-empty">
         {{
           workspaceRoot
-            ? 'Press Check for Problems to see whether this is ready to release.'
+            ? 'Choose Check for Problems to review the files in this package.'
             : 'Open your server folder first. Then you can check a resource and pack it into a zip.'
         }}
       </p>
@@ -1330,6 +1375,12 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.release-notice,.install-steps{font-size:13px;line-height:1.55;overflow-wrap:anywhere;padding:6px 10px;color:var(--text-1)}
+.install-steps summary{cursor:pointer;color:var(--accent)}
+.contents code{display:block;overflow-wrap:anywhere;line-height:1.6}
+.contents summary{cursor:pointer;font-size:13px}
+.score-meta{min-width:0;overflow-wrap:anywhere}
+.zip-banner span{overflow-wrap:anywhere}
 .gr-shell {
   display: flex;
   flex-direction: column;
@@ -1777,6 +1828,15 @@ onMounted(() => {
   cursor: pointer;
 }
 .rel-btn.primary { background: var(--accent); border-color: var(--accent); color: #140f0f; }
+.rel-btn:disabled {
+  border-color: var(--line2);
+  color: var(--muted);
+  background: transparent;
+  cursor: not-allowed;
+}
+@media (forced-colors: active) {
+  .rel-btn:disabled { color: GrayText; border-color: GrayText; }
+}
 .zip-banner {
   display: flex;
   align-items: center;

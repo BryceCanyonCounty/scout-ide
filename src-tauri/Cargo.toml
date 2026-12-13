@@ -17,6 +17,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tempfile = "3"
+notify = "8"
+tree-sitter = "0.27.2"
+tree-sitter-lua = "0.5.0"
+semver = "1"
+portable-pty = "0.9"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
@@ -60,6 +66,11 @@ verifier = []
 name = "scout-verifier"
 path = "src/bin/scout-verifier.rs"
 required-features = ["verifier"]
+
+# A typical GGUF is over 3 GB. Keep its streaming checksum fast in desktop dev
+# and integration tests without disabling checks or optimizing the app itself.
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

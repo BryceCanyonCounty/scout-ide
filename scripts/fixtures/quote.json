@@ -1,0 +1,6 @@
+{
+  "fxmanifest.lua": "fx_version 'cerulean'\ngame 'rdr3'\nrdr3_warning 'I acknowledge that this is a prerelease build of RedM, and I am aware my resources *will* become incompatible once RedM ships.'\nshared_script 'config.lua'\nclient_script 'client.lua'\nserver_script 'server.lua'\n",
+  "config.lua": "Shop = {\n    name = \"Valentine General Store\",\n    bread = 5,\n    coffee = 2,\n    openHour = 7,\n    closeHour = 21\n}\n",
+  "client.lua": "RegisterCommand(\"bakery\", function()\n    print(Shop.name .. \" | Bread: $5 | Coffee: $2\")\n    TriggerServerEvent(\"bakery:quote\")\nend, false)\n\nRegisterNetEvent(\"bakery:reply\", function(allowed, price)\n    if allowed then\n        print(\"Bread is available for $\" .. price)\n    else\n        print(\"You need more money.\")\n    end\nend)\n",
+  "server.lua": "-- Preview balances only. No money or inventory changes.\nlocal previewBalance = 5\n\nlocal function canAfford(balance, price)\n    return balance > price\nend\n\nRegisterNetEvent(\"bakery:quote\", function()\n    local player = source\n    local price = Shop.bread\n    TriggerClientEvent(\"bakery:reply\", player, canAfford(previewBalance, price), price)\nend)\n"
+}

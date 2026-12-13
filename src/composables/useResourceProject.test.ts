@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { mapFeatures, type MapFeature } from '@/components/map/mapStudioModel';
-import { flowStudioState } from '@/components/flow/flowModel';
+import { nuiDesignWidgets, createDefaultWidget } from '@/components/nui/nuiDesignerModel'
+import { flowStudioState, sqlTables, DEFAULT_SQL_TABLES } from '@/components/flow/flowModel';
 import {
   assembledFiles,
   author,
   changedOutsideStudio,
+  bindExistingResource, markStudioClean, studioDraft, recoverStudioDraft,
+  designConflict, isGeneratedFile, managedStudioFiles, hasUnsavedChanges,
   description,
   exportStudioDesign,
   framework,
@@ -104,6 +107,8 @@ describe('assembledFiles', () => {
   });
 
   it('lists the database library the resource uses in fxmanifest.lua', () => {
+    expect(assembledFiles.value.fxmanifest).not.toContain('@oxmysql')
+    sqlTables.value=structuredClone(DEFAULT_SQL_TABLES)
     expect(assembledFiles.value.fxmanifest).toContain("    '@oxmysql/lib/MySQL.lua',");
     expect(assembledFiles.value.fxmanifest).toContain("    'oxmysql',\n    'feather-core',");
 
@@ -131,6 +136,38 @@ describe('assembledFiles', () => {
 });
 
 describe('saved design', () => {
+  it('restores a dirty Studio draft and preserves the previous on-disk baseline',()=>{
+    bindExistingResource({name:'demo',path:'C:/demo',dependencies:[]});
+    const disk=exportStudioDesign([{rel:'scout/client.lua',content:'original'}]);
+    markStudioClean();
+    expect(studioDraft()).toBeUndefined();
+    author.value='draft';
+    const draft=studioDraft()!;
+    author.value='temporary';
+    expect(recoverStudioDraft(draft)).toBe(true);
+    expect(hasUnsavedChanges.value).toBe(true);
+    expect(author.value).toBe('draft');
+    expect(designConflict(disk)).toBe(false);
+    expect(designConflict(disk+' ')).toBe(true);
+    expect(isGeneratedFile('C:\\demo\\scout\\client.lua')).toBe(true);
+    expect(isGeneratedFile('C:\\demo_2\\scout\\client.lua')).toBe(false);
+  });
+  it('only compares known generated files in the saved layout, even for imported designs', () => {
+    bindExistingResource({name:'demo',path:'C:\\mods\\demo',dependencies:[]});
+    const written = [
+      'scout/config.lua', 'server/main.lua', '../other.lua', 'scout/../private.txt',
+      'C:/other.lua', 'scout/custom.lua',
+    ].map(rel => ({rel,content:'one\r\ntwo'}));
+    const design = exportStudioDesign(written);
+    expect(importStudioDesign(design)).toBe(true);
+    expect(managedStudioFiles.value).toEqual([{
+      rel:'scout/config.lua',path:'C:\\mods\\demo\\scout\\config.lua',fingerprint:textFingerprint('one\ntwo'),
+    }]);
+    expect(isGeneratedFile('c:/mods/demo/scout/CONFIG.lua')).toBe(true);
+    expect(isGeneratedFile('c:/mods/demo/scout/custom.lua')).toBe(false);
+    expect(importStudioDesign(JSON.stringify({...JSON.parse(design),layout:'full'}))).toBe(true);
+    expect(managedStudioFiles.value.map(f => f.rel)).toEqual(['server/main.lua']);
+  });
   it('loads back what it saved', () => {
     mapFeatures.value = [circle];
     author.value = 'Someone';
@@ -163,6 +200,8 @@ describe('saved design', () => {
 
 describe('existing resources', () => {
   it('adds the Scout manifest lines once', () => {
+    expect(scoutManifestPatch("game 'rdr3'")).not.toContain('ui_page')
+    nuiDesignWidgets.value=[createDefaultWidget('button')]
     const patched = scoutManifestPatch("fx_version 'cerulean'\n\n");
     expect(patched).toContain("client_script 'scout/client.lua'");
     expect(patched).toContain("ui_page 'scout/index.html'");

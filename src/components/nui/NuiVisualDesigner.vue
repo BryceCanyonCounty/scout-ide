@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import LocalPresets from './LocalPresets.vue'
+import ButtonConnection from './ButtonConnection.vue'
+import {shopRequested} from '@/composables/useResourceProject'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   Square,
@@ -57,6 +60,7 @@ const emit = defineEmits<{
   (e: 'switch-preview'): void;
 }>();
 
+const locale=ref('es')
 const STAGE_W = 800;
 const STAGE_H = 460;
 const GRID_SIZE = 8;
@@ -261,6 +265,7 @@ function addWidget(type: NuiWidgetType, x?: number, y?: number) {
 }
 
 function applyTemplate(tplId: string) {
+  if(tplId==='saloon-shop'){shopRequested.value++;return}
   const tpl = NUI_TEMPLATES.find((t) => t.id === tplId);
   if (!tpl) return;
   const fresh = tpl.build();
@@ -293,11 +298,18 @@ function copySelected() {
   nuiClipboard.value = JSON.parse(JSON.stringify(selectedWidgets.value));
 }
 
-function pasteClipboard() {
-  if (nuiClipboard.value.length === 0) return;
+function insertPreset(source:string){
+  try{
+    const rows=JSON.parse(source)
+    if(!Array.isArray(rows)||rows.length>100||rows.some(w=>!w||!PALETTE_ITEMS.some(p=>p.type===w.type)||typeof w.name!=='string'||![w.x,w.y,w.w,w.h].every(Number.isFinite)))return
+    pasteClipboard(rows)
+  }catch{return}
+}
+function pasteClipboard(source:NuiWidget[]=nuiClipboard.value) {
+  if (source.length === 0) return;
   const maxZ = props.modelValue.reduce((acc, w) => Math.max(acc, w.z), 0);
   const groupRemap = new Map<string, string>();
-  const clones = nuiClipboard.value.map((src, idx) => {
+  const clones = source.map((src, idx) => {
     let nextGroup = src.groupId;
     if (src.groupId) {
       if (!groupRemap.has(src.groupId)) {
@@ -659,6 +671,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="pane-sec">
+        <LocalPresets kind="components" scope="shared" :value="JSON.stringify(selectedWidgets)" :disabled="!selectedWidgets.length" @use="insertPreset" />
         <div class="sec-head">Add an element</div>
         <div class="comp-grid">
           <button
@@ -1112,6 +1125,30 @@ onBeforeUnmount(() => {
           </template>
         </div>
 
+        <div class="insp-group">
+          <div class="sec-head">Screen position</div>
+          <div class="row-2">
+            <label class="wire-lbl">Across
+              <select class="field-in" :value="selectedWidget.pinX||'center'" @change="patchSelected({pinX:($event.target as HTMLSelectElement).value as NuiWidget['pinX']})">
+                <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+              </select>
+            </label>
+            <label class="wire-lbl">Down
+              <select class="field-in" :value="selectedWidget.pinY||'center'" @change="patchSelected({pinY:($event.target as HTMLSelectElement).value as NuiWidget['pinY']})">
+                <option value="top">Top</option><option value="center">Center</option><option value="bottom">Bottom</option>
+              </select>
+            </label>
+          </div>
+          <p class="fld-hint">Anchor inside the player’s safe area. Preview to check wide and narrow screens.</p>
+          <details v-if="['heading','text','badge','button'].includes(selectedWidget.type)">
+            <summary>Translate this text</summary>
+            <label class="wire-lbl">Language tag<input class="field-in" v-model.trim="locale" maxlength="16" placeholder="es" /></label>
+            <label class="wire-lbl">Translation<input class="field-in" :disabled="!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(locale)"
+              :value="selectedWidget.translations?.[locale]||''" @input="patchSelected({translations:{...selectedWidget.translations,[locale]:($event.target as HTMLInputElement).value}})" /></label>
+            <p class="fld-hint">Send <code>locale = '{{ locale }}'</code> with the open message. Empty text uses the original.</p>
+          </details>
+        </div>
+
         <!-- How the element talks to the resource's Lua -->
         <div class="insp-group">
           <div class="sec-head">Connect to your script</div>
@@ -1135,30 +1172,8 @@ onBeforeUnmount(() => {
                 What the player types is also sent to Lua under this name when a button is clicked.
               </template>
             </p>
-            <template v-if="selectedWidget.type === 'button'">
-              <label class="wire-lbl">
-                <span>When clicked, tell Lua</span>
-                <input
-                  class="field-in mono"
-                  :value="selectedWidget.callbackName || ''"
-                  placeholder="selectItem"
-                  @input="patchSelected({ callbackName: ($event.target as HTMLInputElement).value })"
-                />
-              </label>
-              <p class="fld-hint">
-                Handle it in Lua with
-                <code>RegisterNUICallback('{{ selectedWidget.callbackName || 'action' }}', ...)</code>.
-              </p>
-              <label class="wire-lbl">
-                <span>Extra data (JSON)</span>
-                <input
-                  class="field-in mono"
-                  :value="selectedWidget.callbackPayload || ''"
-                  placeholder="{&quot;index&quot;:1}"
-                  @input="patchSelected({ callbackPayload: ($event.target as HTMLInputElement).value })"
-                />
-              </label>
-            </template>
+            <ButtonConnection v-if="selectedWidget.type==='button'" :key="selectedWidget.id" :widget="selectedWidget"
+              :widgets="modelValue" :resource="resourceName" @patch="patchSelected($event)" />
           </template>
         </div>
       </div>

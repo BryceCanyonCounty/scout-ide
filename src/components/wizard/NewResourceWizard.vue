@@ -1,18 +1,23 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { recipes,type Framework,type Recipe } from '@/core/studio/interaction'
 import { X, Check, FolderPlus } from 'lucide-vue-next';
 import Scout from '@/components/scout/Scout.vue';
-import { backend, friendlyError, type ScaffoldResult } from '@/composables/useBackend';
+import { backend, friendlyError, type ScaffoldResult,type FrameworkBadge } from '@/composables/useBackend';
 
 const props = defineProps<{
   open: boolean;
   workspaceRoot: string | null;
   /** A server folder: new scripts go in its resources/[local] folder. */
   isServer?: boolean;
+  isResource?:boolean
+  detected?:FrameworkBadge[]
+  installed?:string[]
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e:'recipe',request:{name:string;recipe:Recipe;framework:Framework}):void
   (e: 'created', result: ScaffoldResult): void;
   (e: 'toast', msg: string): void;
 }>();
@@ -22,14 +27,37 @@ const name = ref('my-frontier-script');
 /** The folder the new script will be created in, the same rule the backend uses. */
 const targetFolder = computed(() => {
   const root = props.workspaceRoot;
-  if (!root) return null;
+  if (!root||props.isResource) return null;
   const sep = root.includes('\\') ? '\\' : '/';
   const clean = name.value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-') || 'my-script';
   const base = root.replace(/[\\/]+$/, '');
   return props.isServer ? [base, 'resources', '[local]', clean].join(sep) : [base, clean].join(sep);
 });
-const framework = ref('feather');
-const template = ref('interactive');
+const framework = ref('standalone');
+const template = ref('shop');
+const connected=computed(()=>recipes.some(r=>r.id===template.value))
+const suggested=computed(()=>{
+  const found=new Set<string>()
+  for(const fw of props.detected??[]){
+    const text=fw.id+' '+fw.label
+    if(/vorp/i.test(text))found.add('vorp')
+    if(/rsg/i.test(text))found.add('rsg')
+    if(/feather/i.test(text)&&fw.resources.some(r=>r.toLowerCase()==='feather-core'))found.add('feather')
+  }
+  for(const name of props.installed??[]){
+    if(name.toLowerCase()==='vorp_core')found.add('vorp')
+    if(name.toLowerCase()==='rsg-core')found.add('rsg')
+    if(name.toLowerCase()==='feather-core')found.add('feather')
+  }
+  return [...found]
+})
+const needed=computed(()=>({
+  vorp:['vorp_core','vorp_inventory'],bcc:['vorp_core','vorp_inventory','bcc-utils'],rsg:['rsg-core','rsg-inventory'],
+  feather:['feather-core','feather-shops']
+} as Record<string,string[]>)[framework.value]?.filter(d=>!props.installed?.includes(d))??[])
+const detectionNote=computed(()=>!suggested.value.length?'No supported core found here. Standalone gives you a practice wallet and bag.':
+  suggested.value.length===1?'Found '+suggested.value[0].toUpperCase()+' in this folder.':'Multiple cores found. Choose the one your script uses, or choose Standalone to practice.')
+function chooseDetected(){framework.value=suggested.value.length===1?suggested.value[0]:'standalone'}
 const creating = ref(false);
 const errorMsg = ref<string | null>(null);
 const dialogEl = ref<HTMLElement | null>(null);
@@ -37,11 +65,11 @@ const nameInput = ref<HTMLInputElement | null>(null);
 // What had the keyboard before the dialog opened, so it can be handed back on close.
 let returnFocusTo: HTMLElement | null = null;
 
-// Feather stays first: it is the default framework.
+// Independent practice projects use their own wallet until a server framework is selected.
 const frameworks = [
-  { id: 'feather', label: 'Feather', desc: 'For servers running Feather. Uses feather-core and feather-menu.' },
+  { id: 'feather', label: 'Feather', desc: 'Uses the installed Feather shop catalog for purchases.' },
   { id: 'vorp', label: 'VORP Core', desc: 'For servers running VORP. Uses vorp_core and vorp_inventory.' },
-  { id: 'bcc', label: 'BCC Scripts + VORP', desc: 'For BCC scripts on VORP. Uses bcc-utils and feather-menu.' },
+  { id: 'bcc', label: 'BCC Scripts + VORP', desc: 'For BCC scripts on VORP. Uses the VORP wallet and inventory.' },
   { id: 'rsg', label: 'RSG-Core', desc: 'For servers running RSG. Uses rsg-core and rsg-inventory.' },
   { id: 'redem', label: 'RedEM:RP (2023)', desc: 'For servers running RedEM:RP. Uses redem_roleplay.' },
   { id: 'jo_libs', label: 'jo_libs', desc: 'One script that works on VORP, RSG, RedEM and QBR servers.' },
@@ -49,15 +77,15 @@ const frameworks = [
 ];
 
 const templates = [
+  ...recipes.map(r=>({id:r.id,label:r.label,desc:r.description})),
   { id: 'interactive', label: 'Prompt and Map Blip', desc: 'A spot players walk up to and press a key.' },
   { id: 'nui', label: 'Menu or HUD', desc: 'An on-screen interface, with its web files.' },
-  { id: 'economy', label: 'Job or Shop', desc: 'Money and items checked by the server, with a database.' },
   { id: 'stream', label: 'Map or Props', desc: 'Custom map pieces and objects.' },
 ];
 
 async function createResource() {
   if (creating.value) return;
-  if (!props.workspaceRoot) {
+  if ((!props.workspaceRoot||props.isResource)&&!connected.value) {
     errorMsg.value = 'Open your server folder first, so Scout knows where to create the resource.';
     return;
   }
@@ -70,7 +98,14 @@ async function createResource() {
   errorMsg.value = null;
   creating.value = true;
   try {
-    const res = await backend.scaffoldResource(props.workspaceRoot, cleanName, framework.value, template.value);
+    const recipe=recipes.find(r=>r.id===template.value)
+    if(recipe){
+      if(['redem','jo_libs'].includes(framework.value))throw Error('Connected activities support standalone, VORP, BCC, RSG and Feather. Choose standalone to practice.')
+      emit('recipe',{name:cleanName.toLowerCase().replace(/[^a-z0-9_-]/g,'-'),recipe:recipe.id,framework:framework.value as Framework})
+      emit('close')
+      return
+    }
+    const res = await backend.scaffoldResource(props.workspaceRoot!, cleanName, framework.value, template.value);
     emit('created', res);
     emit('close');
   } catch (err) {
@@ -84,6 +119,8 @@ watch(
   () => props.open,
   async (isOpen) => {
     if (isOpen) {
+      chooseDetected()
+      template.value='shop'
       returnFocusTo = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       errorMsg.value = null;
       await nextTick();
@@ -146,7 +183,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown));
             <Scout :size="28" mood="idle" />
             <div>
               <h2 id="wiz-title">New RedM resource</h2>
-              <span id="wiz-subtitle" class="muted">Scout creates the folder and starter files for you.</span>
+              <span id="wiz-subtitle" class="muted">Choose what players will do. Review the files before installing.</span>
             </div>
           </div>
           <button type="button" class="icon-btn" title="Close" aria-label="Close" @click="emit('close')">
@@ -169,10 +206,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown));
           </div>
 
           <div class="field" role="group" aria-labelledby="wiz-framework-label">
-            <span id="wiz-framework-label" class="field-label">Framework</span>
+            <span id="wiz-framework-label" class="field-label">What runs on your server?</span>
+            <div class="detection"><button type="button" class="btn-ghost" @click="chooseDetected">I don’t know · Check folder</button>
+              <span>{{ detectionNote }}</span>
+            </div>
             <div class="choice-grid">
               <button
-                v-for="fw in frameworks"
+                v-for="fw in frameworks.filter(f=>!connected||!['redem','jo_libs'].includes(f.id))"
                 :key="fw.id"
                 type="button"
                 class="choice-card"
@@ -210,13 +250,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown));
             </div>
           </div>
 
+          <p v-if="connected && needed.length && workspaceRoot" class="detection">Before playing, check these dependencies. Scout didn’t find {{ needed.join(', ') }} in this folder.</p>
           <div v-if="errorMsg" class="err-box" role="alert">{{ errorMsg }}</div>
         </div>
 
         <footer class="wiz-foot">
           <span class="muted target" :title="targetFolder ?? undefined">
-            <template v-if="targetFolder">Will be created in <span class="mono">{{ targetFolder }}</span></template>
-            <template v-else>No folder open yet. Open your server folder first.</template>
+            <template v-if="targetFolder">Server stays unchanged. Destination <span class="mono">{{ targetFolder }}</span></template>
+            <template v-else>{{ connected?'Design a draft now. Choose its folder when you save.':'Open a server or parent folder first.' }}</template>
           </span>
           <div class="foot-btns">
             <button type="button" class="btn-ghost" @click="emit('close')">Cancel</button>
@@ -228,7 +269,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown));
               @click="createResource"
             >
               <FolderPlus :size="14" aria-hidden="true" />
-              {{ creating ? 'Creating…' : 'Create & Open Resource' }}
+              {{ creating ? 'Creating…' : recipes.some(r=>r.id===template) ? 'Design in Studio' : 'Create & Open Resource' }}
             </button>
           </div>
         </footer>
@@ -238,6 +279,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown));
 </template>
 
 <style scoped>
+.detection{display:flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--text2);font-size:12px;line-height:1.45}
+.detection span{flex:1 1 170px}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;

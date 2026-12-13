@@ -6,7 +6,7 @@ import globals from 'globals';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'src-tauri/**', 'packages/**', 'node_modules/**', 'public/**', '.claude/**'],
+    ignores: ['.work/**', 'output/playwright/**', 'output/usability/**', 'dist/**', 'src-tauri/**', 'packages/**', 'node_modules/**', 'public/**', '.claude/**'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -17,6 +17,10 @@ export default tseslint.config(
       globals: globals.browser,
       parserOptions: { parser: tseslint.parser, extraFileExtensions: ['.vue'] },
     },
+  },
+  {
+    files: ['docs/usability/**/*.js'],
+    languageOptions: { globals: globals.browser },
   },
   {
     files: ['scripts/**/*.mjs', '*.config.{js,ts}'],

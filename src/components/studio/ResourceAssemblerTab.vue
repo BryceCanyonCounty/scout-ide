@@ -19,7 +19,8 @@ import {
   PanelsTopLeft,
   ImageOff,
 } from 'lucide-vue-next';
-import { mapFeatures } from '@/components/map/mapStudioModel';
+import {createPlacement,displayModel,type PlaceRole} from '@/core/studio/places'
+import {mapFeatures, mapStudioState,snapshotMapHistory,type BlipItem} from '@/components/map/mapStudioModel';
 import { flowNodes, sqlTables } from '@/components/flow/flowModel';
 import { nuiDesignWidgets } from '@/components/nui/nuiDesignerModel';
 import {
@@ -35,11 +36,20 @@ import {
   promptGroupTitle,
   promptStyle,
   promptItems,
+  customPrompts,
   addPromptRow,
   updatePromptControl,
   generatedPromptLua,
+  interaction,
+  filesSignature,
+  promptResource,
+  promptIssues,
+  type PromptItem,
   assembledFiles,
 } from '@/composables/useResourceProject';
+import { isMenu } from '@/core/studio/interaction'
+import { connectPrompt, followsActivity, promptEvent, type PromptAction } from '@/core/studio/promptLinks'
+import { checkPrompt, promptTrials } from '@/core/studio/promptTrials'
 import { backend, friendlyError, type RedLookupEntry } from '@/composables/useBackend';
 
 const props = defineProps<{
@@ -113,9 +123,8 @@ async function exportFullResourceToWorkspace() {
     if (includeFlowSql.value) writes.push([`${base}${sep}sql${sep}install.sql`, f.sql]);
     if (includeNui.value) writes.push([`${base}${sep}html${sep}index.html`, f.html]);
 
-    for (const [path, content] of writes) {
-      await backend.createFile(path, content);
-    }
+    if (f.errors.length) throw new Error(f.errors.join('\n'));
+    await backend.commitFiles(writes.map(([path, content]) => ({ path, content, expected: null })), true);
     emit('workspace-changed');
     emit('open-generated-file', {
       path: `${base}${sep}fxmanifest.lua`,
@@ -163,27 +172,82 @@ const ASSET_KIND_WORDS: Record<'ped' | 'vehicle' | 'object' | 'blip', string> = 
   blip: 'map blips',
 };
 
+const places=computed(()=>mapFeatures.value.filter((p):p is BlipItem=>p.kind==='blip'&&!p.anchorId))
+const origin=ref(places.value.find(p=>p.id===mapStudioState.anchorId)?.id??places.value[0]?.id??'')
+const anchor=computed(()=>places.value.find(p=>p.id===origin.value))
+const rotation=ref(anchor.value?.heading||0)
+watch(anchor,p=>{rotation.value=p?.heading??0})
+const role=computed<PlaceRole>(()=>assetKind.value==='object'?'prop':assetKind.value)
+const onlyStars=ref(false)
+const favorites=ref<RedLookupEntry[]>([])
+const replace=ref('')
+const pendingReplacement=ref('')
+const matching=computed(()=>mapFeatures.value.filter((p):p is BlipItem=>p.kind==='blip'&&!p.source&&p.role===role.value&&!!p.anchorId))
+const replaced=computed(()=>matching.value.filter(p=>(p.model||p.sprite)===replace.value))
+watch([assetKind,replace],()=>{pendingReplacement.value='';if(!replaced.value.length)replace.value=''})
+const key='scout:favorite-assets:v1'
+try{
+  const cache=JSON.parse(localStorage.getItem(key)||'[]')
+  if(Array.isArray(cache))favorites.value=cache.filter(item=>item&&typeof item.name==='string'&&/^[\w-]+$/.test(item.name)&&typeof item.hash_hex==='string')
+}catch{/* Storage is optional. */}
+const shownAssets=computed(()=>onlyStars.value?favorites.value.filter(f=>f.kind===assetKind.value&&[f.name,displayModel(f.name),f.hash_hex].some(t=>t.toLowerCase().includes(assetQuery.value.toLowerCase()))):assetResults.value)
+const starred=(item:RedLookupEntry)=>favorites.value.some(i=>i.name===item.name&&i.kind===item.kind)
+function star(item:RedLookupEntry){
+  favorites.value=starred(item)?favorites.value.filter(i=>i.name!==item.name||i.kind!==item.kind):[item,...favorites.value].slice(0,300)
+  try{localStorage.setItem(key,JSON.stringify(favorites.value))}catch{emit('toast','Favorites are available for this session only.')}
+}
+function addAsset(item:RedLookupEntry){
+  if(item.kind!==assetKind.value||!/^[\w-]{1,80}$/.test(item.name))return
+  if(replaced.value.length){
+    if(pendingReplacement.value!==item.name){pendingReplacement.value=item.name;return}
+    snapshotMapHistory()
+    const rows=replaced.value
+    for(const row of rows){
+      if(row.label===displayModel(replace.value))row.label=displayModel(item.name)
+      if(role.value==='blip')row.sprite=item.name
+      else row.model=item.name
+    }
+    emit('toast','Updated '+rows.length+' placements. Use map undo to revert.')
+    replace.value=''
+    return
+  }
+  if(!anchor.value||!Number.isFinite(rotation.value))return
+  snapshotMapHistory()
+  const point=createPlacement(anchor.value,role.value,item.name,rotation.value)
+  mapFeatures.value.push(point)
+  mapStudioState.selectedId=point.id
+  mapStudioState.focusRequestId++
+  mapStudioState.placementRequest++
+}
+let request=0
 async function fetchAssets() {
+  const id=++request
   assetLoading.value = true;
   try {
-    assetResults.value = await backend.searchRedLookup(
-      assetQuery.value.trim(),
+    const found = await backend.searchRedLookup(
+      assetQuery.value.trim().replace(/\s+/g,'_'),
       assetKind.value,
       undefined,
       60
     );
+    if(request!==id)return
+    assetResults.value=found
     assetFailed.value = false;
     failedThumbs.value.clear();
   } catch {
+    if(request!==id)return
     assetResults.value = [];
     assetFailed.value = true;
   } finally {
-    assetLoading.value = false;
+    if(request===id)assetLoading.value = false;
   }
 }
 
 let assetTimer: number | undefined;
 watch([assetKind, assetQuery], () => {
+  ++request
+  assetResults.value=[]
+  assetLoading.value=true
   window.clearTimeout(assetTimer);
   assetTimer = window.setTimeout(fetchAssets, 140);
 });
@@ -196,7 +260,9 @@ function buildSpawnSnippet(item: RedLookupEntry): string {
       `-- Spawn RedM Ped: ${item.name} (${item.hash_hex})`,
       `local model = \`${item.name}\``,
       'RequestModel(model)',
-      'while not HasModelLoaded(model) do Wait(10) end',
+      'local start = GetGameTimer()',
+      'while not HasModelLoaded(model) and GetGameTimer() - start < 8000 do Wait(10) end',
+      "if not HasModelLoaded(model) then SetModelAsNoLongerNeeded(model) return print('Model unavailable') end",
       'local coords = GetEntityCoords(PlayerPedId())',
       'local ped = CreatePed(model, coords.x + 1.5, coords.y, coords.z, 0.0, true, false, false, false)',
       'Citizen.InvokeNative(0x283978A15512B2FE, ped, true) -- Required in RedM, or the ped stays invisible',
@@ -208,7 +274,9 @@ function buildSpawnSnippet(item: RedLookupEntry): string {
       `-- Spawn RedM Vehicle/Wagon: ${item.name} (${item.hash_hex})`,
       `local model = \`${item.name}\``,
       'RequestModel(model)',
-      'while not HasModelLoaded(model) do Wait(10) end',
+      'local start = GetGameTimer()',
+      'while not HasModelLoaded(model) and GetGameTimer() - start < 8000 do Wait(10) end',
+      "if not HasModelLoaded(model) then SetModelAsNoLongerNeeded(model) return print('Model unavailable') end",
       'local coords = GetEntityCoords(PlayerPedId())',
       'local veh = CreateVehicle(model, coords.x + 3.0, coords.y, coords.z, GetEntityHeading(PlayerPedId()), true, false)',
       'SetModelAsNoLongerNeeded(model)',
@@ -226,7 +294,9 @@ function buildSpawnSnippet(item: RedLookupEntry): string {
     `-- Spawn RedM Prop/Object: ${item.name} (${item.hash_hex})`,
     `local model = \`${item.name}\``,
     'RequestModel(model)',
-    'while not HasModelLoaded(model) do Wait(10) end',
+    'local start = GetGameTimer()',
+      'while not HasModelLoaded(model) and GetGameTimer() - start < 8000 do Wait(10) end',
+      "if not HasModelLoaded(model) then SetModelAsNoLongerNeeded(model) return print('Model unavailable') end",
     'local coords = GetEntityCoords(PlayerPedId())',
     'local obj = CreateObject(model, coords.x + 1.2, coords.y, coords.z, true, false, false)',
     'PlaceObjectOnGroundProperly(obj)',
@@ -278,6 +348,46 @@ const PROMPT_STYLE_LABELS: Record<'native' | 'bcc' | 'kibook', string> = {
   kibook: 'uiprompt',
 };
 const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
+const canOpenMenu=computed(()=>includeNui.value&&(interaction.value?isMenu(interaction.value.recipe):nuiDesignWidgets.value.length>0))
+const eventNames=computed(()=>flowNodes.value.filter(n=>n.kind==='trigger_local'&&(includeFlowSql.value||'source' in n)).map(n=>n.config.localEvent))
+const trying=ref('')
+const narrowCode=ref(false)
+const inputResult=ref<{id:string;message:string;ok:boolean}>()
+let rehearsal=0
+watch(filesSignature,()=>{
+  rehearsal++
+  trying.value=''
+  inputResult.value=undefined
+},{flush:'sync'})
+function choose(p:PromptItem,e:Event){
+  connectPrompt(p,(e.target as HTMLSelectElement).value as PromptAction,interaction.value)
+}
+function keyMode(p:PromptItem,e:Event){
+  p.mode=(e.target as HTMLSelectElement).value==='hold'?'hold':'tap'
+  if(p.mode==='hold'&&p.holdMs<100)p.holdMs=1000
+}
+function actionHint(p:PromptItem) {
+  if(p.action==='display')return 'Shows the key and label only. Choose an action to make something happen.'
+  if(p.action==='menu')return 'Opens the player menu.'
+  if(p.action==='job'&&!p.event?.trim())return 'Picks up a parcel here. Use the main job prompt to deliver it.'
+  const event=promptEvent(p,promptResource.value)
+  return eventNames.value.includes(event)?'Connected to a local event in Logic.':'No listener found in Logic. Link this event there or handle it in your own Lua.'
+}
+async function tryInput(p:PromptItem){
+  const token=++rehearsal
+  trying.value=p.id
+  inputResult.value=undefined
+  try{
+    const build=assembledFiles.value
+    const trials=promptTrials(p,mapFeatures.value,build,promptStyle.value,interaction.value)
+    const checks=await checkPrompt(trials,build.res,(res,task)=>backend.simulateResource(res,task))
+    if(token!==rehearsal)return
+    const result=p.action==='menu'?'The menu opened.':p.action==='job'&&!p.event?.trim()?'The client sent one job request.':p.action==='display'?'No action was sent.':'The client sent one local event.'
+    inputResult.value={id:p.id,ok:true,message:checks.length+' client checks passed. '+result+' Other keys and press types did not trigger it.'+(p.locationId?' It stayed off at a distance.':'')}
+  }catch(error){
+    if(token===rehearsal)inputResult.value={id:p.id,ok:false,message:friendlyError(error)}
+  }finally{if(token===rehearsal)trying.value=''}
+}
 </script>
 
 <template>
@@ -418,12 +528,12 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
     </div>
 
     <!-- MODE 2: PROMPTS -->
-    <div v-else-if="studioMode === 'prompts'" class="ra-prompts">
+    <div v-else-if="studioMode === 'prompts'" class="ra-prompts" :class="{'view-prompt-lua':narrowCode}">
       <div class="pr-left">
         <div class="pr-stage">
-          <div class="pr-stage-label">How it looks in game</div>
+          <div class="pr-stage-label">Prompt preview · all locations</div>
           <div class="rdr2-hud">
-            <div class="rdr2-group-title">{{ promptGroupTitle }}</div>
+            <div class="rdr2-group-title">{{ interaction?.title || promptGroupTitle }}</div>
             <div class="rdr2-prompt-row">
               <div v-for="p in promptItems" :key="p.id" class="rdr2-prompt-item">
                 <span class="rdr2-key" :class="{ hold: p.mode === 'hold' }">{{ p.keyHint }}</span>
@@ -436,7 +546,7 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
         <div class="pr-controls">
           <div class="pr-row-top">
             <label class="cfg-field" style="flex: 1">
-              <span>Title shown above the prompts</span>
+              <span>{{ interaction?'Group title away from the activity':'Title shown above the prompts' }}</span>
               <input v-model="promptGroupTitle" type="text" />
             </label>
             <label class="cfg-field">
@@ -452,8 +562,14 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
             </button>
           </div>
 
+          <button type="button" class="big-btn pr-switch" @click="narrowCode=true">Show prompt Lua</button>
+          <p class="pr-description">Test the generated client with simulated key presses. {{ promptStyle==='native'?'': 'This uses a stand-in for '+promptStyleLabel+'.' }} {{ interaction?'Edit the main prompt in Guided.':'' }}</p>
+          <ul v-if="promptIssues.length" class="pr-alerts" aria-live="polite">
+            <li v-for="message in [...new Set(promptIssues)]" :key="message">{{ message }}</li>
+          </ul>
+          <datalist id="studio-local-events"><option v-for="name in eventNames" :key="name" :value="name" /></datalist>
           <div class="pr-list">
-            <div v-for="(p, idx) in promptItems" :key="p.id" class="pr-item-row">
+            <div v-for="(p, idx) in customPrompts" :key="p.id" class="pr-item-row">
               <input
                 v-model="p.label"
                 type="text"
@@ -470,20 +586,42 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
                   {{ controlLabel(c) }}
                 </option>
               </select>
-              <select v-model="p.mode" :aria-label="`How to press the key for prompt ${idx + 1}`">
+              <select :value="p.mode" @change="keyMode(p,$event)" :aria-label="`How to press the key for prompt ${idx + 1}`">
                 <option value="hold">Hold</option>
                 <option value="tap">Tap</option>
               </select>
+              <label v-if="p.mode==='hold'&&promptStyle!=='kibook'">Hold (ms)
+                <input v-model.number="p.holdMs" type="number" min="100" max="30000" step="50" />
+              </label>
+              <span v-else-if="p.mode==='hold'">Library timing</span>
+              <label>Action<select :value="p.action||'event'" @change="choose(p,$event)">
+                <option value="menu" :disabled="!canOpenMenu">Open menu{{ canOpenMenu?'':' (add a menu first)' }}</option>
+                <option value="job" :disabled="interaction?.recipe!=='delivery'">Start job{{ interaction?.recipe==='delivery'?'':' (needs a delivery)' }}</option>
+                <option value="event">Custom event</option>
+                <option value="display">Display only</option>
+              </select></label>
+              <label>Location<select v-model="p.locationId" :disabled="followsActivity(p,interaction)&&p.locationId===interaction?.locationId">
+                <option :value="undefined">Everywhere</option>
+                <option v-for="place in mapFeatures.filter(f=>f.kind==='blip')" :key="place.id" :value="place.id">{{ place.label }}</option>
+              </select></label>
+              <label v-if="!p.action||p.action==='event'||p.action==='job'&&p.event">
+                Local event<input v-model="p.event" list="studio-local-events" :placeholder="promptResource+':prompt:'+p.id" />
+              </label>
               <button
-                v-if="promptItems.length > 1"
+                v-if="customPrompts.length"
                 type="button"
                 class="pr-del"
                 title="Remove prompt"
                 :aria-label="`Remove prompt ${p.label || idx + 1}`"
-                @click="promptItems.splice(idx, 1)"
+                @click="promptItems.splice(promptItems.findIndex(row=>row.id===p.id),1)"
               >
                 <Trash2 :size="13" aria-hidden="true" />
               </button>
+              <p class="pr-description">{{ p.mode==='tap'?'Tap':promptStyle==='kibook'?'Hold':'Hold for '+(p.holdMs/1000)+' s' }} {{ p.keyHint }} · {{ actionHint(p) }}</p>
+              <button type="button" class="big-btn" :aria-label="'Test prompt '+p.label" :disabled="!!trying||promptIssues.length>0||!includePrompts" @click="tryInput(p)">
+                <Play :size="13" aria-hidden="true" /> {{ trying===p.id?'Testing…':'Test prompt' }}
+              </button>
+              <p v-if="inputResult?.id===p.id" role="status" class="pr-description" :class="{'pr-alerts':!inputResult.ok}">{{ inputResult.message }}</p>
             </div>
           </div>
         </div>
@@ -492,21 +630,23 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
       <div class="pr-right">
         <div class="prev-tabs">
           <span class="pr-code-title">Code for these prompts</span>
+          <button type="button" class="big-btn pr-switch" @click="narrowCode=false">Back to prompts</button>
           <div style="margin-left: auto; display: flex; gap: 6px">
-            <button type="button" class="copy-prev-btn" @click="copyText(generatedPromptLua, 'the prompt code')">
+            <button type="button" class="copy-prev-btn" :disabled="!generatedPromptLua||promptIssues.length>0" @click="copyText(generatedPromptLua, 'the prompt code')">
               <Copy :size="12" aria-hidden="true" /> Copy
             </button>
             <button
               type="button"
               class="copy-prev-btn accent"
               title="Adds this code to the file you are editing, at the cursor"
+              :disabled="!generatedPromptLua||promptIssues.length>0"
               @click="emit('insert-code', generatedPromptLua)"
             >
               <CornerDownLeft :size="12" aria-hidden="true" /> Insert in Editor
             </button>
           </div>
         </div>
-        <pre class="prev-code" tabindex="0" aria-label="Code for these prompts"><code>{{ generatedPromptLua }}</code></pre>
+        <pre class="prev-code" tabindex="0" aria-label="Code for these prompts"><code>{{ generatedPromptLua || 'Add an extra prompt to see the Lua here.' }}</code></pre>
       </div>
     </div>
 
@@ -530,7 +670,18 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
         </div>
       </div>
 
-      <div v-if="assetLoading && assetResults.length === 0" class="as-grid" role="status" aria-busy="true" aria-label="Loading assets">
+      <section class="as-placement" aria-label="Placement">
+        <button type="button" :aria-pressed="onlyStars" @click="onlyStars=!onlyStars">★ Favorites</button>
+        <label v-if="places.length">Place at<select v-model="origin"><option v-for="a in places" :key="a.id" :value="a.id">{{ a.label }}</option></select></label>
+        <label v-if="anchor">Facing (°)<input v-model.number="rotation" type="number" min="0" max="360" /></label>
+        <label v-if="matching.length">Replace across locations<select v-model="replace"><option value="">Place a new asset</option>
+          <option v-for="n in [...new Set(matching.map(a=>a.model||a.sprite))]" :key="n">{{ n }}</option>
+        </select></label>
+        <span v-if="replaced.length">Replacing {{ replaced.map(a=>a.label).join(', ') }}. Choose a model and confirm.</span>
+        <span v-else-if="!places.length">Add a location on the map to place assets.</span>
+        <span v-else>Local scenery follows its location. Check streaming and cleanup on the map.</span>
+      </section>
+      <div v-if="assetLoading && !onlyStars && assetResults.length === 0" class="as-grid" role="status" aria-busy="true" aria-label="Loading assets">
         <div v-for="n in 8" :key="n" class="as-card">
           <div class="as-thumb skeleton" style="border-radius: 0"></div>
           <div class="as-meta">
@@ -539,18 +690,18 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
           </div>
         </div>
       </div>
-      <div v-else-if="assetFailed" class="as-empty" role="status">
+      <div v-else-if="assetFailed&&!onlyStars" class="as-empty" role="status">
         <Search :size="22" aria-hidden="true" />
         <strong>Could not search RedLookup data</strong>
         <span>Reload the data in Settings → RedLookup Data, then try again.</span>
       </div>
-      <div v-else-if="assetResults.length === 0" class="as-empty" role="status">
+      <div v-else-if="shownAssets.length === 0" class="as-empty" role="status">
         <Search :size="22" aria-hidden="true" />
         <strong>No {{ ASSET_KIND_WORDS[assetKind] }} found{{ assetQuery ? ` for “${assetQuery}”` : '' }}</strong>
-        <span>Try a shorter name or a hash. If nothing ever shows here, reload the data in Settings → RedLookup Data.</span>
+        <span>{{ onlyStars?'Star assets to keep them here.':'Try a shorter name or a hash. Reload the data in Settings → RedLookup Data if the list stays empty.' }}</span>
       </div>
       <div v-else class="as-grid">
-        <div v-for="item in assetResults" :key="item.id" class="as-card">
+        <div v-for="item in shownAssets" :key="item.id" class="as-card">
           <div class="as-thumb">
             <img
               v-if="thumbUrl(item)"
@@ -566,11 +717,14 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
             <span class="as-kind-tag">{{ item.kind }}</span>
           </div>
           <div class="as-meta">
-            <strong class="as-name" :title="item.name">{{ item.name }}</strong>
+            <strong>{{ displayModel(item.name) }}</strong>
+            <span class="as-name" :title="item.name">{{ item.name }}</span>
             <span class="as-hash">{{ item.hash_hex }}</span>
           </div>
           <div class="as-actions">
-            <button type="button" :aria-label="`Copy the name ${item.name}`" @click="copyText(item.name, item.name)">
+            <button type="button" :aria-label="'Favorite '+item.name" :aria-pressed="starred(item)" @click="star(item)">{{ starred(item)?'★':'☆' }}</button>
+            <button type="button" class="acc" :disabled="!anchor&&!replaced.length" @click="addAsset(item)">{{ replaced.length?(pendingReplacement===item.name?'Confirm replacement':'Replace '+replaced.length):'Place here' }}</button>
+            <button type="button" :aria-label="`Copy Name · ${item.name}`" @click="copyText(item.name, item.name)">
               <Copy :size="11" aria-hidden="true" /> Copy Name
             </button>
             <button
@@ -718,7 +872,7 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
 .big-btn.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #140f0f;
+  color: var(--on-acc);
 }
 .ra-preview {
   flex: 1;
@@ -762,7 +916,7 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
 .copy-prev-btn.accent {
   background: var(--accent) !important;
   border-color: var(--accent) !important;
-  color: #140f0f !important;
+  color: var(--on-acc) !important;
 }
 .prev-code {
   flex: 1;
@@ -778,12 +932,15 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
 
 /* Prompt Builder */
 .ra-prompts {
+  container: prompts / inline-size;
+  min-width: 0;
   flex: 1;
   min-height: 0;
   display: flex;
 }
 .pr-left {
   width: 52%;
+  min-width: 0;
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -805,7 +962,7 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
   flex-direction: column;
   justify-content: space-between;
 }
-.pr-stage-label { font-size: 10.5px; color: rgba(255, 240, 225, 0.55); text-transform: uppercase; letter-spacing: 0.06em; }
+.pr-stage-label { font-size: 12px; color: #e6d7c7; text-transform: uppercase; letter-spacing: 0.06em; }
 .rdr2-hud {
   align-self: flex-end;
   background: linear-gradient(90deg, rgba(12, 9, 8, 0.1), rgba(12, 9, 8, 0.88) 25%);
@@ -844,9 +1001,24 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
 .rdr2-lbl { font-size: 14px; color: #f6ead6; font-weight: 500; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9); }
 
 .pr-controls { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-.pr-row-top { display: flex; gap: 8px; align-items: flex-end; }
+.pr-row-top { display: flex; flex-wrap:wrap; gap: 8px; align-items: flex-end; }
+.pr-row-top .cfg-field { min-width:min(170px,100%); max-width:100%; }
+.pr-row-top .cfg-field :is(select,input) { width:100%; min-width:0 }
+.pr-description,.pr-alerts{ flex-basis:100%; font-size:13px; line-height:1.45; margin:0; color:var(--text-2); overflow-wrap:anywhere }
+.pr-alerts,.pr-description.pr-alerts{ color:var(--text-1); padding:6px 8px 6px 20px; border-left:3px solid var(--accent); }
+.pr-alerts li{margin-left:6px}
+.pr-item-row button:disabled,.pr-right button:disabled{opacity:.6;cursor:default}
+.pr-switch{display:none}
+.pr-right .prev-tabs{flex-wrap:wrap}
+@container prompts (max-width: 770px) {
+  .pr-left{width:100%; border:0}
+  .ra-prompts:not(.view-prompt-lua) .pr-right,.view-prompt-lua .pr-left,.pr-code-title{display:none}
+  .pr-switch{display:flex}
+}
 .pr-list { display: flex; flex-direction: column; gap: 6px; }
-.pr-item-row { display: flex; gap: 6px; align-items: center; }
+.pr-item-row { display: flex; flex-wrap:wrap; gap: 6px; align-items: center; border-bottom:1px solid var(--line);padding:10px 0 }
+.pr-item-row label{font-size:12px;color:var(--text-2);display:grid;gap:4px;min-width:0;max-width:100%}
+.pr-item-row :is(input,select){max-width:100%}
 .pr-item-row input, .pr-item-row select {
   background: var(--bg-1);
   border: 1px solid var(--border);
@@ -897,7 +1069,7 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
 .as-pills button.active {
   background: var(--accent);
   border-color: var(--accent);
-  color: #140f0f;
+  color: var(--on-acc);
 }
 .as-search {
   display: flex;
@@ -933,6 +1105,13 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
 }
 .as-empty strong { color: var(--text); font-size: 14px; }
 .as-empty span { max-width: 380px; font-size: 12px; line-height: 1.5; }
+.as-placement{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 14px;color:var(--text2);font-size:12px;max-height:35%;overflow:auto}
+.as-placement :is(button,input,select){background:var(--chip);border:1px solid var(--line2);border-radius:5px;color:var(--text);padding:6px;font:inherit;max-width:190px}
+.as-placement label{display:flex;align-items:center;gap:6px}
+.as-placement input{width:80px}
+.as-placement button[aria-pressed=true],.as-actions button[aria-pressed=true]{color:var(--acc);border-color:var(--acc)}
+.as-placement button{cursor:pointer}
+.as-actions button:disabled{opacity:.6;cursor:default}
 .as-grid {
   flex: 1;
   overflow-y: auto;
@@ -987,11 +1166,9 @@ const promptStyleLabel = computed(() => PROMPT_STYLE_LABELS[promptStyle.value]);
 .as-meta { padding: 8px 10px 4px; }
 .as-name {
   display: block;
-  font-size: 11.5px;
+  font-size: 12px;
   font-family: var(--font-mono);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap:anywhere;
 }
 .as-hash { font-size: 10.5px; font-family: var(--font-mono); color: var(--text-3); }
 .as-actions {

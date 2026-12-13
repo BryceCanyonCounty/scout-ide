@@ -205,6 +205,7 @@ fn scan_lua_code(line: &str) -> LineScan {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
+                code.push_str("  ");
                 i += 2;
                 continue;
             }
@@ -221,7 +222,7 @@ fn scan_lua_code(line: &str) -> LineScan {
             };
             match find_long_close(bytes, after_open, level) {
                 Some(end) => {
-                    code.push(' ');
+                    code.push_str(&" ".repeat(end - i));
                     i = end;
                     continue;
                 }
@@ -237,17 +238,41 @@ fn scan_lua_code(line: &str) -> LineScan {
         if let Some((level, after_open)) = long_open_at(bytes, i) {
             match find_long_close(bytes, after_open, level) {
                 Some(end) => {
-                    code.push(' ');
+                    code.push_str(&" ".repeat(end - i));
                     i = end;
                     continue;
                 }
                 None => return LineScan { code, open_long_level: Some(level) },
             }
         }
-        code.push(b as char);
+        // Maintain the byte offsets of ASCII tokens after strings and non-ASCII text.
+        code.push(if b.is_ascii() { b as char } else { ' ' });
         i += 1;
     }
     LineScan { code, open_long_level: None }
+}
+
+/// Source-sized code mask for token checks that need byte offsets.
+pub(super) fn lua_code_mask(source: &str) -> String {
+    let mut result = String::with_capacity(source.len());
+    let mut level = None;
+    for piece in source.split_inclusive('\n') {
+        let (line, eol) = split_line_ending(piece);
+        let start = match level {
+            None => Some(0),
+            Some(open) => find_long_close(line.as_bytes(), 0, open),
+        };
+        let end = result.len() + line.len();
+        if let Some(first) = start {
+            let scan = scan_lua_code(&line[first..]);
+            level = scan.open_long_level;
+            result.push_str(&" ".repeat(first));
+            result.push_str(&scan.code);
+        }
+        result.push_str(&" ".repeat(end - result.len()));
+        result.push_str(eol);
+    }
+    result
 }
 
 fn starts_with_dedent(code: &str) -> isize {

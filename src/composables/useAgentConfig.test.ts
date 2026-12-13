@@ -33,7 +33,7 @@ const saves = () => invoke.mock.calls.filter(([cmd]) => cmd === 'save_api_key_cm
 /** Load a fresh copy of the module, as the app does on start. */
 async function load({ desktop = true, saved = [] as string[] } = {}): Promise<AgentConfigModule> {
   vi.resetModules();
-  if (desktop) (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+  if (desktop) (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke };
   else delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   invoke.mockImplementation(async (cmd: string) => (cmd === 'saved_api_keys_cmd' ? saved : undefined));
   const mod = await import('./useAgentConfig');
@@ -55,6 +55,63 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('session model selection', () => {
+  const installed = { model_tier: 'Scout 1.0', running: false, model_present: true, llama_server_present: true };
+  const custom = { ...installed, custom: true, model_tier: 'Scout Custom', model_alias: 'scout-1', model_path: 'C:/private/tiny.gguf', model_sha256: 'f'.repeat(64), model_bytes: 1024 };
+
+  it('ignores a slow health check after a new selection and keeps the file out of preferences', async () => {
+    const mod = await load();
+    const wait = deferred();
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_slm_status_cmd') { await wait.promise; return installed; }
+      if (cmd === 'plugin:dialog|open') return custom.model_path;
+      if (cmd === 'select_local_model_cmd') return custom;
+    });
+    const pending = mod.refreshAgentHealth();
+    mod.agentConfig.slmModel = 'scout-1-lite';
+    expect(await mod.chooseLocalModel()).toBe(true);
+    wait.resolve();
+    await pending;
+    expect(mod.activeModelId.value).toBe('scout-1');
+    expect(mod.localModelName.value).toBe('Local GGUF · ffffffffff');
+    expect(invoke).toHaveBeenCalledWith('select_local_model_cmd', { modelPath:custom.model_path });
+    expect(JSON.stringify(localStorage)).not.toContain('private');
+    expect(await mod.installLocalModel()).toBe(false);
+    expect(commands()).not.toContain('slm_install_cmd');
+  });
+
+  it('shares one start between views and rejects another selection until stopped', async () => {
+    const mod = await load();
+    const wait = deferred();
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'start_slm_cmd') { await wait.promise; return {...custom, running:true}; }
+      if (cmd === 'stop_slm_cmd') return custom;
+      if (cmd === 'select_local_model_cmd') return installed;
+    });
+    const a = mod.startLocalModel();
+    const b = mod.startLocalModel();
+    expect(mod.localModelStarting.value).toBe(true);
+    expect(await mod.chooseLocalModel(true)).toBe(false);
+    wait.resolve();
+    await Promise.all([a,b]);
+    expect(commands().filter(c=>c==='start_slm_cmd')).toHaveLength(1);
+    expect(mod.localModelStarting.value).toBe(false);
+    expect(await mod.chooseLocalModel(true)).toBe(false);
+    await mod.stopLocalModel();
+    expect(await mod.chooseLocalModel(true)).toBe(true);
+    expect(mod.localModelName.value).toBe('Scout 1.0');
+  });
+
+  it('leaves the current choice alone when the dialog is cancelled', async () => {
+    const mod = await load();
+    invoke.mockImplementation(async (cmd: string) => cmd === 'get_slm_status_cmd' ? custom : null);
+    await mod.refreshAgentHealth();
+    expect(await mod.chooseLocalModel()).toBe(false);
+    expect(mod.slmStatus.value).toEqual(custom);
+    expect(commands()).not.toContain('select_local_model_cmd');
+  });
 });
 
 describe('saved API keys', () => {

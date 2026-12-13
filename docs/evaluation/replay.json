@@ -1,0 +1,250 @@
+{
+  "suite": "contract-5",
+  "source": "35b8765ba3332f4462c79451ed3e440509131e685c4d9e4706f5cdbd63138f3c",
+  "audit": "1d84978d8122380142501861c8f353638e9170a35fb0c5b1aa53bc852ffee665",
+  "prices": [
+    3,
+    19
+  ],
+  "verifier": "321b13954c511f53ac398e71fc8f2aba933e32f0f666884fd41f4fd85aa39961",
+  "models": {
+    "Base": {
+      "sha256": "15b47945d2e618048024bdc1b5f096ce4920d1d02d02a0495c41ea273233825f",
+      "grades": "6cbdd8ca758e40512203d4fa0f70bbf2168d2d8a0fd7aa2d23afbb4d4b49b52b",
+      "focused": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          }
+        },
+        "missed": []
+      },
+      "all": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          }
+        },
+        "missed": []
+      }
+    },
+    "Installed": {
+      "sha256": "406535e7cdeeeff850ff8f74ae19cf561e38817c5d65ea6788d9dd0a162ef177",
+      "grades": "d8e2d49721df0f1c83e6612d21043cfab2862d437622c8e9f1d765d9604c23b2",
+      "focused": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          }
+        },
+        "missed": []
+      },
+      "all": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          }
+        },
+        "missed": []
+      }
+    },
+    "v1": {
+      "sha256": "0e456c68f6e42aeb4ac847f8a99f900789d26853da590d4d85f72fa8f5edc274",
+      "grades": "3589881a08c0d3a888530dcb48cbe1e276b280026e54498eb7f045ee79083ab8",
+      "focused": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          }
+        },
+        "missed": []
+      },
+      "all": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          }
+        },
+        "missed": []
+      }
+    },
+    "v2": {
+      "sha256": "a73dbbeb667557bafb2ad0730e667bc17417e891e0d3f605f4bd5d8c1ddec1d3",
+      "grades": "f524e40dc46a500364d5216a992ee7cd6a041746c3d66cbd1e3e3aa2217c38ff",
+      "focused": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          }
+        },
+        "missed": []
+      },
+      "all": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          }
+        },
+        "missed": []
+      }
+    },
+    "v3": {
+      "sha256": "9e7256b63fed0aa7193a29b765a054a5cac1848848c1a0515a577a06ed5406a8",
+      "grades": "2825b387f6835b59f62885ed466021cfbf3e28f024eb5da9880698f99ac22b7e",
+      "focused": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 1,
+            "retained": 1,
+            "total": 4
+          }
+        },
+        "missed": []
+      },
+      "all": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 1,
+            "retained": 1,
+            "total": 4
+          }
+        },
+        "missed": []
+      }
+    },
+    "v4": {
+      "sha256": "fe40749e5cf03f2d92e634ff85399f865ddeabdd701aff7d5506c17d0f813c4f",
+      "grades": "de07f7e2252c359d1aff1922fba865a6aaf95042e3cb507295e28c2d399fed1e",
+      "focused": {
+        "tasks": {
+          "boundary": {
+            "passed": 4,
+            "retained": 4,
+            "total": 4
+          },
+          "price": {
+            "passed": 4,
+            "retained": 4,
+            "total": 4
+          }
+        },
+        "missed": []
+      },
+      "all": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 4,
+            "retained": 4,
+            "total": 4
+          }
+        },
+        "missed": []
+      }
+    },
+    "v5": {
+      "sha256": "8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b",
+      "grades": "18efd2cbba660fc4d52da144a0023813152862471e19d0367f3412005def117c",
+      "focused": {
+        "tasks": {
+          "boundary": {
+            "passed": 4,
+            "retained": 4,
+            "total": 4
+          },
+          "price": {
+            "passed": 4,
+            "retained": 4,
+            "total": 4
+          }
+        },
+        "missed": []
+      },
+      "all": {
+        "tasks": {
+          "boundary": {
+            "passed": 0,
+            "retained": 0,
+            "total": 4
+          },
+          "price": {
+            "passed": 4,
+            "retained": 4,
+            "total": 4
+          }
+        },
+        "missed": []
+      }
+    }
+  }
+}

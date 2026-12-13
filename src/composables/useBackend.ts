@@ -109,7 +109,11 @@ export interface FrameworkBadge {
   resources: string[];
 }
 
+export interface WorkspaceSymbol {
+  name: string; kind: string; file_path: string; resource: string; line: number; owner: string; detail: string;
+}
 export interface WorkspaceAnalysis {
+  symbols?: WorkspaceSymbol[];
   root_path: string;
   workspace_kind?: 'server' | 'resource' | 'folder';
   parent_server_root?: string | null;
@@ -199,6 +203,7 @@ export interface RedmState {
 }
 
 export interface HmrLogLine {
+  seq?: number;
   timestamp: string;
   source: string;
   level: string;
@@ -257,6 +262,8 @@ export interface SimResmonProfile {
 }
 
 export interface SimResult {
+  scope?:import('@/core/studio/simulation').RunScope
+  evidence?:import('@/core/studio/simulation').SimEvidence
   ok: boolean;
   duration_ms: number;
   logs: SimLog[];
@@ -274,6 +281,20 @@ export interface AgentMessage {
 }
 
 export interface AgentToolTrace {
+  observation?: {
+    side: string
+    kind?: string
+    name?: string
+    inputs?: unknown[]
+    loaded: string[] | null
+    observations: import('@/core/studio/simulation').Observation[] | null
+    omitted?: number
+    revision: string
+    source: string
+    staged: boolean
+    executed?: boolean
+    error?: string | null
+  }
   tool: string;
   args: string;
   summary: string;
@@ -382,6 +403,9 @@ export interface ContextAttachmentInfo {
 }
 
 export interface AgentTurnRequest {
+  action_plan?: {versions:Record<string,string>;client:string[];server:string[];revision:string;buffers:Record<string,string>;manifest:string}
+  tool_scope?: 'all'|'focused'|'chat'
+  seed?:number
   provider: string;
   base_url?: string | null;
   model: string;
@@ -403,7 +427,7 @@ export interface AgentTurnRequest {
   /** Picked by the caller: Stop names it, and progress events carry it. */
   run_id?: string | null;
   /** 'panel' for the chat panel (one run at a time, can ask the user for OKs). */
-  origin?: 'panel' | 'inline' | 'release' | null;
+  origin?: 'review-panel' | 'panel' | 'inline' | 'release' | null;
   /** Send the whole open file, uncut (inline edit of a whole file). */
   full_file?: boolean | null;
 }
@@ -527,7 +551,21 @@ export interface ReleaseAuditIssue {
   line: number;
 }
 
+export interface StartupPlan {
+  config_path: string
+  action: 'add' | 'remove'
+  token: string
+  lines: string[]
+  includes_other_files: boolean
+  absent_dependencies: string[]
+}
 export interface ReleaseAuditReport {
+  included: string[]
+  excluded: string[]
+  version: string
+  digest: string
+  dependencies: string[]
+  migrations: string[]
   target_dir: string;
   resource_name: string;
   score: number;
@@ -540,12 +578,16 @@ export interface ReleaseAuditReport {
 }
 
 export interface PackageZipResult {
+  digest:string
+  archive_sha256:string
   zip_path: string;
   files_included: number;
   size_bytes: number;
 }
 
 export interface AgentTurnResponse {
+  proposed?: FileEdit[];
+  model_notes?: string;
   reply: string;
   traces: AgentToolTrace[];
   edited_files: string[];
@@ -596,8 +638,20 @@ export interface CloudModel {
   context?: number | null;
 }
 
+export interface LocalModelProgress {
+  generation: number;
+  launching: boolean;
+  done: number;
+  total: number;
+}
+
 export interface SlmStatus {
   running: boolean;
+  loading?: boolean;
+  custom?: boolean;
+  model_sha256?: string | null;
+  model_bytes?: number | null;
+  model_alias?: string;
   port: number;
   endpoint: string;
   model_path?: string | null;
@@ -692,6 +746,8 @@ let DEMO_MEMORIES: MemoryEntry[] = [
   },
 ];
 
+export interface FileEdit { path: string; expected: string | null; content: string }
+export interface BatchUndo { restored: string[]; failed: [string, string][] }
 export const backend = {
   async getRedLookupStats(): Promise<RedLookupStats> {
     if (!isTauriRuntime()) {
@@ -784,6 +840,11 @@ export const backend = {
     return invoke<ContextAttachmentInfo>('context_attachment_info_cmd', { workspaceRoot, paths });
   },
 
+  async readInventorySource(rootPath:string,path:string){
+    if(!isTauriRuntime())throw new Error('Open a server folder in Scout desktop.')
+    return invoke<string>('read_inventory_source',{rootPath,path})
+  },
+
   async listWorkspaceFiles(rootPath: string, limit = 2500): Promise<QuickFileEntry[]> {
     if (!isTauriRuntime()) return [];
     return invoke<QuickFileEntry[]>('list_workspace_files_cmd', { rootPath, limit });
@@ -799,9 +860,16 @@ export const backend = {
     return invoke<string>('read_file_as_data_url', { path });
   },
 
-  async saveFile(path: string, content: string): Promise<void> {
-    if (!isTauriRuntime()) return;
-    return invoke<void>('save_file', { path, content });
+  async readOptional(path: string): Promise<string | null> {
+    return isTauriRuntime() ? invoke<string | null>('read_optional_file', { path }) : null;
+  },
+
+  async commitFiles(edits: FileEdit[], studio = false, reviewRoot?: string, reviewKind?:'scout'|'rename'|'plugin'): Promise<CheckpointSummary[]> {
+    return isTauriRuntime() ? invoke('commit_files', { edits, studio, reviewRoot, reviewKind }) : [];
+  },
+
+  async saveFile(path: string, content: string, expected: string | null): Promise<void> {
+    await backend.commitFiles([{ path, content, expected }]);
   },
 
   async createFile(path: string, content = ''): Promise<void> {
@@ -1113,6 +1181,10 @@ export const backend = {
     });
   },
 
+  async simulateResource(resource:string,task:import('@/core/studio/simulation').Scenario) {
+    return invoke<SimResult>('simulate_resource_cmd',{resource,task});
+  },
+
   async simulateLua(filePath: string, content: string): Promise<SimResult> {
     if (!isTauriRuntime()) {
       const threads = (content.match(/\bCreateThread\s*\(/g) ?? []).length;
@@ -1344,6 +1416,16 @@ export const backend = {
     return invoke<string>('save_scout_md_cmd', { workspaceRoot, content });
   },
 
+  async chatHistoryEnabled(workspaceRoot: string | null, enabled?: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return false
+    return invoke<boolean>('chat_history_preference_cmd', { workspaceRoot, enabled: enabled ?? null })
+  },
+
+  async clearLocalHistory(workspaceRoot: string | null): Promise<number> {
+    if (!isTauriRuntime()) return 0
+    return invoke<number>('clear_local_chat_history_cmd', { workspaceRoot })
+  },
+
   async listEpisodicSessions(workspaceRoot?: string | null): Promise<SessionSummary[]> {
     if (!isTauriRuntime()) return [];
     return invoke<SessionSummary[]>('list_episodic_sessions_cmd', {
@@ -1414,8 +1496,12 @@ export const backend = {
   },
 
   /** Undo several changes at once (a whole Replace All). Resolves with the files put back. */
-  async revertCheckpoints(checkpointIds: string[]): Promise<string[]> {
-    return invoke<string[]>('revert_checkpoints_cmd', { checkpointIds });
+  async undoStudio(root:string,checkpointId:string){
+    return invoke<string[]>('undo_studio_cmd',{root,checkpointId})
+  },
+
+  async revertCheckpoints(checkpointIds: string[]): Promise<BatchUndo> {
+    return invoke<BatchUndo>('revert_checkpoints_cmd', { checkpointIds });
   },
 
   /** The Stop button: the running Scout turn ends at its next check and keeps what it did. */
@@ -1453,6 +1539,34 @@ export const backend = {
       };
     }
     return invoke<SlmStatus>('get_slm_status_cmd');
+  },
+
+  async localModelProgress(): Promise<LocalModelProgress | null> {
+    return invoke<LocalModelProgress | null>('local_model_progress_cmd');
+  },
+
+  async cancelLocalOperation(generation: number): Promise<boolean> {
+    return invoke<boolean>('cancel_local_operation_cmd', { generation });
+  },
+
+  async inspectInstalledModel(): Promise<SlmStatus> {
+    if (!isTauriRuntime()) throw new DesktopOnlyError('inspect_installed_model_cmd');
+    return invoke<SlmStatus>('inspect_installed_model_cmd');
+  },
+
+  async pickLocalModel(): Promise<string | null> {
+    if (!isTauriRuntime()) throw new DesktopOnlyError('select_local_model_cmd');
+    const path = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'Local GGUF model', extensions: ['gguf'] }],
+      title: 'Choose a model for this session',
+    });
+    return typeof path === 'string' ? path : null;
+  },
+
+  async selectLocalModel(modelPath: string | null): Promise<SlmStatus> {
+    return invoke<SlmStatus>('select_local_model_cmd', { modelPath });
   },
 
   async startSlm(modelPath?: string): Promise<SlmStatus> {
@@ -1571,6 +1685,7 @@ export const backend = {
       return {
         target_dir: targetDir,
         resource_name: 'demo_resource',
+        digest:'', dependencies:[], migrations:[], included:[], excluded:[], version:'',
         score: 92,
         file_count: 6,
         has_fxmanifest: true,
@@ -1591,10 +1706,21 @@ export const backend = {
     return invoke<ReleaseAuditReport>('audit_release_cmd', { targetDir });
   },
 
-  async packageResourceZip(targetDir: string, outZipPath?: string | null): Promise<PackageZipResult> {
+  async practiceCopy(targetDir:string,parent:string,expectedDigest:string) {
+    if(!isTauriRuntime()) throw new Error('Use Scout desktop for practice copies.')
+    return invoke<string>('practice_copy_cmd',{targetDir,parent,expectedDigest})
+  },
+
+  async startupPlan(targetDir:string,expectedDigest:string, applyToken?:string) {
+    if(!isTauriRuntime()) throw new Error('Use Scout desktop to manage a test server.')
+    return invoke<StartupPlan>('startup_plan_cmd',{targetDir,expectedDigest,applyToken:applyToken??null})
+  },
+
+  async packageResourceZip(targetDir: string, expectedDigest:string, outZipPath?: string | null): Promise<PackageZipResult> {
     if (!isTauriRuntime()) throw new Error('Zip packaging requires desktop app runtime.');
     return invoke<PackageZipResult>('package_resource_zip_cmd', {
       targetDir,
+      expectedDigest,
       outZipPath: outZipPath || null,
     });
   },

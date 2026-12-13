@@ -49,6 +49,39 @@ jobs:
       - name: Type-check and build the frontend
         run: npm run build
 
+      - name: Build the verifier and check generated templates
+        run: npm run test:templates
+
+      - name: Exercise generated actions, rollback and receipt recovery
+        run: npm run test:interactions
+
+      - name: Verify independent practice workspaces
+        run: npm run study:prepare
+
+      - name: Test editor workflows
+        run: |
+          npx playwright install chromium
+          npm run test:ui
+
       - name: Rust unit tests
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --features verifier
+
+      - name: Build the Windows app with the production web assets
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml --bin scout-ide --features custom-protocol
+
+      - name: Validate plugin distribution and the real worker
+        run: |
+          npm run plugin:check -- packages/plugins/market-kit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run plugin:pack -- packages/plugins/market-kit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run plugin:check -- packages/plugins/resource-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run plugin:pack -- packages/plugins/resource-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:SCOUT_PLUGIN_EXE = (Resolve-Path src-tauri/target/debug/scout-ide.exe).Path
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --features verifier --lib -- --ignored real_plugin_worker_lifecycle
+
+      - name: Check matching and scoring across evaluation runs
+        run: npm run test:evaluation

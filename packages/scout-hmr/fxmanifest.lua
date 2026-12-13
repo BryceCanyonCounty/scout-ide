@@ -6,7 +6,7 @@ lua54 'yes'
 
 author 'BCC Scripts (Scout IDE · RedLookup Family)'
 description 'Scout IDE Live Reload: restarts a saved script and the scripts that depend on it, cleans up tracked prompts/blips/entities, reports results to Scout IDE'
-version '0.2.0'
+version '0.3.0'
 
 client_scripts {
     'client/main.lua',
@@ -14,4 +14,5 @@ client_scripts {
 
 server_scripts {
     'server/main.lua',
+    'server/debug.lua',
 }

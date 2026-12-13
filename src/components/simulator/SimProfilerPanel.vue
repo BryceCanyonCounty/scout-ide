@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { Activity, Terminal, Clock, CheckCircle2, AlertTriangle, Cpu, XCircle } from 'lucide-vue-next';
+import SimulationScope from './SimulationScope.vue'
+import type { TestAction } from '@/core/studio/simulation'
+defineEmits<{ask:[repair?:boolean];run:[action:TestAction]}>()
 import type { SimResult } from '@/composables/useBackend';
 
 const props = defineProps<{
@@ -52,7 +55,7 @@ const everyFrameSummary = computed(() => {
 <template>
   <div class="sim-prof">
     <div v-if="!result" class="sim-empty">
-      Press <span class="kbd">F5</span> to run this Lua file here. No game or server needed.
+      Press <span class="kbd">F5</span> to run shared scripts and each side locally. No server needed.
     </div>
 
     <template v-else>
@@ -73,9 +76,10 @@ const everyFrameSummary = computed(() => {
 
       <!-- 1. Console Output -->
       <div v-if="view === 'console'" class="prof-body">
+        <SimulationScope v-if="result.scope" :scope="result.scope" @ask="$emit('ask',$event)" @run="$emit('run',$event)" />
         <div v-if="result.error" class="sim-line sim-error mono" role="alert">
           <XCircle :size="13" class="sim-error-ico" aria-hidden="true" />
-          <span>Stopped on an error: {{ result.error }}</span>
+          <span>{{ result.error }}</span>
         </div>
         <div
           v-for="(log, idx) in result.logs"
@@ -86,7 +90,7 @@ const everyFrameSummary = computed(() => {
           <span class="sim-tag">{{ log.level }}</span>
           <span>{{ log.message }}</span>
         </div>
-        <div v-if="result.logs.length === 0 && result.ok" class="clean-ok">
+        <div v-if="result.logs.length === 0 && result.ok && !result.scope?.stale && result.scope?.mode !== 'sample' && !result.scope?.warnings.length && !result.scope?.test" class="clean-ok">
           <CheckCircle2 :size="13" aria-hidden="true" /> Ran with no errors.
         </div>
       </div>

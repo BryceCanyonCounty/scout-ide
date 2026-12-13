@@ -16,7 +16,13 @@ import {
   type SqlTableDef,
 } from './flowModel';
 
+import { applyLiterals, indexLiterals, revision, type SourceChange } from '@/core/studio/literals';
+
 export interface SourceAnchor {
+  filePath?: string;
+  reference?: string;
+  revision?: string;
+  line?: number;
   /** Exact source text the value sits in, e.g. `RegisterCommand('saloon'`. */
   raw: string;
   /** The value as it appears inside `raw`. */
@@ -26,6 +32,9 @@ export interface SourceAnchor {
 }
 
 export interface FlowSource {
+  baseline?: Record<string, string>;
+  amountReference?: string;
+  revision?: string;
   filePath: string;
   fileName: string;
   line: number;
@@ -175,6 +184,7 @@ function scanTriggers(src: string, side: 'client' | 'server'): Found[] {
 }
 
 interface Action {
+  amountReference?: string;
   kind: FlowNodeKind;
   title: string;
   config: Record<string, string>;
@@ -244,10 +254,12 @@ function scanActions(
   const money = /(?:addCurrency|removeCurrency|addMoney|removeMoney|AddMoney|RemoveMoney)\s*\(([^)]*)\)/g;
   while ((m = money.exec(text))) {
     const remove = /remove/i.test(m[0]);
-    const amt = /(\d+(?:\.\d+)?)\s*$/.exec(m[1]);
+    const arg=m[1].split(',').at(-1)?.trim() ?? '';
+    const amount = /^\d+(?:\.\d+)?$/.test(arg) ? arg : '';
+    const amountReference=/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(arg) ? arg : undefined;
     const anchors: Record<string, SourceAnchor> = {};
-    if (amt) anchors.amount = anchorOf(m[0], amt[1], base + m.index);
-    acts.push({ kind: 'fw_money', title: remove ? 'Take Money' : 'Give Money', config: { mode: remove ? 'remove' : 'add', currency: 'cash', amount: amt?.[1] ?? '' }, anchors, at: base + m.index });
+    if (amount) anchors.amount = anchorOf(m[0], amount, base + m.index);
+    acts.push({ kind: 'fw_money', title: remove ? 'Take Money' : 'Give Money', config: { mode: remove ? 'remove' : 'add', currency: 'cash', amount }, anchors, amountReference, at: base + m.index });
   }
 
   const item = /(?:addItem|subItem|removeItem|AddItem|RemoveItem)\s*\([^)]*?(['"])([\w-]+)\1/g;
@@ -351,6 +363,7 @@ export function parseFlowFromLua(
   rowStart = 0
 ): { nodes: SourcedFlowNode[]; edges: FlowEdge[]; rows: number; emits: Array<{ nodeId: string; event: string }> } {
   const side = sideFromPath(filePath, src);
+  const digest=revision(src);
   const nodes: SourcedFlowNode[] = [];
   const edges: FlowEdge[] = [];
   const emits: Array<{ nodeId: string; event: string }> = [];
@@ -365,7 +378,7 @@ export function parseFlowFromLua(
     const ln = lineAt(src, t.offset);
     head.subtitle = `${fileName} · line ${ln}`;
     head.config = { ...head.config, ...t.config };
-    head.source = { filePath, fileName, line: ln, anchors: t.anchors };
+    head.source = { filePath, fileName, line: ln, anchors: t.anchors, revision:digest, baseline:{...head.config} };
     nodes.push(head);
 
     let prev = head;
@@ -381,7 +394,7 @@ export function parseFlowFromLua(
       if (a.emits) delete n.config.title;
       const aln = lineAt(src, a.at);
       n.subtitle = a.via ? `via ${a.via}() · line ${aln}` : `${fileName} · line ${aln}`;
-      n.source = { filePath, fileName, line: aln, anchors: a.anchors };
+      n.source = { filePath, fileName, line: aln, anchors: a.anchors, amountReference:a.amountReference, revision:digest, baseline:{...n.config} };
       nodes.push(n);
       edges.push({ id: nextNodeId('e'), from: prev.id, to: n.id });
       if (a.emits) emits.push({ nodeId: n.id, event: a.emits });
@@ -407,6 +420,23 @@ export function buildFlowFromResource(files: Array<{ path: string; name: string;
     edges.push(...res.edges);
     emits.push(...res.emits);
     row += res.rows;
+  }
+  // Follow a plain settings reference only when exactly one global assignment supplies its value.
+  const links=nodes.filter(n=>n.source?.amountReference);
+  if(links.length){
+    const indexed=files.map(f=>({f, fields:indexLiterals(f.content).fields}));
+    for(const node of links){
+      const s=node.source!;
+      const ref=s.amountReference!;
+      const matches=indexed.filter(row=>row.fields.has(ref));
+      if(matches.length!==1) continue;
+      const {f,fields}=matches[0];
+      const span=fields.get(ref);
+      if(!span || !/^\d+(?:\.\d+)?$/.test(span.raw)) continue;
+      s.anchors!.amount={...span,value:span.raw,filePath:f.path,reference:ref,revision:revision(f.content),line:lineAt(f.content,span.offset)};
+      node.config.amount=span.raw;
+      s.baseline!.amount=span.raw;
+    }
   }
   for (const e of emits) {
     const target = nodes.find((n) => n.kind === 'trigger_netevent' && n.config.eventName === e.event && n.id !== e.nodeId);
@@ -436,12 +466,16 @@ function safeValue(key: string, value: string): string | null {
   return v.replace(/[\\'"\r\n]/g, '').slice(0, 200) || null;
 }
 
-/** Finds `raw` closest to where it was read, tolerating earlier edits that shifted the file. */
+/** A shifted anchor is safe only when there is exactly one match. */
 function locate(content: string, raw: string, near: number): number {
-  const from = Math.max(0, near - 400);
-  const idx = content.indexOf(raw, from);
-  if (idx !== -1 && idx - near < 4000) return idx;
-  return content.indexOf(raw);
+  if (!raw) return -1;
+  if (content.startsWith(raw,near)) return near;
+  const index=content.indexOf(raw);
+  return index>=0 && content.indexOf(raw,index+1)<0 ? index : -1;
+}
+
+export function canEditStep(n: SourcedFlowNode,key:string){
+  return !n.source || !!n.source.anchors?.[key];
 }
 
 export interface LogicPatchResult {
@@ -473,9 +507,17 @@ export async function patchLogicSources(
     }
   }
 
+  const pending = new Map<string,SourceChange[]>();
+  const updates:Array<()=>void>=[];
   for (const n of nodes) {
     const src = n.source;
-    if (!src?.anchors) continue;
+    if (!src) continue;
+    if(src.baseline){
+      for(const [key,v] of Object.entries(n.config)){
+        if(String(v)!==String(src.baseline[key]) && !src.anchors?.[key]) skipped.push(`${n.title}: ${key} (view only)`);
+      }
+    }
+    if (!src.anchors) continue;
     for (const [key, anchor] of Object.entries(src.anchors)) {
       const next = n.config[key];
       if (next === undefined || next === anchor.value) continue;
@@ -484,19 +526,55 @@ export async function patchLogicSources(
         skipped.push(`${n.title}: ${key}`);
         continue;
       }
-      if (!files.has(src.filePath)) files.set(src.filePath, await read(src.filePath));
-      const content = files.get(src.filePath)!;
-      const at = locate(content, anchor.raw, anchor.offset);
-      if (at === -1) {
+      const path=anchor.filePath??src.filePath;
+      if(!files.has(path))files.set(path,await read(path));
+      const content=files.get(path)!;
+      const at=locate(content,anchor.raw,anchor.offset);
+      const expected=anchor.revision??src.revision;
+      if(at<0 || (expected && revision(content)!==expected) || (anchor.filePath && src.revision && revision(await read(src.filePath))!==src.revision)){
         skipped.push(`${n.title}: ${key} (code changed on disk)`);
         continue;
       }
-      const newRaw = anchor.raw.replace(anchor.value, () => safe);
-      files.set(src.filePath, content.slice(0, at) + newRaw + content.slice(at + anchor.raw.length));
-      // The step now matches the file again.
-      src.anchors[key] = { raw: newRaw, value: safe, offset: at };
-      n.config[key] = safe;
+      const rel=anchor.raw.lastIndexOf(anchor.value);
+      if (rel<0 || !anchor.value || (key==='amount' && Number(safe)<0)) {
+        skipped.push(`${n.title}: ${key}`);
+        continue;
+      }
+      const list=pending.get(path)??[];
+      list.push({field:{offset:at+rel,raw:anchor.value,value:anchor.value},next:safe});
+      pending.set(path,list);
+      updates.push(()=>{
+        const raw=anchor.raw.slice(0,rel)+safe+anchor.raw.slice(rel+anchor.value.length);
+        Object.assign(anchor,{raw,value:safe,offset:at});
+        n.config[key]=safe;
+        if(src.baseline)src.baseline[key]=safe;
+      });
       changed++;
+    }
+  }
+  for(const [path,edits] of pending) files.set(path,applyLiterals(files.get(path)!,edits));
+  if(!skipped.length){
+    updates.forEach(fn=>fn());
+    for(const n of nodes){
+      const src=n.source;
+      if(!src)continue;
+      if(files.has(src.filePath))src.revision=revision(files.get(src.filePath)!);
+      for (const [key,anchor] of Object.entries(src.anchors??{})){
+        const path=anchor.filePath??src.filePath;
+        const edits=pending.get(path);
+        if(!edits)continue;
+        const delta=edits.filter((e,i)=>e.field.offset<anchor.offset && edits.findIndex(c=>c.field.offset===e.field.offset)===i)
+          .reduce((n,e)=>n+e.next.length-e.field.raw.length,0);
+        anchor.offset+=delta;
+        if(anchor.filePath){
+          anchor.revision=revision(files.get(path)!);
+          const value=edits.find(e=>e.field.offset===anchor.offset-delta);
+          if(value) {
+            anchor.value=anchor.raw=n.config[key]=value.next;
+            if(src.baseline)src.baseline[key]=anchor.value;
+          }
+        }
+      }
     }
   }
   return { files, changed, skipped };

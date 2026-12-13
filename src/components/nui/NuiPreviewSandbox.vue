@@ -19,6 +19,7 @@ import {
   Eye,
   Grid,
 } from 'lucide-vue-next';
+import LocalPresets from './LocalPresets.vue'
 import NuiVisualDesigner from './NuiVisualDesigner.vue';
 import {
   compileVisualNuiHtml,
@@ -289,6 +290,7 @@ const srcDoc = computed(() => {
   const safeRes = props.resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_preview';
   /* eslint-disable no-useless-escape -- a bare closing script tag here would end this Vue file's own script block */
   const shim = `<script>
+    window.__scoutPreview = true;
     window.GetParentResourceName = () => '${safeRes}';
     const __pendingCbs = new Map();
     let __cbSeq = 1;
@@ -316,11 +318,11 @@ const srcDoc = computed(() => {
           setTimeout(() => {
             if (__pendingCbs.has(reqId)) {
               __pendingCbs.delete(reqId);
-              resolve({ status: 200, responseJson: '{"ok":true}' });
+              resolve({ status: 504, responseJson: '{"ok":false,"sample":true,"message":"Preview timed out"}' });
             }
           }, 2500);
         });
-        return new Response(resp.responseJson || '{"ok":true}', {
+        return new Response(resp.responseJson || '{"ok":false,"sample":true}', {
           status: resp.status || 200,
           headers: { 'Content-Type': 'application/json' }
         });
@@ -565,11 +567,16 @@ function onWindowMessage(ev: MessageEvent) {
   const { reqId, endpoint, body } = ev.data as { reqId: string; endpoint: string; body: string };
   const rule = mockRules.value.find((m) => m.endpoint === endpoint);
   const delay = rule ? Math.max(0, Number(rule.delayMs) || 0) : 15;
-  const responseJson = rule?.responseJson?.trim() || JSON.stringify({ ok: true });
+  const sample=rule?.responseJson?.trim()
+  const responseJson=sample||JSON.stringify({ok:false,sample:true,message:'There is no sample reply for this action.'})
+  const status=sample?200:501
+  const version=publishSeq,frame=frameKey.value
+  if(typeof body!=='string'||typeof endpoint!=='string'||body.length>1_000_000)return
 
   window.setTimeout(() => {
-    iframeRef.value?.contentWindow?.postMessage(
-      { __scoutNuiResp: true, reqId, status: 200, responseJson },
+    if(version!==publishSeq||frame!==frameKey.value||iframeRef.value?.contentWindow!==frameWindow)return
+    frameWindow.postMessage(
+      { __scoutNuiResp: true, reqId, status, responseJson },
       '*'
     );
     let prettyBody = body;
@@ -585,7 +592,7 @@ function onWindowMessage(ev: MessageEvent) {
       endpoint,
       payload: prettyBody,
       response: responseJson,
-      status: 200,
+      status,
       latencyMs: delay,
     });
   }, delay);
@@ -734,6 +741,7 @@ onBeforeUnmount(() => {
             <Send :size="12" aria-hidden="true" /> Send to Interface
           </button>
 
+          <LocalPresets kind="messages" :scope="[workspaceRoot,htmlPath,resourceName].join('|')" :value="msgPayload" @use="msgPayload=$event;sendNuiMessage()" />
           <div class="ctrl-head cb-head">
             <span>Latest activity ({{ networkLog.length }})</span>
             <button
@@ -866,7 +874,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="cb-list">
             <p v-if="mockRules.length === 0" class="empty-hint">
-              No test replies yet. Without one, the preview answers every action with <code>{ "ok": true }</code>.
+              No test replies yet. Unassigned actions return a sample error.
             </p>
             <div v-for="rule in mockRules" :key="rule.id" class="mock-card">
               <div class="mock-head">

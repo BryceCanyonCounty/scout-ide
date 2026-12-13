@@ -1,5 +1,10 @@
 node_modules/
 dist/
+output/playwright/
+output/plugins/
+output/windows/
+output/usability/
+.work/
 src-tauri/target/
 src-tauri/resources/*.db
 src-tauri/resources/rdr3_natives.lua
@@ -9,6 +14,9 @@ Thumbs.db
 *.log
 __pycache__/
 *.pyc
+# Older checkouts kept the training workspace here. It now has its own repository.
+/packages/slm-training/
+/train-slm.ps1
 src-tauri/binaries/*.gguf
 src-tauri/binaries/llama-server*
 .env

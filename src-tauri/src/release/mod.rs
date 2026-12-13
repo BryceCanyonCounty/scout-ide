@@ -1,3 +1,5 @@
+pub mod startup;
+pub mod practice;
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,12 @@ pub struct ReleaseAuditIssue {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseAuditReport {
+    pub digest: String,
+    pub dependencies: Vec<String>,
+    pub migrations: Vec<String>,
+    pub included:Vec<String>,
+    pub excluded:Vec<String>,
+    pub version:String,
     pub target_dir: String,
     pub resource_name: String,
     pub score: u32,
@@ -61,6 +69,8 @@ pub struct ReleaseAuditReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageZipResult {
+    pub digest: String,
+    pub archive_sha256: String,
     pub zip_path: String,
     pub files_included: usize,
     pub size_bytes: u64,
@@ -832,6 +842,36 @@ pub fn git_pull(workspace_root: &Path) -> Result<String> {
     Ok(format!("Pulled the latest {} from GitHub", branch))
 }
 
+/// Hash names, sizes and bytes in a stable order. A folder rename, membership change,
+/// or same-size edit must not reuse a previous package check.
+fn release_digest(target: &Path, content: &Path) -> Result<String> {
+    use sha2::{Digest,Sha256};
+    use std::io::Read;
+    let mut hasher=Sha256::new();
+    hasher.update(b"scout-release-v1\0");
+    hasher.update(target.canonicalize()?.to_string_lossy().as_bytes());
+    let mut paths=Vec::new();
+    for entry in WalkDir::new(content).into_iter().filter_entry(|e|!is_excluded_release_entry(e)){
+        let entry=entry?;
+        if entry.file_type().is_file(){paths.push(entry.into_path());}
+    }
+    paths.sort();
+    let mut bytes=[0;65536];
+    for absolute in paths {
+        let name=absolute.strip_prefix(content)?.to_string_lossy().replace('\\',"/");
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        let mut f=fs::File::open(absolute)?;
+        hasher.update(f.metadata()?.len().to_le_bytes());
+        loop {
+            let n=f.read(&mut bytes)?;
+            if n==0 {break}
+            hasher.update(&bytes[..n]);
+        }
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
     if !target_dir.is_dir() {
         return Err(anyhow!("Target directory does not exist"));
@@ -841,9 +881,12 @@ pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "resource".into());
 
+    let digest = release_digest(target_dir,target_dir)?;
+    let mut dependencies=std::collections::BTreeSet::new();
     let mut issues = Vec::new();
     let mut score: i32 = 100;
-    let mut file_count = 0usize;
+    let mut included=Vec::new();
+    let mut excluded=Vec::new();
 
     let manifest_path = target_dir.join("fxmanifest.lua");
     let has_fxmanifest = manifest_path.is_file();
@@ -853,6 +896,14 @@ pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
 
     if has_fxmanifest {
         let mtxt = fs::read_to_string(&manifest_path).unwrap_or_default();
+        let dep=Regex::new(r#"(?m)^\s*dependency\s*\(?\s*['"]([^'"]+)['"]|['"]@([^/'"]+)/"#)?;
+        for caps in dep.captures_iter(&mtxt){
+            if let Some(value)=caps.get(1).or_else(||caps.get(2)){dependencies.insert(value.as_str().to_owned());}
+        }
+        let quoted=Regex::new(r#"['"]([^'"]+)['"]"#)?;
+        for group in Regex::new(r#"(?ms)^\s*dependencies\s*\{([^}]*)\}"#)?.captures_iter(&mtxt) {
+            for caps in quoted.captures_iter(&group[1]){dependencies.insert(caps[1].to_owned());}
+        }
         has_rdr3_warning = mtxt.contains("rdr3_warning");
         has_lua54 = mtxt.contains("lua54") && mtxt.contains("yes");
         has_escrow_ignore = mtxt.contains("escrow_ignore");
@@ -931,17 +982,21 @@ pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
     // Same exclusion rule as the packager (`is_excluded_from_release`): folders that never ship are
     // not scanned, and a file is only reported as "excluded from zip" when the packager really skips it.
     for entry in WalkDir::new(target_dir)
-        .max_depth(6)
         .into_iter()
-        .filter_entry(|e| !(e.file_type().is_dir() && is_excluded_release_entry(e)))
-        .flatten()
+        .filter_entry(|e| {
+            if e.file_type().is_dir() && is_excluded_release_entry(e) {
+                if let Ok(rel)=e.path().strip_prefix(target_dir){excluded.push(rel.to_string_lossy().replace('\\',"/")+"/")}
+                return false;
+            }
+            true
+        })
+        .collect::<Result<Vec<_>,_>>()?
     {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        file_count += 1;
         let path = entry.path();
-        if is_excluded_release_entry(&entry) {
+        let rel=path.strip_prefix(target_dir)?.to_string_lossy().replace('\\',"/");
+        if entry.file_type().is_dir(){continue}
+        if !entry.file_type().is_file()||is_excluded_release_entry(&entry) {
+            excluded.push(rel);
             if is_env_file_name(&entry.file_name().to_string_lossy()) {
                 // Left out of the zip, so the release is safe: worth knowing, not a fault.
                 issues.push(ReleaseAuditIssue {
@@ -954,6 +1009,7 @@ pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
             }
             continue;
         }
+        included.push(rel);
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -962,6 +1018,14 @@ pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
             continue;
         }
         if let Ok(text) = fs::read_to_string(path) {
+            if crate::hmr::live::has_probe(text.as_bytes()) {
+                score -= 100;
+                issues.push(ReleaseAuditIssue {
+                    severity:"error".into(), category:"debug".into(),
+                    message:"Temporary debugger code is present. Detach and restore the original file before shipping.".into(),
+                    file_path:path.to_string_lossy().into_owned(),line:1,
+                });
+            }
             for (idx, line) in text.lines().enumerate() {
                 for (msg, re, sev, penalty) in &secret_patterns {
                     if re.is_match(line) {
@@ -979,7 +1043,16 @@ pub fn audit_release(target_dir: &Path) -> Result<ReleaseAuditReport> {
         }
     }
 
+    let mut migrations:Vec<_>=collect_release_files(target_dir).into_iter()
+        .filter(|p|p.extension().is_some_and(|e|e.eq_ignore_ascii_case("sql")))
+        .map(|p|p.to_string_lossy().replace('\\',"/")).collect();
+    migrations.sort();
+    anyhow::ensure!(digest==release_digest(target_dir,target_dir)?,"Files changed during the check. Run the check again.");
+    included.sort(); excluded.sort();
+    let file_count=included.len();
     Ok(ReleaseAuditReport {
+        included,excluded,version:env!("CARGO_PKG_VERSION").to_owned(),
+        digest, dependencies:dependencies.into_iter().collect(), migrations,
         target_dir: target_dir.to_string_lossy().to_string(),
         resource_name,
         score: score.clamp(0, 100) as u32,
@@ -999,6 +1072,9 @@ const RELEASE_EXCLUDED_NAMES: &[&str] = &[
     ".git",
     ".scout",
     ".agents",
+    "server.cfg",
+    "secrets.cfg",
+    ".codex",
     ".claude",
     "node_modules",
     "target",
@@ -1020,6 +1096,8 @@ fn is_excluded_from_release(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     RELEASE_EXCLUDED_NAMES.contains(&n.as_str())
         || is_env_file_name(&n)
+        || n.ends_with(".pem")
+        || n.ends_with(".key")
         || n.ends_with(".bak")
         || n.ends_with(".log")
 }
@@ -1052,12 +1130,24 @@ fn stage_release_files(target_dir: &Path, stage_res: &Path) -> Result<usize> {
             fs::create_dir_all(parent)?;
         }
         fs::copy(target_dir.join(&rel), &dest)?;
+        // Check the bytes we actually copied in case a reload raced packaging.
+        if rel.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("lua")) {
+            use std::io::Read;
+            let mut prefix=[0;48];
+            let n=fs::File::open(&dest)?.read(&mut prefix)?;
+            anyhow::ensure!(!crate::hmr::live::has_probe(&prefix[..n]),"{} contains a live debugger probe. Detach and retry.",rel.display());
+        }
         included += 1;
     }
     Ok(included)
 }
 
-pub fn package_resource_zip(target_dir: &Path, out_zip_path: Option<&Path>) -> Result<PackageZipResult> {
+#[cfg(test)]
+fn package_resource_zip(target_dir:&Path, out_zip_path:Option<&Path>)->Result<PackageZipResult>{
+    package_checked(target_dir,out_zip_path,&release_digest(target_dir,target_dir)?)
+}
+
+pub fn package_checked(target_dir: &Path, out_zip_path: Option<&Path>, expected:&str) -> Result<PackageZipResult> {
     if !target_dir.is_dir() {
         return Err(anyhow!("Target directory does not exist"));
     }
@@ -1072,66 +1162,46 @@ pub fn package_resource_zip(target_dir: &Path, out_zip_path: Option<&Path>) -> R
         .join("_scout_releases");
     fs::create_dir_all(&dist_dir)?;
 
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M");
-    let final_zip: PathBuf = out_zip_path
-        .map(|p| p.to_path_buf())
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+    let final_zip = out_zip_path.map(Path::to_path_buf)
         .unwrap_or_else(|| dist_dir.join(format!("{}-release-{}.zip", res_name, stamp)));
-
-    let stage_root = std::env::temp_dir().join(format!("scout_stage_{}", chrono::Utc::now().timestamp_millis()));
-    let stage_res = stage_root.join(&res_name);
-    fs::create_dir_all(&stage_res)?;
-
-    let included = match stage_release_files(target_dir, &stage_res) {
-        Ok(count) => count,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&stage_root);
-            return Err(err);
-        }
-    };
-
-    if final_zip.exists() {
-        let _ = fs::remove_file(&final_zip);
-    }
-
-    #[cfg(target_os = "windows")]
+    let stage_root = tempfile::tempdir()?;
+    let stage_res = stage_root.path().join(&res_name);
+    fs::create_dir(&stage_res)?;
+    let included = stage_release_files(target_dir, &stage_res)?;
+    let digest = release_digest(target_dir,&stage_res)?;
+    anyhow::ensure!(digest == expected && release_digest(target_dir,target_dir)? == digest,
+        "The selected files changed since the package check. Check this resource again.");
+    let mut tmp = tempfile::NamedTempFile::new_in(final_zip.parent().context("Missing output folder")?)?;
     {
-        let ps_cmd = format!(
-            "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
-            stage_res.to_string_lossy().replace('\'', "''"),
-            final_zip.to_string_lossy().replace('\'', "''")
-        );
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = cmd.output()?;
-        let _ = fs::remove_dir_all(&stage_root);
-        if !out.status.success() {
-            return Err(anyhow!(
-                "Zip creation failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+        let mut writer = zip::ZipWriter::new(tmp.as_file_mut());
+        let mut paths = collect_release_files(&stage_res);
+        paths.sort();
+        anyhow::ensure!(paths.len()==included,"Staged files changed");
+        for path in paths {
+            let mut f=fs::File::open(stage_res.join(&path))?;
+            let opts=zip::write::SimpleFileOptions::default().large_file(f.metadata()?.len()>=u32::MAX as u64);
+            writer.start_file(format!("{}/{}",res_name,path.to_string_lossy().replace('\\',"/")),opts)?;
+            std::io::copy(&mut f,&mut writer)?;
         }
+        writer.finish()?;
     }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let out = Command::new("zip")
-            .args(["-r", &final_zip.to_string_lossy(), &res_name])
-            .current_dir(&stage_root)
-            .output()?;
-        let _ = fs::remove_dir_all(&stage_root);
-        if !out.status.success() {
-            return Err(anyhow!("zip CLI failed"));
-        }
+    let size_bytes=tmp.as_file().metadata()?.len();
+    use sha2::{Digest,Sha256};
+    let mut hash=Sha256::new();
+    let mut file=tmp.reopen()?;
+    let mut block=[0;65536];
+    loop {
+        let n=std::io::Read::read(&mut file,&mut block)?;
+        if n==0 {break;}
+        hash.update(&block[..n]);
     }
-
-    let size_bytes = fs::metadata(&final_zip).map(|m| m.len()).unwrap_or(0);
+    drop(file);
+    let archive_sha256=hash.finalize().iter().map(|b|format!("{b:02x}")).collect();
+    tmp.persist_noclobber(&final_zip).context("Could not create a new zip. Check that the destination is writable and the name is unused.")?;
     Ok(PackageZipResult {
-        zip_path: final_zip.to_string_lossy().to_string(),
-        files_included: included,
-        size_bytes,
+        digest, archive_sha256,
+        zip_path:final_zip.to_string_lossy().to_string(), files_included:included, size_bytes,
     })
 }
 
@@ -1279,6 +1349,15 @@ mod tests {
     }
 
     #[test]
+    fn debug_sources_never_ship() {
+        let root=tempfile::tempdir().unwrap();
+        let stage=tempfile::tempdir().unwrap();
+        fs::write(root.path().join("live.lua"),"local __scout_live_point=function() end").unwrap();
+        assert!(stage_release_files(root.path(),stage.path()).is_err());
+        assert!(audit_release(root.path()).unwrap().issues.iter().any(|i|i.category=="debug"));
+    }
+
+    #[test]
     fn staged_copy_contains_only_the_release_files() {
         let tmp = TempDir::new("stage");
         let root = build_resource(&tmp.0, "my_resource");
@@ -1293,6 +1372,16 @@ mod tests {
         assert!(!stage.join(".agents").exists());
         assert!(!stage.join(".env.local").exists());
         assert!(!stage.join(".env.production").exists());
+    }
+
+    #[test]
+    fn audit_reaches_every_packaged_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fxmanifest.lua", "game 'rdr3'");
+        write(tmp.path(), "a/b/c/d/e/f/example.lua", "print('nested')");
+        let file_count = audit_release(tmp.path()).unwrap().file_count;
+        assert_eq!(file_count, 2);
+        assert_eq!(file_count, collect_release_files(tmp.path()).len());
     }
 
     #[test]
@@ -1355,6 +1444,24 @@ mod tests {
 
         let listed: BTreeSet<String> = collect_release_files(&root).iter().map(|p| slashed(p)).collect();
         assert_eq!(listed, as_set(&["fxmanifest.lua", "client/main.lua"]));
+    }
+
+    #[test]
+    fn archive_requires_the_checked_resource_and_same_bytes() {
+        let tmp = TempDir::new("checked");
+        let a=build_resource(&tmp.0,"one");
+        let b=build_resource(&tmp.0,"two");
+        let proof=audit_release(&a).unwrap().digest;
+        let out=tmp.0.join("new.zip");
+        assert!(package_checked(&b,Some(&out),&proof).is_err());
+        fs::write(a.join("client.lua"),"changed").unwrap();
+        assert!(package_checked(&a,Some(&out),&proof).is_err());
+        assert!(!out.exists());
+        let proof=audit_release(&a).unwrap().digest;
+        let archived=package_checked(&a,Some(&out),&proof).unwrap();
+        assert_eq!(archived.digest,proof);
+        assert_eq!(archived.archive_sha256.len(),64);
+        assert!(package_checked(&a,Some(&out),&proof).is_err());
     }
 
     /// End to end on Windows: build the real zip and read its entry names back.

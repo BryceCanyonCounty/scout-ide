@@ -102,3 +102,16 @@ RegisterNetEvent('scout-hmr:client:afterReload', function(res, restarted, ok)
         end
     end
 end)
+
+-- Test client only. Send a position only when the modder explicitly runs scout_mark.
+RegisterCommand('scout_mark',function()
+    local ped=PlayerPedId()
+    local pos=GetEntityCoords(ped)
+    TriggerServerEvent('scout-hmr:mark',pos.x,pos.y,pos.z,GetEntityHeading(ped))
+end,false)
+
+AddEventHandler('scout-hmr:activity',function(row)
+    if type(row)=='table' and row.requestId and GetInvokingResource()==row.resource then
+        TriggerServerEvent('scout-hmr:activity:client',row)
+    end
+end)

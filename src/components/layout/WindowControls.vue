@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { isTauriRuntime } from '@/composables/useBackend';
 
 const isDesktop = isTauriRuntime();
@@ -7,8 +8,7 @@ const maximized = ref(false);
 let unlistenResize: (() => void) | null = null;
 
 async function win() {
-  const mod = await import('@tauri-apps/api/window');
-  return mod.getCurrentWindow();
+  return getCurrentWindow();
 }
 
 async function syncMaximized() {

@@ -22,6 +22,11 @@ import {
   Plus,
   Save,
 } from 'lucide-vue-next';
+import ActivityStudio from './ActivityStudio.vue'
+import StudioStart from './StudioStart.vue'
+import GeneratedFilesNotice from './GeneratedFilesNotice.vue'
+import {mapStudioState} from '@/components/map/mapStudioModel'
+import {interaction,activityRequest} from '@/composables/useResourceProject'
 import { flowStudioState } from '@/components/flow/flowModel';
 import CodeMirrorEditor from '@/components/editor/CodeMirrorEditor.vue';
 import {
@@ -36,7 +41,9 @@ import {
   RESOURCE_PARTS,
   partCounts,
   partEnabled,
-  partCode,
+  partOutputs,
+  plannedResourceWrites,
+  generatedChanged,
   resourceName,
   framework,
   assembledFiles,
@@ -51,6 +58,8 @@ import {
 export type StudioViewMode = 'visual' | 'split' | 'code';
 
 const props = defineProps<{
+  canUndo?:boolean;
+  hasOriginal?:boolean
   part: ResourcePartId;
   viewMode: StudioViewMode;
   resources: ResourceInfo[];
@@ -59,6 +68,7 @@ const props = defineProps<{
   preferredLine?: number | null;
   allResourcesMode?: boolean;
   diskRevision?: number;
+  diskTab: (path:string)=>{content:string; savedContent:string}|undefined;
   workspaceRoot: string | null;
   saving?: boolean;
   /**
@@ -71,14 +81,20 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:part', v: ResourcePartId): void;
+  (e:'scan',r:ResourceInfo):void
+  (e:'practice'):void
+  (e:'original'):void
   (e: 'update:viewMode', v: StudioViewMode): void;
-  (e: 'ask-scout', part: ResourcePartId): void;
+  (e: 'ask-scout', part: ResourcePartId, source?: 'play' | 'live'): void;
   (e: 'open-files', files: Array<{ path: string; name: string; content: string; context: string }>): void;
+  (e: 'jump',target:{filePath:string;line:number}):void;
   (e: 'open-disk-file', path: string): void;
-  (e: 'save-disk-file', payload: { path: string; content: string }): void;
+  (e:'edit-disk-file',path:string,content:string,disk:string):void;
+  (e:'save-disk-file',path:string):void;
   (e: 'select-symbol', entry: RedLookupEntry): void;
   (e: 'select-all-resources'): void;
   (e: 'bind', resource: ResourceInfo): void;
+  (e: 'undo'): void;
   (e: 'save'): void;
 }>();
 
@@ -160,30 +176,35 @@ function shortPath(p: string): string {
   return p.replace(/\\/g, '/');
 }
 
+const fileNotice = ref<InstanceType<typeof GeneratedFilesNotice> | null>(null)
 const statusLabel = computed(() => {
+  if (props.saving) return 'Saving…'
   if (!resourcePath.value) return 'Draft';
+  if (fileNotice.value?.needsReview) return hasUnsavedChanges.value ? 'Unsaved · Check files' : 'Check files'
+  if (hasUnsavedChanges.value) return 'Unsaved changes';
   if (!lastSavedAt.value) return resourceIsExisting.value ? 'Existing resource' : 'Not saved';
-  return hasUnsavedChanges.value ? 'Unsaved changes' : 'Saved';
+  return 'Saved';
 });
 const statusTone = computed(() => {
   if (!resourcePath.value) return 'tone-draft';
-  if (!lastSavedAt.value || hasUnsavedChanges.value) return 'tone-pending';
+  if (props.saving || fileNotice.value?.needsReview || !lastSavedAt.value || hasUnsavedChanges.value) return 'tone-pending';
   return 'tone-ok';
 });
-const statusTitle = computed(() =>
-  resourcePath.value
-    ? resourceIsExisting.value
-      ? 'You are editing a resource that was already in your folder. What you build here is saved in its scout/ folder, so the files you wrote yourself are left alone.'
-      : 'Saved as its own resource folder inside your server folder.'
-    : 'This resource only exists in Scout IDE so far. Click "Save to Folder" to create it in your server folder.'
-);
+const statusTitle = computed(() => {
+  if (props.saving) return 'Saving the design and its files.'
+  if (fileNotice.value?.needsReview) return 'Expand the file warning to review the code before saving.'
+  if (!resourcePath.value) return 'This draft is in Scout. Choose Save to Folder to review the new files.'
+  if (hasUnsavedChanges.value) return 'This design has changes to review before saving.'
+  if (resourceIsExisting.value) return 'Imported script. Studio can update mapped fields in the original files. Check the changes before saving.'
+  return `Studio saved to ${shortPath(resourcePath.value)}. Server and game checks are separate.`
+})
 const saveTitle = computed(() =>
   resourcePath.value
     ? resourceIsExisting.value
-      ? `Save what you built here to ${shortPath(resourcePath.value)}/scout/. The files you wrote yourself are left alone.`
-      : `Save the files to ${shortPath(resourcePath.value)}`
-    : 'Create this resource in your server folder'
-);
+      ? `Review changes to ${shortPath(resourcePath.value)}, including any edits to your Lua, manifest and scout/ files.`
+      : `Review changes to ${shortPath(resourcePath.value)}`
+    : 'Review the files for a new resource folder'
+)
 
 /** Closes the resource picker. Pass true to hand the keyboard back to the button that opened it. */
 function closeMenu(returnFocus = false) {
@@ -233,22 +254,138 @@ const ICONS: Record<ResourcePartId, unknown> = {
 
 const activeDef = computed(() => RESOURCE_PARTS.find((p) => p.id === props.part) ?? RESOURCE_PARTS[0]);
 // Overview / Prompts / Assets already render their own code previews inline — Split/Code add nothing there.
-const hasRealDiskFiles = computed(() => Boolean(resourceIsExisting.value && props.resourceFiles?.length));
+const hasRealDiskFiles = computed(() => Boolean(resourcePath.value && props.resourceFiles?.length));
+const developer=ref(false)
+const useClassic=ref(false)
+const prefKey=computed(()=> 'scout:studio:detail:'+(resourcePath.value||props.workspaceRoot+'/'+resourceName.value))
+function setDetail(value:boolean){
+  developer.value=value
+  try{localStorage.setItem(prefKey.value,value?'developer':'guided')}catch{/* Storage may be disabled. */}
+}
+watch(prefKey,(key,previous)=>{
+  useClassic.value=false
+  try{
+    const saved=localStorage.getItem(key)
+    developer.value=saved==='developer'||(saved===null&&!!previous&&localStorage.getItem(previous)==='developer'&&previous.endsWith('/'+resourceName.value))
+  }catch{developer.value=false}
+},{immediate:true})
+watch(()=>props.part,()=>{useClassic.value=false})
+watch(()=>mapStudioState.placementRequest,()=>{emit('update:part','map');emit('update:viewMode','visual')})
+watch(()=>mapStudioState.assetRequest,()=>{emit('update:part','assets');emit('update:viewMode','visual')})
+watch(activityRequest,()=>{useClassic.value=false;emit('update:part','overview');emit('update:viewMode','visual')})
+const guidedArea=computed(()=>props.part==='overview'||!!interaction.value&&['prompts','interface','database','logic'].includes(props.part))
 const supportsCodeView = computed(
-  () => hasRealDiskFiles.value || !['overview', 'prompts', 'assets'].includes(props.part)
+  () => !!interaction.value || hasRealDiskFiles.value || !['overview', 'prompts', 'assets'].includes(props.part)
 );
 const effectiveView = computed<StudioViewMode>(() => (supportsCodeView.value ? props.viewMode : 'visual'));
-const code = computed(() => partCode(props.part));
-const codeLines = computed(() => code.value.code.split('\n'));
+// Show the complete planned files for drafts. A saved file and a proposed
+// version can be compared without replacing an editor buffer.
+const previewFiles = computed(() => {
+  if (hasRealDiskFiles.value && resourceIsExisting.value && !generatedChanged.value) return []
+  return plannedResourceWrites('', '/').map(f => ({path:f.path.slice(1), content:f.content}))
+})
+const previewPath = ref('')
+const previewOnly = computed(() => !hasRealDiskFiles.value || !!previewPath.value)
+const previewFile = computed(() =>
+  previewFiles.value.find(f => f.path === previewPath.value) ??
+  partOutputs(props.part).map(p => previewFiles.value.find(f => f.path === p)).find(Boolean) ??
+  previewFiles.value[0]
+)
+const codeLines = computed(() => (previewFile.value?.content ?? '').split('\n'))
+const outputLabel = (part: ResourcePartId) => {
+  if (resourceIsExisting.value && !generatedChanged.value && !interaction.value) {
+    return part === 'map' || part === 'logic' ? 'Mapped Lua fields' : 'Imported files'
+  }
+  return partOutputs(part).join(' · ')
+}
+const fileSummary = computed(() => {
+  if (hasRealDiskFiles.value) {
+    const count = props.resourceFiles!.length
+    return `${count} indexed ${count === 1 ? 'file' : 'files'}. Review source changes before saving.`
+  }
+  return `${previewFiles.value.length} generated files. Preview the full export in Code.`
+})
+watch([() => props.part, resourcePath, () => props.preferredFilePath], () => {previewPath.value = ''})
+watch(previewFiles, files => {
+  if (!files.some(f => f.path === previewPath.value)) previewPath.value = ''
+})
 const copied = ref(false);
 
 // Real editable CodeMirror file backing Studio Split / Code when working on an existing resource
 const activeDiskFilePath = ref<string>('');
-const activeDiskContent = ref<string>('');
-const activeDiskSavedContent = ref<string>('');
+const diskRaw=ref('');
+const loadedPath=ref('');
+const diskError=ref('');
+const documentTab=computed(()=>props.diskTab(activeDiskFilePath.value));
+const activeDiskSavedContent=computed(()=>documentTab.value?.savedContent??diskRaw.value.replace(/\r\n/g,'\n'));
+const activeDiskContent=computed({
+  get:()=>documentTab.value?.content??activeDiskSavedContent.value,
+  set:(content:string)=>{
+    if (loadedPath.value===activeDiskFilePath.value) emit('edit-disk-file',loadedPath.value,content,diskRaw.value);
+  },
+});
 const diskDiagnostics = ref<Diagnostic[]>([]);
 const diskSymbols = ref<SymbolResolution[]>([]);
 const diskFileDirty = computed(() => activeDiskContent.value !== activeDiskSavedContent.value);
+const diskReady = computed(() => !!loadedPath.value && loadedPath.value === activeDiskFilePath.value)
+const shownFile = computed(() => previewOnly.value ? 'preview:' + (previewFile.value?.path ?? '') : activeDiskFilePath.value)
+const selectedLine = ref(0)
+const selectedMark = ref<HTMLElement>()
+const sourceTip = ref('')
+const highlighted = computed(() => {
+  if (!selectedLine.value) return null
+  const i = selectedLine.value - 1
+  return {
+    before: codeLines.value.slice(0, i).join('\n') + (i ? '\n' : ''),
+    line: codeLines.value[i],
+    after: '\n' + codeLines.value.slice(i+1).join('\n'),
+  }
+})
+function clearJump() {
+  selectedLine.value = 0
+  sourceTip.value = ''
+}
+watch([() => props.part, resourcePath, () => previewFile.value?.content], clearJump, {flush:'sync'})
+async function showStage({line,side}:{line:number;side:'client'|'server'}) {
+  const file=resourceIsExisting.value ? 'scout/'+side+'.lua' : side+'/main.lua'
+  const code = side==='server' ? assembledFiles.value.serverLua : assembledFiles.value.clientLua
+  const preview=previewFiles.value.find(f=>f.path===file)
+  emit('update:viewMode','split')
+  if (preview) {
+    chooseFile('preview:'+file)
+    selectedLine.value = line
+    await nextTick()
+    selectedMark.value?.scrollIntoView({block:'center',inline:'nearest'})
+    selectedMark.value?.focus({preventScroll:true})
+    return
+  }
+  const disk = props.resourceFiles?.find(f=>f.relPath.replace(/\\/g,'/').toLowerCase()===file)
+  if(!disk){
+    sourceTip.value='The generated file is missing. Review the export before using this source link.'
+    return
+  }
+  clearJump()
+  previewPath.value = ''
+  activeDiskFilePath.value=disk.path
+  await loadDiskFileIntoPane(disk.path)
+  if(activeDiskFilePath.value!==disk.path||!diskReady.value)return
+  if(activeDiskContent.value!==code.replace(/\r\n/g,'\n')){
+    sourceTip.value='This file differs from the design. Check the saved code before following a step.'
+    return
+  }
+  pendingJumpLine=line
+  flushPendingJump()
+}
+function chooseFile(value: string) {
+  clearJump()
+  if (value.startsWith('preview:')) {
+    previewPath.value = value.slice(8)
+    return
+  }
+  previewPath.value = ''
+  activeDiskFilePath.value = value
+  void loadDiskFileIntoPane(value)
+}
 const diskEditorRef = ref<InstanceType<typeof CodeMirrorEditor> | null>(null);
 let pendingJumpLine: number | null = null;
 
@@ -266,8 +403,11 @@ function flushPendingJump() {
   });
 }
 let inspectTimer: number | null = null;
+let inspection = 0
 
 async function inspectActiveDiskFile(path: string, content: string) {
+  const id = ++inspection
+  const current = () => id === inspection && path === activeDiskFilePath.value && content === activeDiskContent.value
   if (!path || !path.toLowerCase().endsWith('.lua')) {
     diskDiagnostics.value = [];
     diskSymbols.value = [];
@@ -275,9 +415,11 @@ async function inspectActiveDiskFile(path: string, content: string) {
   }
   try {
     const res = await backend.inspectLuaFile(path, content);
+    if (!current()) return
     diskDiagnostics.value = res.diagnostics;
     diskSymbols.value = res.symbols;
   } catch {
+    if (!current()) return
     diskDiagnostics.value = [];
     diskSymbols.value = [];
   }
@@ -293,6 +435,12 @@ function scheduleInspectDiskFile() {
 function pickBestDiskFileForPart(partId: ResourcePartId): string {
   const list = props.resourceFiles ?? [];
   if (!list.length) return '';
+  if (interaction.value || !resourceIsExisting.value) {
+    for (const rel of partOutputs(partId)) {
+      const match = list.find(f => f.relPath.toLowerCase().replace(/\\/g, '/') === rel)
+      if (match) return match.path
+    }
+  }
   if (partId === 'overview') {
     return list.find((f) => f.relPath.toLowerCase() === 'fxmanifest.lua')?.path ?? list[0].path;
   }
@@ -313,24 +461,32 @@ function pickBestDiskFileForPart(partId: ResourcePartId): string {
   );
 }
 
+let diskReadId=0;
 async function loadDiskFileIntoPane(path: string) {
-  if (!path) {
-    activeDiskContent.value = '';
-    activeDiskSavedContent.value = '';
-    return;
+  const id=++diskReadId;
+  diskError.value='';
+  if (loadedPath.value!==path) {
+    loadedPath.value=''
+    diskDiagnostics.value=[]
+    diskSymbols.value=[]
   }
+  if (!path) return;
   try {
-    const text = await backend.readFile(path);
-    activeDiskContent.value = text;
-    activeDiskSavedContent.value = text;
-    void inspectActiveDiskFile(path, text);
-  } catch {
-    activeDiskContent.value = '';
-    activeDiskSavedContent.value = '';
-    diskDiagnostics.value = [];
-    diskSymbols.value = [];
+    const text=await backend.readFile(path);
+    if (id!==diskReadId || activeDiskFilePath.value!==path) return;
+    diskRaw.value=text;
+    loadedPath.value=path;
+    void inspectActiveDiskFile(path, activeDiskContent.value);
+  } catch (e) {
+    if (id!==diskReadId || activeDiskFilePath.value!==path) return;
+    loadedPath.value='';
+    diskError.value=String(e);
   }
 }
+
+watch(documentTab,(tab,old)=>{
+  if (old && !tab && activeDiskFilePath.value) void loadDiskFileIntoPane(activeDiskFilePath.value);
+});
 
 watch(activeDiskContent, () => {
   if (hasRealDiskFiles.value && activeDiskFilePath.value) {
@@ -342,6 +498,7 @@ watch(
   [() => props.preferredFilePath, () => props.preferredLine],
   ([next, line]) => {
     if (next && props.resourceFiles?.some((f) => f.path === next)) {
+      previewPath.value = ''
       pendingJumpLine = line ?? null;
       if (activeDiskFilePath.value === next && !diskFileDirty.value && activeDiskContent.value) {
         flushPendingJump();
@@ -355,9 +512,7 @@ watch(
 );
 
 function saveActiveDiskFile() {
-  if (!activeDiskFilePath.value) return;
-  emit('save-disk-file', { path: activeDiskFilePath.value, content: activeDiskContent.value });
-  activeDiskSavedContent.value = activeDiskContent.value;
+  if (activeDiskFilePath.value && documentTab.value) emit('save-disk-file',activeDiskFilePath.value);
 }
 
 watch(
@@ -386,16 +541,13 @@ watch(
   }
 );
 
-const fileCount = computed(() => {
-  const f = assembledFiles.value;
-  return [f.fxmanifest, f.configLua, f.clientLua, f.serverLua, f.sql, f.html].filter((s) => s && !s.startsWith('-- No SQL') && !s.startsWith('<!-- Visual NUI disabled')).length;
-});
-
 const copyFailed = ref(false);
 
 async function copyCode() {
   try {
-    await navigator.clipboard.writeText(code.value.code);
+    const content = previewOnly.value ? previewFile.value?.content : diskReady.value ? activeDiskContent.value : undefined
+    if (content === undefined) return
+    await navigator.clipboard.writeText(content);
     copyFailed.value = false;
     copied.value = true;
     window.setTimeout(() => (copied.value = false), 1200);
@@ -406,7 +558,7 @@ async function copyCode() {
 }
 
 function openAsFiles() {
-  if (resourceIsExisting.value && props.resourceFiles?.length) {
+  if (hasRealDiskFiles.value && props.resourceFiles?.length) {
     for (const rf of props.resourceFiles.slice(0, 4)) {
       emit('open-disk-file', rf.path);
     }
@@ -443,13 +595,17 @@ function openAsFiles() {
               <Package v-else :size="16" aria-hidden="true" />
             </span>
             <span class="res-text">
-              <strong class="res-name">{{ allResourcesMode ? 'All Resources' : resourceName || 'untitled_resource' }}</strong>
+              <strong class="res-name">{{ hasOriginal?'Practice · ':'' }}{{ allResourcesMode ? 'All Resources' : resourceName || 'untitled_resource' }}</strong>
               <small class="res-path">{{ allResourcesMode ? `${customResources.length || resources.length} scripts in server` : resourcePath ? shortPath(resourcePath) : 'Not saved yet' }}</small>
             </span>
             <ChevronDown :size="14" class="res-chev" aria-hidden="true" />
           </button>
           <Transition name="res-pop">
             <div v-if="menuOpen" ref="menuEl" class="res-menu" role="dialog" aria-label="Choose a resource">
+              <button v-if="resourcePath && !allResourcesMode" type="button" class="res-item"
+                :disabled="saving" @click="closeMenu(true);emit('practice')">Make a practice copy…</button>
+              <button v-if="hasOriginal" type="button" class="res-item" :disabled="saving"
+                @click="closeMenu(true);emit('original')">Return to original</button>
               <template v-if="resources.length > 1">
                 <button
                   type="button"
@@ -540,7 +696,7 @@ function openAsFiles() {
           <span class="dot" aria-hidden="true"></span>{{ statusLabel }}
         </span>
 
-        <select v-model="framework" class="st-select" aria-label="Framework" title="Framework this resource is built for">
+        <select v-if="!interaction && (developer||useClassic||!guidedArea)" v-model="framework" class="st-select" aria-label="Framework" title="Framework this resource is built for">
           <option value="feather">Feather</option>
           <option value="vorp">VORP</option>
           <option value="bcc">BCC</option>
@@ -548,13 +704,15 @@ function openAsFiles() {
           <option value="standalone">Standalone</option>
         </select>
         <select
+          v-if="(!interaction && (developer||useClassic||!guidedArea)) || (useClassic && part==='database')"
           v-model="flowStudioState.dbDriver"
           class="st-select"
           aria-label="Database library"
           title="Database library this resource uses"
         >
           <option value="oxmysql">oxmysql</option>
-          <option value="feathersql">FeatherSQL</option>
+          <option value="feather-mysql">Feather MySQL</option>
+          <option value="feathersql">FeatherSQL (legacy, unverified)</option>
         </select>
       </div>
 
@@ -589,6 +747,8 @@ function openAsFiles() {
       </div>
 
       <div class="st-actions">
+        <button v-if="canUndo" type="button" class="st-btn" :disabled="saving || hasUnsavedChanges"
+          :title="hasUnsavedChanges?'Resolve draft changes before restoring files':'Restore all files in the last Studio save'" @click="emit('undo')">Undo save</button>
         <button type="button" class="st-btn ai" title="Ask Scout to work on this part" @click="emit('ask-scout', part)">
           <Sparkles :size="13" aria-hidden="true" /> Ask Scout
         </button>
@@ -614,6 +774,16 @@ function openAsFiles() {
       </div>
     </header>
 
+    <GeneratedFilesNotice
+      ref="fileNotice"
+      v-if="!allResourcesMode && resourcePath && workspaceRoot"
+      :key="resourcePath"
+      :root="workspaceRoot"
+      :disk-revision="diskRevision"
+      :disk-tab="diskTab"
+      :saving="saving"
+      @open="emit('open-disk-file', $event)"
+    />
     <div class="st-body">
       <!-- Parts outline -->
       <nav class="st-parts" aria-label="Resource parts">
@@ -624,8 +794,7 @@ function openAsFiles() {
           type="button"
           class="st-part"
           :class="{ active: part === p.id, dim: !partEnabled[p.id] }"
-          :title="`${p.label}: ${p.hint}. Saved to ${p.compilesTo}.`"
-          :aria-label="partCounts[p.id] !== null ? `${p.label}, ${partCounts[p.id]} added` : p.label"
+          :title="`${p.label} · ${p.hint}. ${outputLabel(p.id)}.`"
           :aria-current="part === p.id ? 'page' : undefined"
           @click="emit('update:part', p.id)"
         >
@@ -639,19 +808,30 @@ function openAsFiles() {
 
         <div class="st-flow-note">
           <div class="st-note-row">
-            <span class="st-note-k">{{ activeDef.label }} writes to</span>
-            <span class="st-note-v">{{ activeDef.compilesTo }}</span>
+            <span class="st-note-k">{{ activeDef.label }} · source</span>
+            <span class="st-note-v">{{ outputLabel(part) }}</span>
           </div>
           <div class="st-note-foot">
-            <span class="dot" aria-hidden="true"></span>{{ fileCount }} {{ fileCount === 1 ? 'file' : 'files' }}, one resource. Build visually, ask Scout, or open the files. It is all the same resource.
+            <span class="dot" aria-hidden="true"></span>{{ fileSummary }}
           </div>
         </div>
       </nav>
 
       <!-- Visual stage (kept mounted in Code view so maps / canvases never reset) -->
       <section v-show="effectiveView !== 'code'" class="st-stage">
+        <div v-if="guidedArea" class="detail-nav" role="group" aria-label="Studio detail">
+          <button type="button" :aria-pressed="!developer&&!useClassic" @click="setDetail(false);useClassic=false">Guided</button>
+          <button type="button" :aria-pressed="developer&&!useClassic" @click="setDetail(true);useClassic=false">Developer</button>
+          <button v-if="!(interaction && part==='interface')" type="button" :aria-pressed="useClassic" @click="useClassic=!useClassic">
+            {{ part==='overview'?'Files & assembly':part==='logic'?'Custom graph':part==='database'?'Custom tables':'Extra prompts' }}
+          </button>
+        </div>
         <div class="st-stage-body">
-          <slot />
+          <ActivityStudio @stage="showStage" :root="workspaceRoot" :disk-revision="diskRevision" v-if="guidedArea&&!useClassic&&interaction" @jump="emit('jump',$event)" :developer="developer" :part="part"
+            @navigate="emit('update:part',$event)" @ask="emit('ask-scout',part,$event)" @save="emit('save')" />
+          <StudioStart v-else-if="part==='overview'&&!useClassic" :developer="developer" :resources="resources" :confirm-discard="confirmDiscard"
+            @navigate="emit('update:part',$event)" @scan="emit('scan',$event)" @practice="emit('practice')" @classic="useClassic=true" @ask="emit('ask-scout',part)" />
+          <slot v-else />
         </div>
       </section>
 
@@ -660,24 +840,27 @@ function openAsFiles() {
         <div class="st-code-head">
           <FileCode2 :size="13" aria-hidden="true" />
           <select
-            v-if="hasRealDiskFiles"
             class="st-file-select"
-            :value="activeDiskFilePath"
-            aria-label="Select resource file to edit"
-            @change="activeDiskFilePath = ($event.target as HTMLSelectElement).value; loadDiskFileIntoPane(activeDiskFilePath)"
+            :value="shownFile"
+            aria-label="Select resource file to edit or preview"
+            @change="chooseFile(($event.target as HTMLSelectElement).value)"
           >
-            <option v-for="rf in resourceFiles" :key="rf.path" :value="rf.path">{{ rf.relPath }}</option>
+            <optgroup v-if="hasRealDiskFiles" label="Files in this resource">
+              <option v-for="rf in resourceFiles" :key="rf.path" :value="rf.path">{{ rf.relPath }}</option>
+            </optgroup>
+            <optgroup v-if="previewFiles.length" label="Generated preview">
+              <option v-for="rf in previewFiles" :key="rf.path" :value="'preview:'+rf.path">{{ rf.path }}</option>
+            </optgroup>
           </select>
-          <span v-else class="st-code-file">{{ code.file }}</span>
-          <span v-if="hasRealDiskFiles && diskFileDirty" class="st-dirty-dot" title="Unsaved edits — press Ctrl+S">Unsaved</span>
-          <span v-else class="st-live" title="Synced directly with your resource">
-            <span class="dot" aria-hidden="true"></span>Live
-          </span>
+          <span v-if="previewOnly" class="st-preview">Preview</span>
+          <span v-else-if="!diskReady" class="st-preview">{{ diskError ? 'Unavailable' : 'Loading' }}</span>
+          <span v-else-if="diskFileDirty" class="st-dirty-dot" title="Ctrl+S saves this file">Unsaved</span>
+          <span v-else class="st-preview">On disk</span>
           <button
-            v-if="hasRealDiskFiles && diskFileDirty"
+            v-if="!previewOnly && diskReady && diskFileDirty"
             type="button"
             class="st-mini-save"
-            title="Save file to disk & live-reload (Ctrl+S)"
+            title="Save this file to disk (Ctrl+S)"
             @click="saveActiveDiskFile"
           >
             Save
@@ -687,6 +870,7 @@ function openAsFiles() {
             type="button"
             class="st-icon"
             :title="copied ? 'Copied' : 'Copy this code'"
+            :disabled="previewOnly ? !previewFile : !diskReady"
             aria-label="Copy this code"
             @click="copyCode"
           >
@@ -694,8 +878,11 @@ function openAsFiles() {
             <Copy v-else :size="13" aria-hidden="true" />
           </button>
         </div>
-        <div v-if="hasRealDiskFiles" class="st-code-body real-edit">
+        <div v-if="!previewOnly" class="st-code-body real-edit">
+          <p v-if="!loadedPath || loadedPath!==activeDiskFilePath" role="status">{{ diskError || 'Loading file…' }}</p>
           <CodeMirrorEditor
+            v-else
+            :key="activeDiskFilePath"
             ref="diskEditorRef"
             v-model="activeDiskContent"
             :file-path="activeDiskFilePath"
@@ -710,10 +897,10 @@ function openAsFiles() {
           <div class="st-gutter">
             <span v-for="(_, i) in codeLines" :key="i">{{ i + 1 }}</span>
           </div>
-          <pre class="st-pre"><code>{{ code.code }}</code></pre>
+          <pre class="st-pre"><code v-if="highlighted">{{ highlighted.before }}<mark ref="selectedMark" tabindex="-1">{{ highlighted.line }}</mark>{{ highlighted.after }}</code><code v-else>{{ previewFile?.content }}</code></pre>
         </div>
-        <div class="st-code-foot">
-          {{ hasRealDiskFiles ? 'Editing real file on disk — Ctrl+S saves, syncs Visual & triggers Live Reload.' : `${activeDef.label} writes to ${activeDef.compilesTo}` }}
+        <div class="st-code-foot" role="status">
+          {{ sourceTip || (previewOnly ? 'Generated preview. Review the changes with Save.' : 'Ctrl+S saves this file. Visual edits have their own review.') }}
         </div>
       </aside>
     </div>
@@ -742,7 +929,8 @@ function openAsFiles() {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1 1 320px;
+  flex: 1 1 250px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 .st-kicker {
@@ -810,7 +998,7 @@ function openAsFiles() {
   color: var(--text);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), inset 0 0 0 1px var(--line2);
 }
-.st-actions { display: flex; gap: 6px; flex: 0 1 auto; justify-content: flex-end; flex-shrink: 0; }
+.st-actions { display: flex; gap: 6px; flex: 0 1 auto; justify-content: flex-end; flex-wrap: wrap; }
 
 /* ---------- Resource switcher: always obvious WHICH resource you're editing ---------- */
 .res-anchor { position: relative; flex: 0 1 220px; min-width: 130px; max-width: 240px; }
@@ -1035,6 +1223,11 @@ function openAsFiles() {
 .st-crumb-sep { color: var(--faint); }
 .st-crumb-part { font-weight: 600; color: var(--text); }
 .st-crumb-to { margin-left: 6px; color: var(--muted); font-family: var(--mono); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; }
+.detail-nav{display:flex;gap:4px;align-items:center;flex-wrap:wrap;padding:6px 12px;border-bottom:1px solid var(--line);background:var(--surface)}
+.detail-nav button{font:inherit;font-size:13px;color:var(--text2);padding:6px 10px;background:transparent;border:1px solid transparent;border-radius:6px;cursor:pointer}
+.detail-nav button[aria-pressed=true]{color:var(--text);background:var(--chip);border-color:var(--line2)}
+.detail-nav button:hover{color:var(--accent)}
+.detail-nav button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .st-stage-body { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .st-btn {
   display: inline-flex;
@@ -1113,7 +1306,7 @@ function openAsFiles() {
   border-radius: 0 3px 3px 0;
   background: var(--acc);
 }
-.st-part.dim { opacity: 0.5; }
+.st-part.dim { color: var(--muted); }
 .st-part-ico { flex-shrink: 0; color: var(--muted); }
 .st-part.active .st-part-ico { color: var(--acc); }
 .st-part-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -1190,12 +1383,13 @@ function openAsFiles() {
   animation: code-in 220ms var(--ease) both;
 }
 .view-code .st-code { width: auto; max-width: none; flex: 1 1 auto; border-left: none; }
-.parts-compact .st-parts { width: 64px; }
-.parts-compact .st-part-text,
+.parts-compact .st-parts { width: 86px; padding: 5px 3px; }
+.parts-compact .st-part-text small,
 .parts-compact .st-count,
 .parts-compact .st-flow-note,
 .parts-compact .st-parts-label { display: none; }
-.parts-compact .st-part { justify-content: center; }
+.parts-compact .st-part { flex-direction: column; gap: 3px; padding: 7px 1px; text-align: center; }
+.parts-compact .st-part-text strong { font-size: 11px; line-height: 1.32; }
 @keyframes code-in {
   from { opacity: 0; transform: translateX(10px); }
   to { opacity: 1; transform: none; }
@@ -1253,7 +1447,7 @@ function openAsFiles() {
   flex-direction: column;
   gap: 1px;
 }
-.st-live { display: inline-flex; align-items: center; font-size: 10.5px; color: var(--ok); }
+.st-preview { font-size: 12px; color: var(--text2); white-space: nowrap; }
 .st-icon {
   display: inline-flex;
   padding: 4px;
@@ -1342,6 +1536,7 @@ function openAsFiles() {
   color: var(--text);
   white-space: pre;
 }
+.st-pre mark { color:var(--text);background:var(--subtle);outline:2px solid var(--accent); }
 .st-code-foot {
   padding: 6px 10px;
   border-top: 1px solid var(--line);
@@ -1350,9 +1545,12 @@ function openAsFiles() {
 }
 
 @media (max-width: 1180px) {
-  .st-parts { width: 64px; }
-  .st-part-text, .st-count, .st-flow-note, .st-parts-label, .st-files-sec { display: none; }
-  .st-part { justify-content: center; }
+  .st-parts { width: 86px; padding: 5px 3px; }
+  .st-head { gap: 5px; padding: 5px 8px; }
+  .st-id {flex-basis: 195px;}
+  .st-part-text small, .st-count, .st-flow-note, .st-parts-label, .st-files-sec { display: none; }
+  .st-part { flex-direction: column; gap: 3px; padding: 7px 1px; text-align: center; }
+  .st-part-text strong { font-size: 11px; line-height: 1.32; }
   .st-kicker { display: none; }
 }
 </style>

@@ -1,5 +1,25 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useAgentProject } from '@/composables/useAgentProject'
+import type {ResourceInfo, SimResult} from '@/composables/useBackend'
+import type {EditorBuffer} from '@/core/agent/project'
+import {recheckAction} from '@/core/agent/recheck'
+import {eventRepairIntent,proveEventRepair} from '@/core/agent/eventRepair'
+import {proveQuote,quoteIntent,type Proof,type Run} from '@/core/agent/quote'
+import {inquiry,diagnoseRun,explainTransfer,type Diagnosis} from '@/core/agent/diagnosis'
+import {visualOperation} from '@/core/agent/visual'
+import {activityQuestion, explainActivity, type ActivityExplanation} from '@/core/agent/explainActivity'
+import {activityInput, assembledFiles, compiledActivity, resourcePath, activeProduct} from '@/composables/useResourceProject'
+import {usePlayTests} from '@/composables/usePlayTests'
+import {replayRows} from '@/core/studio/liveTrace'
+import {revision} from '@/core/studio/literals'
+import ExampleExport from './ExampleExport.vue'
+import type {RunRecord} from '@/core/agent/trainingExample'
+import ActionEvidence from './ActionEvidence.vue'
+import ActivityEvidence from './ActivityEvidence.vue'
+import { activityRevision, type ActivityProof } from '@/core/agent/activityProof'
+import ActionObservations from './ActionObservations.vue'
+import { reviewKey } from '@/core/workspace/review';
+import { inject, computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   ArrowUp,
@@ -51,6 +71,13 @@ import {
   enabledSkillNames,
   localModelInstalled,
   localModelName,
+  localModelBusy,
+  localModelStarting,
+  modelProgressLabel,
+  cancelModelOperation,
+  choosingLocalModel,
+  startLocalModel,
+  stopLocalModel,
   memories,
   refreshAgentHealth,
   refreshMemoryAndSkills,
@@ -75,6 +102,18 @@ import {
 
 const props = defineProps<{
   workspaceRoot: string | null;
+  reviewRoot?:string|null
+  resource?:ResourceInfo|null
+  resources?:ResourceInfo[]
+  targetName?:string|null
+  draft?:string|null
+  visible?:boolean
+  fullScope?:boolean
+  buffers?:EditorBuffer[]
+  disk?:number
+  run?:SimResult|null
+  visual?:string
+  live?:string
   /** The server Scout starts when it tests in game: the open server, or one linked to a script. */
   serverRoot?: string | null;
   activeFilePath: string | null;
@@ -87,8 +126,9 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  (e:'scope',all:boolean):void
   (e: 'insert-code', code: string): void;
-  (e: 'open-file', path: string): void;
+  (e: 'open-file', path: string, line?:number): void;
   (e: 'inspect-checkpoint-diff', cp: CheckpointSummary): void;
   (e: 'files-edited', paths: string[], quiet?: boolean): void;
   (e: 'open-settings', section?: SettingsSection): void;
@@ -98,16 +138,57 @@ const emit = defineEmits<{
 }>();
 
 interface ChatItem {
+  metrics?:RunRecord
+  proof?:Proof;
+  explanation?: ActivityExplanation
+  preview?:ActivityProof
+  appliedDraft?:boolean
+  replayRequest?:string
+  diagnosis?:Diagnosis
   id: string;
   role: 'user' | 'assistant';
   content: string;
   contextLabel?: string;
+  reviewOutcome?: string;
+  modelNotes?: string;
   traces?: AgentToolTrace[];
   checkpoints?: CheckpointSummary[];
   provider?: string;
   tracesExpanded?: boolean;
   wasPlanMode?: boolean;
   attachedLabels?: string[];
+}
+
+// The native proposal header describes the instant before review. Preserve the
+// original for history and export, but avoid a second, contradictory status.
+function displayMessage(item: ChatItem): string {
+  if (!item.reviewOutcome) return item.content;
+  return item.content.replace(
+    /^(?:One proposed file is|(\d+) proposed files are) pending review\. No files have been saved by this proposal\.(?=\r?\n|$)/,
+    (_, count?: string) => count ? `Scout proposed changes to ${count} files.` : 'Scout proposed changes to one file.'
+  );
+}
+
+// When the harness removes an unsupported claim it appends a status and a
+// verification note. Keep the verification note after the user has decided.
+function displayModelNotes(item: ChatItem) {
+  if (!item.reviewOutcome) return item.modelNotes;
+  return item.modelNotes?.replace(
+    /Changes are pending review\. (?=(?:A matching game or server log line was recorded\.|An action ran in the simulator\.|The simulator loaded Lua\.|No successful simulation or live result was recorded\.)[^\n]*$)/,
+    ''
+  );
+}
+
+// The model finished before the user chose hunks. Give subsequent turns the
+// final decision so they don't treat the original proposal as pending or saved in full.
+function historyMessage(item: ChatItem): AgentMessage {
+  const { role, content, reviewOutcome } = item;
+  if (!reviewOutcome) return { role, content };
+  const files = item.checkpoints?.map((cp) => cp.path.split(/[\\/]/).pop()).join(', ');
+  return {
+    role,
+    content: `Before review\n${content}\n\nFinal review result\n${reviewOutcome}${files ? '\nSaved files · ' + files : ''}`,
+  };
 }
 
 type MdBlock =
@@ -123,6 +204,13 @@ const budget = ref<ContextBudgetInfo>({
   usage_pct: 0,
   compacted: false,
 });
+
+function updateBudget(next?: ContextBudgetInfo) {
+  // Providers can omit usage. A previous turn's count no longer describes this reply.
+  budget.value = next && Number.isFinite(next.usage_pct) && next.max_tokens > 0 && next.estimated_tokens >= 0
+    ? next
+    : { estimated_tokens: 0, max_tokens: budget.value.max_tokens, usage_pct: 0, compacted: false }
+}
 
 const promptText = ref('');
 const sending = ref(false);
@@ -195,8 +283,172 @@ const mentionNatives = ref<RedLookupEntry[]>([]);
 const attachedItems = ref<Attachment[]>([]);
 const menuHighlight = ref(0);
 const mentionSearchEl = ref<HTMLInputElement | null>(null);
+const review = inject(reviewKey, null);
+const reviewFirst = ref(true);
 const composerEl = ref<HTMLTextAreaElement | null>(null);
 const dropActive = ref(false);
+// Project access is local to a provider, model, endpoint and target. Reopening
+// the same local chat must never attach it to a new cloud conversation.
+const destination = computed(() => agentConfig.mode === 'slm' ? 'local' : JSON.stringify([
+  activeProviderId.value, activeModelId.value, agentConfig.byokProvider === 'custom' ? agentConfig.customBaseUrl : null
+]))
+const targetId = computed(() => JSON.stringify([props.reviewRoot, props.workspaceRoot, props.resource?.path, props.draft, destination.value]))
+const {project,loading:loadingProject,warning:projectWarning,parts,sentParts,includeFile,cloudApproved,enabled:contextEnabled,omitted,load:readProject,loadPlan}=useAgentProject(()=>({
+  resource:props.resource,
+  resources:props.resources,
+  buffers:props.buffers,
+  disk:props.disk,
+  visible:props.visible,
+  local:agentConfig.mode==='slm',
+  contextKey: targetId.value,
+  activeDiagnostics:props.activeDiagnostics,live:props.live,visual:props.visual,run:props.run
+}))
+const allTools=ref(false)
+const scopeId = computed(() => JSON.stringify([targetId.value, contextEnabled.value]))
+const archives=new Map<string,{chat:ChatItem[];id:string;draft:string;attachments:Attachment[];budget:ContextBudgetInfo;file:string|null}>()
+const pinnedFile=ref<string|null>(null)
+const fileChanged=computed(()=>contextEnabled.value&&promptText.value.length>0&&pinnedFile.value!==props.activeFilePath&&includeFile.value)
+const draftUndo=ref<(()=>void)|null>(null)
+function undoDraftEdit(){
+  try{draftUndo.value?.();emit('toast','Draft change undone.')}
+  catch(e){emit('toast',friendlyError(e))}
+  finally{draftUndo.value=null}
+}
+watch(scopeId,(key,old)=>{
+  if(sending.value)void stopRun()
+  archives.set(old,{chat:chat.value,id:sessionId.value,draft:promptText.value,attachments:attachedItems.value,budget:budget.value,file:pinnedFile.value})
+  const previous=archives.get(key)
+  // Keep a typed question when opting into project access. Never transfer the
+  // other chat's text on revoke or when moving to another destination.
+  const approving = cloudApproved.value && old === JSON.stringify([targetId.value, false])
+  const typedDraft = approving && !previous?.draft ? promptText.value : ''
+  if (typedDraft) archives.get(old)!.draft = ''
+  chat.value=previous?.chat??[]
+  sessionId.value=previous?.id??('session-'+Date.now()+'-'+Math.random().toString(36).slice(2))
+  promptText.value=previous?.draft||typedDraft
+  attachedItems.value=previous?.attachments??[]
+  pinnedFile.value=previous?.file??props.activeFilePath
+  budget.value=previous?.budget??{estimated_tokens:0,max_tokens:24000,usage_pct:0,compacted:false}
+  mentionMenuOpen.value=false
+  draftUndo.value=null
+  scrollToBottom()
+})
+watch(promptText,(next,old)=>{if(!old&&next)pinnedFile.value=props.activeFilePath},{flush:'sync'})
+function togglePart(key:string){
+  omitted.value=omitted.value.includes(key)?omitted.value.filter(k=>k!==key):[...omitted.value,key]
+}
+const play = usePlayTests()
+const visualChat = computed(() => !props.fullScope && contextEnabled.value && !!props.visual && !!activityInput.value)
+const selectedReport = computed(() => play.latest.value.find(row=>row.id===play.selectedCase.value))
+const hasTypedAction=computed(()=>{
+  if(!contextEnabled.value)return false
+  const text = promptText.value.trim()
+  return !!(props.resource&&(quoteIntent(text)||eventRepairIntent(text)||inquiry(text))) ||
+    (visualChat.value && !!activityQuestion(text)) ||
+    (!!props.visual && /^(?:change|set|make|raise|lower|update|move|place|connect|price)\s/i.test(text))
+})
+const canSubmit=computed(()=>!sending.value&&!fileChanged.value&&!!promptText.value.trim()&&(activeModelConfigured.value||hasTypedAction.value))
+function runsMatch(item:ChatItem){
+  const current=project.value?.plan
+  if(!item.proof||!current)return false
+  if(item.checkpoints?.length)return item.proof.revision===revision(JSON.stringify([current.scripts.client,current.scripts.server]))
+  return item.proof.source===current.revision
+}
+async function structuredTurn(text:string,session:string,build:boolean):Promise<ChatItem|undefined>{
+  const make=(content:string):ChatItem=>({role:'assistant',id:'check-'+Date.now(),content,provider:'Studio'})
+  const active=()=>session===sessionId.value&&!stopping.value
+  if(props.visual&&!props.fullScope){
+    if(omitted.value.includes('selection'))return make('The Studio selection is unchecked. Include it to work on this draft.')
+    const question=activityQuestion(text)
+    const input=activityInput.value
+    if(question && input && compiledActivity.value){
+      const live=question==='live' && resourcePath.value ? replayRows(input.resource) : []
+      const explanation=explainActivity(question,input,play.subject.value,compiledActivity.value.revision,
+        selectedReport.value, live, assembledFiles.value.errors)
+      return {...make(explanation.answer+'\n\n'+explanation.next),explanation}
+    }
+    const op=visualOperation(text)
+    if(op){
+      const answer=make(op.description)
+      let note='No player action was tested. Check the result in Studio before saving.'
+      if(op.preview && isTauriRuntime()){
+        liveStatus.value='Checking the proposed activity in the simulator…'
+        const proof = await op.preview.check((name,task)=>{
+          if(!active()||!op.current())throw new Error('The active draft changed or the run stopped. Please retry.')
+          return backend.simulateResource(name,task)
+        })
+        if(!active())return
+        if(!op.current())throw new Error('The design changed during testing. Please retry.')
+        answer.preview=proof
+        if(!proof.passed) {
+          answer.content='The proposed activity did not match the local checks. The draft is unchanged.'
+          return answer
+        }
+        note='Simulated with test data · '+proof.trials.map(trial=>trial.title).join(', ')+'.'
+        const exact=proof.trials.find(t=>t.id==='exact')
+        if(exact?.effects?.length) note+='\n\nExact cash\n'+exact.effects.map(e=>e.label+' '+e.value).join('\n')
+      }
+      if(!build){
+        answer.content=op.title+' '+op.description+' The draft is unchanged.'+(answer.preview?'':' '+note)
+        answer.wasPlanMode=true
+        answer.replayRequest=text
+        return answer
+      }
+      const decision=await askUser({title:op.title,message:op.description+'\n\n'+note+'\n\nOnly the visual draft will change. Save in Studio to write files.',
+        buttons:[{id:'cancel',label:'Keep current draft'},{id:'apply',label:'Update draft',kind:'primary'}]})
+      if(decision!=='apply'||!active()){
+        answer.content='Draft unchanged.'
+        return answer
+      }
+      draftUndo.value=op.apply()
+      answer.appliedDraft=true
+      answer.content='Updated the visual draft. '+op.description+' Save in Studio to review the files.'
+      return answer
+    }
+  }
+  const repair=eventRepairIntent(text)
+  const request=quoteIntent(text)
+  const question=inquiry(text)
+  if((!request&&!question&&!repair)||!props.resource||!isTauriRuntime())return
+  if(question&&!request){
+    if(omitted.value.includes('manifest')||question==='run'&&omitted.value.includes('run'))
+      return make('The evidence for this question is unchecked. Include the load order and last F5 run to inspect them locally.')
+    const index=await readProject()
+    if(!index||!active())return
+    const diagnosis=question==='run'?diagnoseRun(index,props.run):await explainTransfer(index,backend.simulateResource)
+    if(!diagnosis||!active())return
+    return {...make(diagnosis.answer),diagnosis}
+  }
+  if(!request&&!repair)return
+  if(omitted.value.includes('manifest') || repair && omitted.value.includes('run'))
+    return make('Include the load order and the failed event check to preview the patch.')
+  const index=await readProject()
+  if(!index||!active())return
+  const run:Run=async(name,task)=>{
+    if(!active())throw new Error('Stopped before completing the checks.')
+    return backend.simulateResource(name,task)
+  }
+  const proof=request?await proveQuote(index,request,run):await proveEventRepair(index,props.run,run)
+  if(!proof||!active())return
+  const answer=make(proof.verified?(repair?'The proposed event reached the simulated server handler.':'The proposed change matched the simulated quote checks.'):'The proposal did not match the expected results. I left the files alone.')
+  answer.proof=proof
+  if(!proof.verified)return answer
+  if(!proof.edits.length){answer.content='The requested setting is already in place. No files changed.';return answer}
+  if(!build||!review||!props.reviewRoot){
+    answer.content='This is a read-only preview. Switch to Build to review the proposed changes.'
+    if(!build && review && props.reviewRoot){answer.wasPlanMode=true;answer.replayRequest=text}
+    return answer
+  }
+  if(index.plan.dirty.length){answer.content='The checks include unsaved changes. Save or discard those edits before applying this proposal.';return answer}
+  const verify=async()=>active()&&(await readProject())?.revision===index.revision&&active()
+  if(!await verify())throw new Error('The script changed during verification. Please retry.')
+  const approved=await review(proof.edits,props.reviewRoot,'Scout',{proof,verify})
+  answer.checkpoints=approved
+  answer.reviewOutcome=approved.length?'Applied the checked changes together.':'Discarded. No files changed.'
+  return answer
+}
+
+
 
 // The open folder's files, loaded when the menu opens and reused for 30 seconds.
 const fileIndex = ref<QuickFileEntry[]>([]);
@@ -225,7 +477,7 @@ watch(
   () => props.workspaceRoot,
   () => {
     fileIndexRoot = '';
-    attachedItems.value = attachedItems.value.filter((a) => !a.paths?.length);
+    fileIndex.value=[];
   }
 );
 
@@ -532,6 +784,7 @@ function focusMenuSearch() {
 }
 
 async function openMentionMenu(tab: MenuTab | 'quick' | 'file' = 'all') {
+  if (!contextEnabled.value) return;
   mentionTab.value = tab === 'quick' ? 'all' : tab === 'file' ? 'files' : tab;
   mentionMenuOpen.value = true;
   mentionQuery.value = '';
@@ -607,6 +860,11 @@ function onComposerInput() {
 
 /** Something from outside the panel (a file tree row) asked to be attached. */
 async function attachFromPath(path: string, isDir: boolean, name: string) {
+  if (!contextEnabled.value) {
+    emit('toast','Enable project access for this chat before attaching files.');
+    return;
+  }
+  const intended = scopeId.value;
   const rel = relFromAbs(path);
   if (!rel) {
     emit('toast', `Could not attach ${name}. Only files inside the open folder can be attached.`);
@@ -617,6 +875,7 @@ async function attachFromPath(path: string, isDir: boolean, name: string) {
     return;
   }
   await ensureFileIndex();
+  if (scopeId.value !== intended) return;
   addPathAttachment(scriptRels.value.has(rel) ? 'resource' : 'folder', rel, rel === '.' ? scriptIndex.value.find((s) => s.rel === '.')?.name ?? name : name);
 }
 
@@ -711,8 +970,17 @@ function attachWorldMapContext() {
   });
 }
 
-function executePlanFromReply() {
+function executePlanFromReply(item:ChatItem) {
+  if (item!==chat.value.at(-1) || sending.value || promptText.value.trim()) return
+  if ((item.preview && activityRevision()!==item.preview.source) || (item.proof && !runsMatch(item))) {
+    emit('toast','This plan belongs to an earlier revision. Ask for a fresh check first.')
+    return
+  }
   agentConfig.executionMode = 'build';
+  if (item.replayRequest) {
+    void sendPrompt(item.replayRequest, true)
+    return
+  }
   sendPrompt(
     'Go ahead with the plan above, one step at a time. Check every Lua file you change in the simulator, verify native hashes with RedLookup, and fix any problems you find.'
   );
@@ -806,7 +1074,8 @@ const isReady = computed(() =>
 const modelStateLabel = computed(() => {
   if (!anyModelConfigured.value) return 'No model set up';
   if (!activeModelConfigured.value) return 'Choose a model';
-  if (agentConfig.mode === 'slm' && !slmStatus.value?.running) return `${activeModelDisplayName.value} · not started`;
+  if (agentConfig.mode === 'slm' && !slmStatus.value?.running)
+    return `${activeModelDisplayName.value} · ${localModelStarting.value ? 'starting…' : 'not started'}`;
   return activeModelDisplayName.value;
 });
 
@@ -830,7 +1099,8 @@ watch(
       promptText.value = val;
       emit('consume-pending');
     }
-  }
+  },
+  { immediate: true }
 );
 
 function scrollToBottom() {
@@ -914,6 +1184,7 @@ function formatInlineHtml(text: string): string {
 }
 
 function summarizeTraces(traces: AgentToolTrace[]): string {
+  if(traces.length===1&&!traces[0].ok&&['edit_file','write_file'].includes(traces[0].tool))return 'Could not apply'
   if (traces.length === 1) return traces[0].summary || toolLabel(traces[0].tool);
   const failed = traces.filter((t) => !t.ok).length;
   return `${traces.length} steps${failed ? ` · ${failed} did not work` : ''}`;
@@ -932,24 +1203,21 @@ async function copySnippet(code: string, key: string) {
 }
 
 async function toggleLocalScout() {
+  if (localModelBusy.value) return;
+  const stopping = slmStatus.value?.running;
   try {
-    if (slmStatus.value?.running) {
-      slmStatus.value = await backend.stopSlm();
-      emit('toast', 'Built-in model stopped.');
-    } else {
-      emit('toast', 'Starting the built-in model. This can take a minute.');
-      slmStatus.value = await backend.startSlm();
-      emit('toast', 'Built-in model started.');
-    }
+    if (stopping) await stopLocalModel();
+    else await startLocalModel();
+    emit('toast', stopping ? 'Local model stopped.' : 'Local model started.');
   } catch (err) {
-    emit('toast', `Could not ${slmStatus.value?.running ? 'stop' : 'start'} the built-in model. ${friendlyError(err)}`);
+    emit('toast', `Could not ${stopping ? 'stop' : 'start'} the local model. ${friendlyError(err)}`);
   }
 }
 
 // The picker only ever lists models that are really set up, so picking one never dead-ends in Settings.
 function pickLocalModel() {
   agentConfig.mode = 'slm';
-  agentConfig.slmModel = /lite/i.test(localModelName.value) ? 'scout-1-lite' : 'scout-1';
+  if (!slmStatus.value?.custom) agentConfig.slmModel = /lite/i.test(localModelName.value) ? 'scout-1-lite' : 'scout-1';
   modelMenuOpen.value = false;
 }
 
@@ -963,7 +1231,7 @@ function openModelSetup() {
   emit('open-settings', 'ai');
 }
 
-const SCOUT_CHANGE_TOOLS = new Set(['edit_file', 'write_file']);
+const SCOUT_CHANGE_TOOLS = new Set(['edit_file', 'write_file', 'review']);
 
 /** Keep the cards and the recent-changes list in step with the undo copies the app holds. */
 async function refreshRecentChanges() {
@@ -988,26 +1256,22 @@ function reloadablePaths(item: ChatItem): string[] {
   });
 }
 
-/** Steps that really run or check a script. */
-const CHECKING_TOOLS = new Set([
-  'simulate_lua',
-  'trigger_hmr_reload',
-  'run_server_command',
-  'read_server_console',
-  'read_game_log',
-]);
-
-/**
- * The reply says something ran, was tested or works, but no step in it ran or checked anything.
- * Small models do this; the note keeps the user from trusting an unchecked "it works".
- */
-function claimsUncheckedRun(item: ChatItem): boolean {
-  if (!/\b(executed|ran|tested|verified|succeeded|works in game|worked in game)\b/i.test(item.content)) return false;
-  return !item.traces?.some((t) => CHECKING_TOOLS.has(t.tool) && t.ok);
+/** A reload, a command being sent, or reading an arbitrary log is not a test. */
+function runEvidence(item: ChatItem) {
+  if (item.reviewOutcome) return '';
+  const traces=item.traces??[];
+  const observed=traces.filter(t=>t.ok && ['read_game_log','read_server_console'].includes(t.tool) && t.summary.startsWith('Saw "'));
+  if (observed.length) return observed.map(t=>t.summary).join(' · ');
+  if (traces.some(t => t.tool === 'check_action')) return ''
+  if (traces.some(t=>t.tool==='simulate_lua' && t.ok)) return 'Local simulation passed. No in-game result was observed.';
+  if (traces.some(t=>t.tool==='trigger_hmr_reload' && t.ok)) return 'The server acknowledged the reload. Gameplay is unverified.';
+  if (/\b(executed|ran|tested|verified|succeeded|works in game|worked in game)\b/i.test(item.content)) return 'No successful test or matching game log line was recorded for this reply.';
+  return '';
 }
 
 /** The reply talks about reloading or restarting, though no reload step succeeded. */
 function claimsReload(item: ChatItem): boolean {
+  if (item.reviewOutcome) return false;
   return /\b(reload|reloaded|restart|restarted)\b/i.test(item.content);
 }
 
@@ -1047,7 +1311,7 @@ async function undoAll(list: CheckpointSummary[]) {
 
 async function undoOrphanChanges() {
   await undoAll(orphanChanges.value);
-  orphanChanges.value = [];
+  orphanChanges.value = orphanChanges.value.filter(cp => !isUndone(cp));
 }
 
 async function answerApproval(id: string, allow: boolean) {
@@ -1071,11 +1335,11 @@ function formatChangeTime(ts: string): string {
 async function compactNow() {
   if (chat.value.length < 2 || sending.value) return;
   const session = sessionId.value;
-  const history: AgentMessage[] = chat.value.map((c) => ({ role: c.role, content: c.content }));
+  const history = chat.value.map(historyMessage);
   try {
     const res = await backend.compactAgentHistory(history, activeProviderId.value, true);
     if (session !== sessionId.value || sending.value) return;
-    budget.value = res.budget;
+    updateBudget(res.budget);
     chat.value = res.history.map((m, idx) => ({
       id: `cmp-${Date.now()}-${idx}`,
       role: m.role === 'assistant' ? 'assistant' : 'user',
@@ -1088,13 +1352,21 @@ async function compactNow() {
 }
 
 /** Ask Scout to stop. The run ends at its next safe point and reports what it had done. */
+let startingForRun: string | null = null;
+watch(modelProgressLabel, (label) => {
+  if (!label || !startingForRun || startingForRun !== currentRunId) return;
+  if (stopping.value) void cancelModelOperation().catch(() => {});
+  else liveStatus.value = label;
+});
+
 async function stopRun() {
   if (!sending.value || stopping.value) return;
   stopping.value = true;
   liveStatus.value = 'Stopping…';
   pendingApprovals.value = [];
   try {
-    await backend.stopScoutAgent(currentRunId);
+    if (startingForRun && startingForRun === currentRunId) await cancelModelOperation();
+    else await backend.stopScoutAgent(currentRunId);
   } catch {
     // Nothing to stop, or the run is already ending on its own.
   }
@@ -1123,10 +1395,16 @@ async function startNewSession() {
   budget.value = { estimated_tokens: 0, max_tokens: budget.value.max_tokens, usage_pct: 0, compacted: false };
 }
 
-async function sendPrompt(overrideText?: string) {
+let startedAt=0
+let firstUsefulMs:number|undefined
+
+async function sendPrompt(overrideText?: string, structuredOnly=false) {
   const text = (overrideText ?? promptText.value).trim();
   if (!text || sending.value) return;
-  if (!activeModelConfigured.value) {
+  if(fileChanged.value&&!overrideText){emit('toast','Choose which open file to use before sending.');return}
+  const chatOnly = !contextEnabled.value;
+  const typed=!chatOnly && (!!(props.resource&&(quoteIntent(text)||eventRepairIntent(text)||inquiry(text)))||!!props.visual)
+  if (!activeModelConfigured.value&&!typed) {
     emit('toast', anyModelConfigured.value ? 'Choose a model first, from the menu under the message box.' : 'Set up a model first, then Scout can answer.');
     if (overrideText) promptText.value = text;
     return;
@@ -1135,19 +1413,43 @@ async function sendPrompt(overrideText?: string) {
   modelMenuOpen.value = false;
   const session = sessionId.value;
 
-  const ctxTag = props.selectedText
+  const provider = activeProviderId.value;
+  const model = activeModelId.value;
+  const digest = provider === 'slm' ? slmStatus.value?.model_sha256 : null;
+  const remote = provider === 'custom' ? agentConfig.customBaseUrl : '';
+  const sameDestination = () => contextEnabled.value !== chatOnly && activeProviderId.value === provider && activeModelId.value === model &&
+    (provider !== 'slm' || (slmStatus.value?.model_sha256 ?? null) === (digest ?? null)) &&
+    (provider !== 'custom' || agentConfig.customBaseUrl === remote);
+  const targetRoot=chatOnly ? null : props.workspaceRoot
+  const shareFile = !chatOnly && includeFile.value
+  const sourcePath=shareFile?props.activeFilePath:null
+  const sourceContent=shareFile?props.activeFileContent:null
+  const selection=shareFile?props.selectedText:''
+  const activePlan=loadPlan()
+  const sourceProject=chatOnly ? null : project.value
+  const sourceRun=props.run?.scope
+  const activeTest=sourceProject && sourceRun && sourceRun.root===sourceProject.plan.resource.path &&
+    !sourceRun.stale && sourceRun.revision===sourceProject.plan.revision &&
+    sourceRun.test?.step.expect.length && !omitted.value.includes('run')
+    ? sourceRun.test : undefined
+  startedAt=performance.now()
+  firstUsefulMs=undefined
+  const metrics:RunRecord={scope:chatOnly?'chat':allTools.value?'all':'focused',model:digest ? localModelName.value : model,elapsedMs:0,versions:{...sourceProject?.versions},revision:sourceProject?.revision}
+  const ctxTag = selection
     ? `${activeFileName.value || 'selection'} · ${props.selectedText.split('\n').length} lines`
-    : activeFileName.value || undefined;
+    : shareFile ? activeFileName.value || undefined:undefined;
 
-  const sentAttachments = [...attachedItems.value];
+  const manual=chatOnly ? [] : [...attachedItems.value]
+  const sentAttachments = [...manual,...sentParts.value];
   attachedItems.value = [];
-  const sentMode = agentConfig.executionMode;
+  const sentMode = chatOnly ? 'plan' : agentConfig.executionMode;
+  const reviewRoot = reviewFirst.value && sentMode === 'build' && review ? props.reviewRoot??props.workspaceRoot : null;
 
   chat.value.push({
     id: `u-${Date.now()}`,
     role: 'user',
     content: text,
-    contextLabel: ctxTag,
+    contextLabel: chatOnly ? 'Chat only' : [props.targetName,ctxTag,project.value?.plan.revision].filter(Boolean).join(' · '),
     attachedLabels: sentAttachments.map(attachLabel),
   });
   scrollToBottom();
@@ -1160,19 +1462,34 @@ async function sendPrompt(overrideText?: string) {
   const runId = `panel-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   currentRunId = runId;
 
-  const history: AgentMessage[] = chat.value.slice(0, -1).map((c) => ({
-    role: c.role,
-    content: c.content,
-  }));
+  const history = chat.value.slice(0, -1).map(historyMessage);
 
   try {
-    // The built-in model starts itself the first time it is needed.
-    if (agentConfig.mode === 'slm' && isTauriRuntime() && !slmStatus.value?.running) {
-      liveStatus.value = 'Starting the built-in model. This can take a minute…';
+    if(typed){
+      liveStatus.value='Checking the selected resource…'
+      const result=await structuredTurn(text,session,sentMode==='build')
+      if(session!==sessionId.value||stopping.value)return
+      if(result){
+        result.metrics={...metrics,model:'Studio',scope:'structured',elapsedMs:Math.round(performance.now()-startedAt)}
+        chat.value.push(result)
+        scrollToBottom()
+        void refreshRecentChanges()
+        return
+      }
+      if(!activeModelConfigured.value)throw new Error('This request needs a model. Choose one in Settings.')
+    }
+    if (structuredOnly) throw new Error('The checked plan no longer applies. Ask for a new preview.')
+    if (!sameDestination()) throw new Error('The selected model changed. Check the destination and send again.');
+    if (provider === 'slm' && choosingLocalModel.value) throw new Error('Wait for the model file check to finish.');
+    if (provider === 'slm' && isTauriRuntime() && !slmStatus.value?.running) {
+      liveStatus.value = 'Starting the local model. This can take a minute…';
+      if (!localModelStarting.value) startingForRun = runId;
       try {
-        slmStatus.value = await backend.startSlm();
+        await startLocalModel();
       } catch (err) {
-        throw new Error(`Could not start the built-in model. ${friendlyError(err)}`);
+        if (!stopping.value) throw new Error(`Could not start the local model. ${friendlyError(err)}`);
+      } finally {
+        if (startingForRun === runId) startingForRun = null;
       }
       if (!stopping.value) liveStatus.value = 'Thinking…';
     }
@@ -1182,37 +1499,50 @@ async function sendPrompt(overrideText?: string) {
       }
       return;
     }
+    if (!sameDestination()) throw new Error('The selected model changed. Check the destination and send again.');
     const res = await backend.runScoutAgent({
-      provider: activeProviderId.value,
-      base_url:
-        agentConfig.mode === 'slm'
-          ? 'http://127.0.0.1:47322/v1'
-          : agentConfig.byokProvider === 'custom'
-            ? agentConfig.customBaseUrl || null
-            : null,
-      model: activeModelId.value,
-      api_key: agentConfig.mode === 'byok' ? agentConfig.apiKey || null : null,
-      workspace_root: props.workspaceRoot,
-      server_root: props.serverRoot ?? null,
-      active_file_path: props.activeFilePath,
-      active_file_content: props.activeFileContent,
-      selected_text: props.selectedText || null,
-      redlookup_mcp_url: agentConfig.mcpUrl || null,
+      provider,
+      base_url: provider === 'slm' ? 'http://127.0.0.1:47322/v1' : remote || null,
+      model,
+      api_key: provider === 'slm' ? null : agentConfig.apiKey || null,
+      workspace_root: targetRoot,
+      tool_scope:chatOnly?'chat':allTools.value?'all':'focused',
+      action_plan:activePlan,
+      server_root: chatOnly ? null : props.serverRoot ?? null,
+      active_file_path: sourcePath,
+      active_file_content: sourceContent,
+      selected_text: selection || null,
+      redlookup_mcp_url: chatOnly ? null : agentConfig.mcpUrl || null,
       session_id: sessionId.value,
       execution_mode: sentMode,
       thinking_mode: agentConfig.thinkingMode,
-      enabled_skills: enabledSkillNames.value,
+      enabled_skills: chatOnly ? [] : enabledSkillNames.value,
       attached_context: sentAttachments.length
         ? sentAttachments.map(({ kind, label, content, paths }) => ({ kind, label, content, paths: paths ?? null }))
         : null,
       history,
       prompt: text,
       run_id: runId,
-      origin: 'panel',
+      origin: reviewRoot ? 'review-panel' : 'panel',
     });
+    metrics.elapsedMs=Math.round(performance.now()-startedAt)
+    metrics.firstUsefulMs=firstUsefulMs
+    let reviewOutcome: string | undefined;
+    if (res.proposed?.length && review && reviewRoot && session === sessionId.value && !stopping.value) {
+      const guard=sourceProject?{
+        verify:async()=>session===sessionId.value&&!stopping.value&&(await readProject())?.revision===sourceProject.revision&&session===sessionId.value,
+        recheck:activeTest ? (edits:typeof res.proposed)=>recheckAction(sourceProject,activeTest,edits??[]) : undefined,
+      }:undefined
+      const approved = await review(res.proposed, reviewRoot, 'Scout',guard);
+      res.checkpoints = approved;
+      res.edited_files = approved.map((cp) => cp.path);
+      reviewOutcome = approved.length
+        ? `Applied selected changes to ${approved.length} ${approved.length === 1 ? 'file' : 'files'}.`
+        : 'Proposal discarded. No files changed.';
+    }
 
-    // Files changed on disk whatever happened to the chat in the meantime.
-    if (res.edited_files.length > 0) {
+    // Reviewed writes already refresh open documents through useReview.
+    if (res.edited_files.length > 0 && !reviewRoot) {
       emit('files-edited', res.edited_files);
     }
     refreshMemoryAndSkills(props.workspaceRoot);
@@ -1223,24 +1553,33 @@ async function sendPrompt(overrideText?: string) {
       if (res.checkpoints.length) orphanChanges.value = [...orphanChanges.value, ...res.checkpoints];
       return;
     }
-    budget.value = res.budget;
+    const failedEdit=res.traces.some(t=>!t.ok&&['edit_file','write_file'].includes(t.tool))
+    if(failedEdit&&!res.proposed?.length&&!res.edited_files.length&&!promptText.value){
+      promptText.value=text
+      attachedItems.value=manual
+    }
+    updateBudget(res.budget);
     chat.value.push({
       id: `a-${Date.now()}`,
       role: 'assistant',
       content: res.reply,
+      modelNotes: res.model_notes,
+      metrics,
+      reviewOutcome,
       traces: res.traces,
       checkpoints: res.checkpoints,
       provider: res.provider_used,
       tracesExpanded: false,
-      wasPlanMode: sentMode === 'plan' && !stopping.value,
+      wasPlanMode: !chatOnly && sentMode === 'plan' && !stopping.value,
     });
     scrollToBottom();
   } catch (err) {
     if (session !== sessionId.value) return;
+    if(!promptText.value){promptText.value=text;attachedItems.value=manual}
     chat.value.push({
       id: `e-${Date.now()}`,
       role: 'assistant',
-      content: `**Scout could not answer.**\n\n${friendlyError(err)}\n\nYou can start the built-in model or add an API key in Settings, under Models.`,
+      content: `**Scout could not finish.**\n\n${friendlyError(err)}`,
     });
     scrollToBottom();
   } finally {
@@ -1292,6 +1631,7 @@ onMounted(async () => {
         }
         liveStatus.value = p.kind === 'tool_start' && p.tool ? `${TOOL_DOING[p.tool] ?? toolLabel(p.tool)}…` : p.message;
         if (p.kind === 'tool_done' || p.kind === 'verify' || p.kind === 'checkpoint' || p.kind === 'compacted') {
+          if(firstUsefulMs==null&&p.kind==='tool_done'&&p.ok&&p.tool&&['read_file','check_action','edit_file','write_file','redlookup_search'].includes(p.tool))firstUsefulMs=Math.round(performance.now()-startedAt)
           liveSteps.value = [...liveSteps.value.slice(-10), p];
           scrollToBottom();
         }
@@ -1354,6 +1694,26 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <details class="agent-target" v-if="workspaceRoot || draft || visual">
+      <summary :title="workspaceRoot||'Visual draft'">{{ draft?'Draft · '+draft:resource?.name||'Whole folder' }} · {{ loadingProject?'Indexing…':sentParts.length+' context items' }}</summary>
+      <div class="agent-settings">
+        <label v-if="targetName && !draft"><input type="checkbox" :checked="fullScope" :disabled="sending" @change="emit('scope',!fullScope)"> Use the whole server folder</label>
+        <label v-if="contextEnabled"><input type="checkbox" v-model="allTools" :disabled="sending"> Offer all tools from the first step</label>
+        <label v-if="activeFilePath && contextEnabled"><input type="checkbox" v-model="includeFile"> Include open file and selection</label>
+        <p v-if="projectWarning" role="status">Partial context · {{ projectWarning }}</p>
+        <details v-for="entry in parts" :key="entry.key">
+          <summary>{{ entry.label }} · {{ contextEnabled && !omitted.includes(entry.key)?'included':'omitted' }}</summary>
+          <label><input type="checkbox" :disabled="!contextEnabled" :checked="contextEnabled&&!omitted.includes(entry.key)" @change="togglePart(entry.key)"> Include with question</label>
+          <pre>{{ entry.content }}</pre>
+        </details>
+        <button v-for="r in project?.routes.slice(0,12)" :key="r.side+r.path+r.line+r.name+r.call" @click="emit('open-file',resource!.path+'/'+r.path,r.line)">{{ r.name }} · {{ r.path }}:{{ r.line }}</button>
+      </div>
+    </details>
+    <button v-if="draftUndo" class="undo-turn" @click="undoDraftEdit">Undo draft change</button>
+    <div v-if="fileChanged" class="agent-changed">Your draft started on {{ pinnedFile?.split(/[\\/]/).pop()||'another view' }}.
+      <button @click="pinnedFile=activeFilePath">Use {{ activeFileName||'this view' }}</button>
+      <button @click="includeFile=false">Exclude open file</button>
+    </div>
     <!-- Clean Breathable Message Thread -->
     <div ref="chatScrollEl" class="thread">
       <!-- A turn that finished after New Chat was pressed: its changes can still be undone -->
@@ -1369,10 +1729,11 @@ onBeforeUnmount(() => {
       <!-- Empty Welcome State -->
       <div v-if="chat.length === 0" class="empty-state">
         <Scout :size="44" :mood="sending ? 'fetching' : 'idle'" />
-        <h3 class="empty-title">What are we building, partner?</h3>
+        <h3 class="empty-title">{{ visualChat ? 'Ask about '+activityInput?.design.title : !contextEnabled ? 'Chat only' : 'What are we building, partner?' }}</h3>
         <p v-if="activeModelConfigured" class="empty-sub">
           <strong>{{ activeModelDisplayName }}</strong> · {{ enabledSkillNames.length }} {{ enabledSkillNames.length === 1 ? 'skill' : 'skills' }} · {{ memories.length }} {{ memories.length === 1 ? 'note' : 'notes' }}
         </p>
+        <p v-else-if="visualChat" class="empty-sub">Use Studio checks without a model. For other questions, choose a model in Settings.</p>
         <div v-else class="setup-card">
           <KeyRound :size="15" class="setup-ico" />
           <div class="setup-text">
@@ -1389,7 +1750,21 @@ onBeforeUnmount(() => {
           <button v-else-if="!anyModelConfigured" class="setup-btn" @click="openModelSetup">Set Up</button>
         </div>
 
-        <div class="starter-list">
+        <div v-if="visualChat" class="starter-list">
+          <button class="starter-card" type="button" @click="sendPrompt('Explain this activity.')">
+            <Compass :size="14" class="starter-icon" />
+            <div><strong>How does it work?</strong><span>Follow the selected player action</span></div>
+          </button>
+          <button v-if="selectedReport" class="starter-card" type="button" @click="sendPrompt('Explain the selected play test and what to try next.')">
+            <ShieldCheck :size="14" class="starter-icon" />
+            <div><strong>Explain the last test</strong><span>{{ selectedReport.summary }}</span></div>
+          </button>
+          <button v-if="activeProduct && activityInput?.design.recipe==='shop'" class="starter-card" type="button" @click="promptText='Change '+activeProduct.item+' from $'+activeProduct.price+' to $';composerEl?.focus()">
+            <Sparkles :size="14" class="starter-icon" />
+            <div><strong>Try a new price</strong><span>Enter a price and check the proposed sale</span></div>
+          </button>
+        </div>
+        <div v-else-if="contextEnabled" class="starter-list">
           <button
             class="starter-card"
             :disabled="!activeModelConfigured || !activeFilePath"
@@ -1463,7 +1838,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Conversation Turns -->
-      <template v-for="item in chat" :key="item.id">
+      <template v-for="(item,turnIndex) in chat" :key="item.id">
         <!-- User Bubble -->
         <div v-if="item.role === 'user'" class="turn-user">
           <div v-if="item.contextLabel || item.attachedLabels?.length" class="turn-ctx-row">
@@ -1485,21 +1860,46 @@ onBeforeUnmount(() => {
               <ChevronRight v-else :size="13" />
               <AlertCircle v-if="item.traces.some((t) => !t.ok)" :size="12" class="err" />
               <CheckCircle2 v-else :size="12" class="ok" />
-              <span>{{ summarizeTraces(item.traces) }}</span>
+              <span>{{ item.reviewOutcome && item.traces.length === 1 ? 'Prepared proposal' : summarizeTraces(item.traces) }}</span>
             </button>
             <div v-if="item.tracesExpanded" class="tool-timeline">
               <div v-for="(tr, ti) in item.traces" :key="ti" class="tl-step">
                 <CheckCircle2 v-if="tr.ok" :size="11" class="ok" />
                 <AlertCircle v-else :size="11" class="err" />
-                <span class="tl-name">{{ toolLabel(tr.tool) }}</span>
-                <span class="tl-msg">{{ tr.summary }}</span>
+                <span class="tl-name">{{ !tr.ok && ['edit_file','write_file'].includes(tr.tool)?'Could not apply':toolLabel(tr.tool) }}</span>
+                <span class="tl-msg">{{ tr.summary }}
+                  <details v-if="tr.observation">
+                    <summary>{{ tr.observation.source===project?.plan.revision?'Action output':'Earlier revision' }} · {{ tr.observation.side }}</summary>
+                    <pre class="action-data">{{ JSON.stringify(tr.observation,null,2) }}</pre>
+                  </details>
+                </span>
               </div>
             </div>
           </div>
 
+          <ActionObservations
+            v-if="item.traces?.some(t => t.tool === 'check_action')"
+            :traces="item.traces"
+            :revision="project?.plan.revision"
+          />
+          <details v-if="item.explanation" class="run-evidence">
+            <summary>{{ item.explanation.scope }} · {{ item.explanation.revision===compiledActivity?.revision ? 'Details' : 'Earlier revision' }}</summary>
+            <p v-for="(fact,i) of item.explanation.facts" :key="i">{{ fact }}</p>
+          </details>
+          <ActivityEvidence v-if="item.preview" :proof="item.preview" :applied="!!item.appliedDraft" />
+          <ActionEvidence v-if="item.proof" :proof="item.proof" :stale="!runsMatch(item)" />
+          <details v-if="item.diagnosis" class="run-evidence">
+            <summary>{{ item.diagnosis.scope }} · {{ item.diagnosis.source===project?.plan.revision?'Local evidence':'Earlier revision' }}</summary>
+            <p v-for="(fact,i) of item.diagnosis.facts" :key="i">{{ fact }}</p>
+            <template v-if="item.diagnosis.source===project?.plan.revision&&resource">
+              <button v-for="link in item.diagnosis.links" :key="link.path+':'+link.line" @click="emit('open-file',resource.path+'/'+link.path,link.line)">{{ link.path }} · line {{ link.line }}</button>
+            </template>
+          </details>
           <!-- Rendered Markdown Blocks -->
-          <div class="md-body">
-            <template v-for="(blk, bi) in parseMarkdownBlocks(item.content)" :key="bi">
+          <p v-if="item.reviewOutcome" class="review-outcome" role="status">{{ item.reviewOutcome }}</p>
+          <component :is="item.reviewOutcome ? 'details' : 'div'" class="md-body">
+            <summary v-if="item.reviewOutcome">Original proposal summary</summary>
+            <template v-for="(blk, bi) in parseMarkdownBlocks(displayMessage(item))" :key="bi">
               <h4 v-if="blk.type === 'heading'" class="md-h">{{ blk.text }}</h4>
               <!-- formatInlineHtml escapes the text before adding only <code> and <strong>. -->
               <!-- eslint-disable-next-line vue/no-v-html -->
@@ -1525,10 +1925,17 @@ onBeforeUnmount(() => {
                 <pre class="code-pre"><code>{{ blk.code }}</code></pre>
               </div>
             </template>
-          </div>
+          </component>
+
+          <details v-if="item.modelNotes" class="run-evidence model-notes">
+            <summary>Model explanation · unverified</summary>
+            <p>Written before your review. Use the file changes and recorded checks to confirm the details.</p>
+            <p>{{ displayModelNotes(item) }}</p>
+          </details>
 
           <!-- Inline Checkpoint File Cards (1-Click Open / Revert) -->
           <div v-if="item.checkpoints?.length" class="edit-cards">
+            <button class="revert-btn undo-turn" v-if="item.checkpoints.length > 1 && item.checkpoints.some(cp=>!isUndone(cp))" :disabled="sending" @click="undoAll(item.checkpoints)">Undo this turn</button>
             <div v-for="cp in item.checkpoints" :key="cp.id" class="edit-card">
               <FileCode2 :size="12" class="ok" />
               <button class="edit-name" @click="emit('open-file', cp.path)">
@@ -1554,8 +1961,8 @@ onBeforeUnmount(() => {
                 <Undo2 :size="11" /> Undo
               </button>
             </div>
-            <p v-if="!sending && claimsUncheckedRun(item)" class="reload-note">
-              No step in this reply ran or tested anything, so this has not been checked yet.
+            <p v-if="!sending && runEvidence(item)" class="reload-note">
+              {{ runEvidence(item) }}
             </p>
             <!-- Scout changed a script but did not reload it: one click shows the change in game. -->
             <p v-if="props.liveReloadReady && reloadablePaths(item).length && claimsReload(item)" class="reload-note">
@@ -1571,9 +1978,11 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
+          <ExampleExport v-if="item.metrics&&chat[turnIndex-1]?.role==='user'" :question="chat[turnIndex-1].content" :item="item" :undone="!!item.checkpoints?.some(cp=>isUndone(cp))" />
+
           <!-- 1-Click Execute Plan CTA when reply came from Plan mode -->
-          <div v-if="item.wasPlanMode && !sending" class="plan-exec-bar">
-            <button class="plan-exec-btn" @click="executePlanFromReply">
+          <div v-if="item.wasPlanMode && turnIndex===chat.length-1 && !sending" class="plan-exec-bar">
+            <button class="plan-exec-btn" :disabled="!!promptText.trim()" :title="promptText.trim()?'Clear or send your draft first':undefined" @click="executePlanFromReply(item)">
               <Rocket :size="12" /> Do This Plan
             </button>
           </div>
@@ -1629,11 +2038,16 @@ onBeforeUnmount(() => {
         @drop="onComposerDrop"
       >
         <!-- What goes with the next message -->
-        <div v-if="activeFileName || selectedText || attachedItems.length" class="ctx-chips">
-          <span v-if="activeFileName" class="ctx-chip" title="The open file is sent with every message">
+        <div v-if="agentConfig.mode === 'byok'" class="cloud-scope">
+          <label><input type="checkbox" v-model="cloudApproved" :disabled="sending"> Share project with {{ BYOK_PRESETS[agentConfig.byokProvider].shortLabel }}</label>
+          <p v-if="!cloudApproved">Chat only. Sends this conversation without files, notes or tools.</p>
+          <p v-else>Project chat can send code, local notes and tool results. Check the context above.</p>
+        </div>
+        <div v-if="contextEnabled && ((includeFile && (activeFileName || selectedText)) || attachedItems.length)" class="ctx-chips">
+          <span v-if="includeFile && activeFileName" class="ctx-chip" title="Included with this message">
             <FileCode2 :size="11" aria-hidden="true" /> {{ activeFileName }}
           </span>
-          <span v-if="selectedText" class="ctx-chip accent">
+          <span v-if="includeFile && selectedText" class="ctx-chip accent">
             {{ selectedText.split('\n').length }} lines selected
           </span>
           <span
@@ -1747,7 +2161,7 @@ onBeforeUnmount(() => {
           class="composer-input"
           aria-label="Message to Scout"
           :placeholder="
-            agentConfig.executionMode === 'plan'
+            !contextEnabled ? 'Ask a question using only this chat.' : agentConfig.executionMode === 'plan'
               ? 'Ask Scout for a plan. Type @ to attach a script, folder or file.'
               : 'Ask Scout to write, change or fix something. Type @ to attach files.'
           "
@@ -1756,10 +2170,13 @@ onBeforeUnmount(() => {
         ></textarea>
 
         <!-- Integrated Bottom Control Bar Inside Composer -->
+        <label v-if="contextEnabled && review && workspaceRoot && agentConfig.executionMode==='build'" class="review-toggle">
+          <input v-model="reviewFirst" type="checkbox" :disabled="sending"> Review before writing
+        </label>
         <div class="composer-bar">
           <div class="bar-left">
             <!-- @ Context Mention Button -->
-            <button
+            <button v-if="contextEnabled"
               class="pill-ctl"
               title="Attach a whole script, a folder, files or a native. You can also drag files here from the file list."
               :aria-expanded="mentionMenuOpen"
@@ -1770,7 +2187,7 @@ onBeforeUnmount(() => {
             </button>
 
             <!-- Build / Plan Single Toggle Pill -->
-            <button
+            <button v-if="contextEnabled"
               class="pill-ctl"
               :class="{ plan: agentConfig.executionMode === 'plan' }"
               title="Build: Scout edits your files. Plan: Scout only suggests."
@@ -1786,6 +2203,7 @@ onBeforeUnmount(() => {
             <div class="picker-anchor" @click.stop>
               <button
                 class="pill-ctl model-ctl"
+                :disabled="sending"
                 :class="{ attention: !activeModelConfigured }"
                 :title="activeModelConfigured ? 'Change Model' : 'No model is set up yet'"
                 :aria-expanded="modelMenuOpen"
@@ -1810,14 +2228,14 @@ onBeforeUnmount(() => {
                       <Cpu :size="13" class="pop-ico" />
                       <div class="pop-text">
                         <strong>{{ localModelName }}</strong>
-                        <span>{{ slmStatus?.running ? 'Running on this PC' : 'On this PC · starts when you send a message' }}</span>
+                        <span>{{ localModelStarting ? 'Starting on this PC…' : slmStatus?.running ? 'Running on this PC' : 'On this PC · starts when you send a message' }}</span>
                       </div>
                       <Check v-if="agentConfig.mode === 'slm'" :size="13" class="pop-check" />
                     </button>
-                    <button class="pop-run-btn" @click="toggleLocalScout">
+                    <button class="pop-run-btn" :disabled="localModelBusy" @click="toggleLocalScout">
                       <Square v-if="slmStatus?.running" :size="10" />
                       <Play v-else :size="10" />
-                      {{ slmStatus?.running ? 'Stop' : 'Start' }}
+                      {{ localModelStarting ? 'Starting…' : slmStatus?.running ? 'Stop' : 'Start' }}
                     </button>
                   </div>
                   <button
@@ -1895,8 +2313,8 @@ onBeforeUnmount(() => {
             <button
               v-else
               class="send-circle"
-              :disabled="!promptText.trim() || !activeModelConfigured"
-              :title="activeModelConfigured ? 'Send (Enter)' : 'Set up a model first'"
+              :disabled="!canSubmit"
+              :title="activeModelConfigured || hasTypedAction ? 'Send (Enter)' : 'Set up a model first'"
               aria-label="Send"
               @click="sendPrompt()"
             >
@@ -1910,6 +2328,18 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.action-data{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.run-evidence{font-size:12px;overflow-wrap:anywhere;margin:4px 0 8px}
+.run-evidence summary{cursor:pointer;color:var(--text)}
+.run-evidence p{margin:6px 0;white-space:pre-wrap}
+.run-evidence button{display:block;max-width:100%;text-align:left;color:var(--accent);padding-block:4px;cursor:pointer;overflow-wrap:anywhere}
+.agent-target,.agent-changed{font-size:12px;line-height:1.45;padding:7px 12px;flex:none;max-height:35%;overflow:auto;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
+.agent-target summary{cursor:pointer;padding-block:3px}
+.agent-settings{display:grid;gap:6px}
+.agent-settings label{display:flex;gap:6px;align-items:center}
+.agent-settings pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.agent-settings button,.agent-changed button{background:none;color:var(--acc);text-align:left;font-size:inherit;cursor:pointer;white-space:normal}
+
 .agent-shell {
   display: flex;
   flex-direction: column;
@@ -2154,6 +2584,19 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.review-outcome {
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.md-body > summary {
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 11.5px;
+}
+.md-body > summary:hover { color: var(--text); }
+
 /* Clean Markdown Typography */
 .md-body {
   display: flex;
@@ -2254,8 +2697,10 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 5px;
 }
+.undo-turn { align-self: flex-end; }
 .edit-card {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 7px;
   padding: 6px 9px;
@@ -2265,6 +2710,10 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
 }
 .edit-name {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
   border: none;
   background: transparent;
   color: var(--text);
@@ -2392,6 +2841,10 @@ onBeforeUnmount(() => {
   line-height: 1.45;
   outline: none;
 }
+.cloud-scope {padding: 6px 10px 4px; font-size:12px; line-height:1.45; overflow-wrap:anywhere}
+.cloud-scope label {display:flex; gap:6px; align-items:center; font-weight:600}
+.cloud-scope p {color:var(--muted); margin:3px 0 0}
+.review-toggle { display:flex; align-items:center; gap:6px; font-size:12px; padding:4px 8px; }
 .composer-bar {
   display: flex;
   align-items: center;

@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import MapActions from './MapActions.vue'
+import {snap} from '@/core/studio/places'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import L from 'leaflet';
+import { CoordinateGrid } from './offlineGrid';
 import 'leaflet/dist/leaflet.css';
 import {
   MapPin,
@@ -52,6 +55,7 @@ import {
   redoMapEdit,
   snapshotMapHistory,
   undoMapEdit,
+  canEditMapField,
   type BlipItem,
   type BoxZoneItem,
   type CircleZoneItem,
@@ -112,8 +116,8 @@ function featureTitle(f: MapFeature): string {
 
 function latLngToGame(latlng: L.LatLng): { x: number; y: number } {
   return {
-    x: Math.round(((latlng.lng - RDR2_LNG_OFFSET) / RDR2_SCALE) * 100) / 100,
-    y: Math.round(((latlng.lat - RDR2_LAT_OFFSET) / RDR2_SCALE) * 100) / 100,
+    x: snap((latlng.lng - RDR2_LNG_OFFSET) / RDR2_SCALE,mapStudioState.snap),
+    y: snap((latlng.lat - RDR2_LAT_OFFSET) / RDR2_SCALE,mapStudioState.snap),
   };
 }
 
@@ -133,6 +137,7 @@ const TILE_LAYERS: Record<TileTheme, { label: string; url: string; maxNativeZoom
     url: 'https://s.rsg.sc/sc/images/games/RDR2/map/game/{z}/{x}/{y}.jpg',
     maxNativeZoom: 5,
   },
+  grid: { label: 'Offline grid', url: '', maxNativeZoom: 7 },
   black: {
     label: 'Minimal',
     url: 'https://map-tiles.b-cdn.net/assets/rdr3/webp/black/{z}/{x}_{y}.webp',
@@ -141,7 +146,7 @@ const TILE_LAYERS: Record<TileTheme, { label: string; url: string; maxNativeZoom
 };
 
 const mapHostEl = ref<HTMLElement | null>(null);
-const cursorCoords = ref({ x: -280.4, y: 790.2, z: 118.4 });
+const cursorCoords = ref<{x:number;y:number;z:number} | null>(null);
 const landmarkSearch = ref('');
 const copied = ref(false);
 const codeDrawerOpen = ref(false);
@@ -153,6 +158,9 @@ const selectedFeature = computed(
 
 // ---------- Filter: which kinds of thing the list and the map show ----------
 /** One kind, or everything. Only kinds that are on the map get a chip. */
+const groupFilter=ref('')
+const groups=computed(()=>[...new Set(mapFeatures.value.map(f=>f.group).filter(Boolean))])
+watch(groups,list=>{if(!list.includes(groupFilter.value))groupFilter.value=''})
 const activeLayer = ref<MapLayer | 'all'>('all');
 const listQuery = ref('');
 
@@ -164,7 +172,7 @@ const layerCounts = computed(() => {
 const presentLayers = computed(() => MAP_LAYERS.filter((l) => (layerCounts.value.get(l.id) ?? 0) > 0));
 
 function isShown(f: MapFeature): boolean {
-  return activeLayer.value === 'all' || mapLayerOf(f) === activeLayer.value;
+  return (!groupFilter.value || f.group===groupFilter.value)&&(activeLayer.value === 'all' || mapLayerOf(f) === activeLayer.value);
 }
 
 /** Whether an item matches the search box (name or model). Empty search matches everything. */
@@ -234,8 +242,7 @@ let overlayGroup: L.LayerGroup | null = null;
 let draftGroup: L.LayerGroup | null = null;
 let isDraggingOnMap = false; // CRITICAL: prevents Vue deep watch from tearing down Leaflet markers mid-drag!
 
-// The map picture is downloaded as it is needed. When every tile in view fails, the map is a
-// blank dark box, so say why. Zones and blips still work without the picture.
+// The coordinate layer stays visible behind any tiles still loading.
 const tilesUnavailable = ref(false);
 let tilesLoaded = 0;
 let tilesFailed = 0;
@@ -248,7 +255,10 @@ function applyTileLayer(theme: TileTheme) {
   tilesLoaded = 0;
   tilesFailed = 0;
   tilesUnavailable.value = false;
+  currentTileLayer = null;
+  if (theme === 'grid') return;
   const layer = L.tileLayer(spec.url, {
+    zIndex: 2,
     noWrap: true,
     bounds: mapBoundary,
     minZoom: 2,
@@ -400,8 +410,8 @@ function makeVertexIcon(index: number) {
   return L.divIcon({
     className: 'scout-vertex-wrap',
     html: handleEl('scout-vertex', `Point ${n}. Drag to move it. Right-click to remove it.`, String(n)),
-    iconSize: [20, 20],
-    iconAnchor: [10, 10],
+    iconSize: [26, 26],
+    iconAnchor: [13, 13],
   });
 }
 
@@ -409,8 +419,8 @@ function makeMidpointIcon() {
   return L.divIcon({
     className: 'scout-mid-wrap',
     html: handleEl('scout-mid', 'Click or drag to add a point here', svgIcon(ICON_PLUS, 10)),
-    iconSize: [16, 16],
-    iconAnchor: [8, 8],
+    iconSize: [26, 26],
+    iconAnchor: [13, 13],
   });
 }
 
@@ -427,8 +437,8 @@ function makeRadiusHandleIcon(radius: number) {
   return L.divIcon({
     className: 'scout-rad-wrap',
     html: handleEl('scout-rad', `Drag to change the radius (${fmtNum(radius)} m)`, svgIcon(ICON_RESIZE, 13)),
-    iconSize: [22, 22],
-    iconAnchor: [11, 11],
+    iconSize: [26, 26],
+    iconAnchor: [13, 13],
   });
 }
 
@@ -439,11 +449,12 @@ function renderOverlays() {
   for (const feat of mapFeatures.value) {
     if (!isShown(feat) || !matchesQuery(feat)) continue;
     const isSel = feat.id === mapStudioState.selectedId;
+    const movable=canEditMapField(feat,'x')&&canEditMapField(feat,'y')
 
     // 1. BLIP MARKER (60fps Draggable with real RedLookup RDR3 blip sprite!)
     if (feat.kind === 'blip') {
       const marker = L.marker(gameToLatLng(feat.x, feat.y), {
-        draggable: true,
+        draggable: movable,
         icon: makePinIcon(feat.color, feat.label, isSel, feat.sprite, pointRole(feat)),
       });
       marker.on('click', (ev) => {
@@ -464,11 +475,25 @@ function renderOverlays() {
         const g = latLngToGame(marker.getLatLng());
         feat.x = g.x;
         feat.y = g.y;
-        feat.z = estimateRdr3Z(g.x, g.y);
+        if(!feat.source && feat.elevation!=='manual'&&feat.elevation!=='live') feat.z = estimateRdr3Z(g.x, g.y);
         isDraggingOnMap = false;
         renderOverlays();
       });
       marker.addTo(overlayGroup);
+      if(isSel&&feat.radius&&Number.isFinite(feat.radius)){
+        const outline=L.circle(gameToLatLng(feat.x,feat.y),{radius:feat.radius*RDR2_SCALE,color:feat.color,weight:2,fillOpacity:.15}).addTo(overlayGroup)
+        if(canEditMapField(feat,'radius')){
+          const handle=L.marker(gameToLatLng(feat.x+feat.radius,feat.y),{draggable:true,icon:makeRadiusHandleIcon(feat.radius)})
+          handle.on('dragstart',()=>{snapshotMapHistory();isDraggingOnMap=true})
+          handle.on('drag',()=>{
+            const {x,y}=latLngToGame(handle.getLatLng())
+            feat.radius=Math.max(.1,Math.min(500,Math.round(Math.hypot(x-feat.x,y-feat.y)*10)/10))
+            outline.setRadius(feat.radius*RDR2_SCALE)
+          })
+          handle.on('dragend',()=>{isDraggingOnMap=false;renderOverlays()})
+          handle.addTo(overlayGroup)
+        }
+      }
     }
 
     // 2. CIRCLE ZONE (Draggable Center + Live Draggable Outer Radius Edge Handle!)
@@ -489,7 +514,7 @@ function renderOverlays() {
 
       // Center move handle
       const centerHandle = L.marker(gameToLatLng(feat.x, feat.y), {
-        draggable: true,
+        draggable: movable,
         icon: makePinIcon(feat.color, `${feat.name} (${fmtNum(feat.radius)} m)`, isSel),
       });
       centerHandle.on('click', (ev) => {
@@ -512,14 +537,14 @@ function renderOverlays() {
         const g = latLngToGame(centerHandle.getLatLng());
         feat.x = g.x;
         feat.y = g.y;
-        feat.z = estimateRdr3Z(g.x, g.y);
+        if(!feat.source) feat.z = estimateRdr3Z(g.x, g.y);
         isDraggingOnMap = false;
         renderOverlays();
       });
       centerHandle.addTo(overlayGroup);
 
       // Outer edge radius handle (when selected!)
-      if (isSel) {
+      if (isSel && canEditMapField(feat,'radius')) {
         const radMarker = L.marker(gameToLatLng(feat.x + feat.radius, feat.y), {
           draggable: true,
           icon: makeRadiusHandleIcon(feat.radius),
@@ -565,7 +590,7 @@ function renderOverlays() {
       poly.addTo(overlayGroup);
 
       const moveHandle = L.marker(gameToLatLng(feat.x, feat.y), {
-        draggable: true,
+        draggable: movable,
         icon: isSel ? makeMoveCenterIcon(feat.name) : makePinIcon(feat.color, feat.name, false),
       });
       moveHandle.on('click', (ev) => {
@@ -585,7 +610,7 @@ function renderOverlays() {
         poly.setLatLngs(updated.map((c) => gameToLatLng(c.x, c.y)));
       });
       moveHandle.on('dragend', () => {
-        feat.z = estimateRdr3Z(feat.x, feat.y);
+        if(!feat.source) feat.z = estimateRdr3Z(feat.x, feat.y);
         isDraggingOnMap = false;
         renderOverlays();
       });
@@ -613,7 +638,7 @@ function renderOverlays() {
         const cx = feat.points.reduce((acc, p) => acc + p.x, 0) / feat.points.length;
         const cy = feat.points.reduce((acc, p) => acc + p.y, 0) / feat.points.length;
         const centroidMarker = L.marker(gameToLatLng(cx, cy), {
-          draggable: true,
+          draggable: movable,
           icon: makeMoveCenterIcon(feat.name),
         });
         let origPts: Array<{ x: number; y: number }> = [];
@@ -642,6 +667,7 @@ function renderOverlays() {
 
         // B. Edge Midpoint '+' Handles (Click or Drag to Insert New Vertex!)
         feat.points.forEach((pt, idx) => {
+          if(feat.source)return
           const nextPt = feat.points[(idx + 1) % feat.points.length];
           const mx = (pt.x + nextPt.x) / 2;
           const my = (pt.y + nextPt.y) / 2;
@@ -685,7 +711,7 @@ function renderOverlays() {
         // C. Numbered Draggable Vertex Handles (1, 2, 3...) + Right-Click to Delete Vertex!
         feat.points.forEach((pt, idx) => {
           const vm = L.marker(gameToLatLng(pt.x, pt.y), {
-            draggable: true,
+            draggable: canEditMapField(feat,'points.'+idx+'.x')&&canEditMapField(feat,'points.'+idx+'.y'),
             icon: makeVertexIcon(idx),
             zIndexOffset: 200,
           });
@@ -707,6 +733,7 @@ function renderOverlays() {
             renderOverlays();
           });
           vm.on('contextmenu', (ev) => {
+            if(feat.source)return
             L.DomEvent.stopPropagation(ev);
             if (feat.points.length <= 3) {
               emit('toast', 'A shape needs at least 3 points.');
@@ -801,6 +828,7 @@ function flyToFeature(f: MapFeature) {
 }
 
 function removeFeature(id: string) {
+  if(mapFeatures.value.find(f=>f.id===id)?.source){emit('toast','Remove imported locations in their source file.');return}
   snapshotMapHistory();
   mapFeatures.value = mapFeatures.value.filter((f) => f.id !== id);
   if (mapStudioState.selectedId === id) mapStudioState.selectedId = mapFeatures.value[0]?.id ?? null;
@@ -877,7 +905,6 @@ function applySelectedBackToCode() {
       replacement,
       line: f.source.startLine,
     });
-    f.source.rawSnippet = replacement;
   } else {
     emit('insert-code', replacement + '\n');
   }
@@ -973,7 +1000,7 @@ async function copyLua() {
 }
 
 watch(() => mapStudioState.tileTheme, (t) => applyTileLayer(t));
-watch([mapFeatures, () => mapStudioState.selectedId, activeLayer, listQuery], () => renderOverlays(), { deep: true });
+watch([mapFeatures, () => mapStudioState.selectedId, activeLayer, groupFilter, listQuery], () => renderOverlays(), { deep: true });
 watch(draftPolyPoints, () => renderDraftPoly(), { deep: true });
 watch(
   () => mapStudioState.focusRequestId,
@@ -1016,6 +1043,7 @@ onMounted(() => {
   });
 
   map.setView(gameToLatLng(-280.4, 790.2), 4.5);
+  new CoordinateGrid({ tileSize: 256, minZoom: 2, maxZoom: 7, zIndex: 1, noWrap: true }).addTo(map);
   applyTileLayer(mapStudioState.tileTheme);
 
   overlayGroup = L.layerGroup().addTo(map);
@@ -1023,6 +1051,7 @@ onMounted(() => {
   renderOverlays();
   if (selectedFeature.value) flyToFeature(selectedFeature.value);
 
+  map.on('mouseout', () => { cursorCoords.value = null });
   map.on('mousemove', (ev: L.LeafletMouseEvent) => {
     const g = latLngToGame(ev.latlng);
     cursorCoords.value = { x: g.x, y: g.y, z: estimateRdr3Z(g.x, g.y) };
@@ -1236,6 +1265,8 @@ onBeforeUnmount(() => {
             </p>
             <template v-else>
               <!-- One chip per kind that is on the map; choose one to show only that kind. -->
+              <label class="fld"><span>Snap to grid</span><select v-model.number="mapStudioState.snap"><option :value="0">Off</option><option v-for="n in [0.25,0.5,1,5,10]" :key="n" :value="n">{{ n }} m</option></select></label>
+              <label v-if="groups.length" class="fld"><span>Group</span><select v-model="groupFilter"><option value="">All groups</option><option v-for="g in groups" :key="g">{{ g }}</option></select></label>
               <div v-if="presentLayers.length > 1" class="layer-chips" role="group" aria-label="Show on the map">
                 <button
                   type="button"
@@ -1346,8 +1377,11 @@ onBeforeUnmount(() => {
           <div ref="mapHostEl" class="leaflet-host" :class="{ 'labels-quiet': labelsQuiet }"></div>
 
           <!-- Live Calibrated Coordinate HUD -->
-          <div class="coord-float mono">
-            vector3({{ cursorCoords.x.toFixed(2) }}, {{ cursorCoords.y.toFixed(2) }}, {{ cursorCoords.z.toFixed(1) }})
+          <div v-if="cursorCoords" class="coord-float mono">
+            Pointer · {{ fmtNum(cursorCoords.x, 2) }}, {{ fmtNum(cursorCoords.y, 2) }} · Z ≈ {{ fmtNum(cursorCoords.z, 1) }}
+          </div>
+          <div v-else-if="selectedFeature && selectedFeature.kind!=='polyzone'" class="coord-float mono">
+            Selected · {{ fmtNum(selectedFeature.x, 2) }}, {{ fmtNum(selectedFeature.y, 2) }}<template v-if="selectedFeature.kind==='blip'">, {{ fmtNum(selectedFeature.z, 2) }}</template>
           </div>
 
           <div v-if="selectedFeature?.kind === 'polyzone'" class="edit-tip">
@@ -1358,8 +1392,7 @@ onBeforeUnmount(() => {
           <div v-if="tilesUnavailable" class="tile-warning" role="status">
             <WifiOff :size="16" class="tw-icon" />
             <span>
-              The map picture could not load. Check your internet connection.
-              You can still place and edit zones without it.
+              Tiles unavailable. Showing the coordinate grid.
             </span>
             <button type="button" class="banner-cancel" @click="retryTiles">
               <RefreshCw :size="13" /> Try Again
@@ -1401,7 +1434,7 @@ onBeforeUnmount(() => {
                 </button>
               </div>
               <div v-if="embedded" class="sync-auto-hint">
-                Synced directly with {{ selectedFeature.source.fileName }} — press <strong>Save</strong> (Ctrl+S) to write &amp; live-reload.
+                Linked to {{ selectedFeature.source.fileName }}. Fields without a safe source link are view only. Review changes before saving.
               </div>
               <button
                 v-else
@@ -1410,14 +1443,14 @@ onBeforeUnmount(() => {
                 title="Write the new position and size directly to this file on disk"
                 @click="applySelectedBackToCode"
               >
-                <RefreshCw :size="13" /> Save to {{ selectedFeature.source.fileName }}
+                <RefreshCw :size="13" /> Review changes
               </button>
             </div>
 
             <div class="sec-head">
               <span>{{ featureKindLabel(selectedFeature) }}</span>
               <input
-                v-model="selectedFeature.color"
+                v-model="selectedFeature.color" :disabled="!!selectedFeature.source"
                 type="color"
                 class="color-dot"
                 title="Color on the map"
@@ -1429,26 +1462,29 @@ onBeforeUnmount(() => {
             <template v-if="selectedFeature.kind === 'blip'">
               <label class="fld">
                 <span>Label</span>
-                <input v-model="selectedFeature.label" />
+                <input v-model="selectedFeature.label" :disabled="!canEditMapField(selectedFeature,'label')" />
+              </label>
+              <label v-if="selectedFeature.radius !== undefined" class="fld"><span>Interaction distance (m)</span>
+                <input v-model.number="selectedFeature.radius" :disabled="!canEditMapField(selectedFeature,'radius')" type="number" min="0.1" step="0.1" />
               </label>
               <p v-if="pointNote(selectedFeature)" class="point-note">{{ pointNote(selectedFeature) }}</p>
-              <label v-if="selectedFeature.model" class="fld">
+              <label v-if="selectedFeature.model&&selectedFeature.source" class="fld">
                 <span>Model</span>
                 <input :value="selectedFeature.model" class="mono" readonly />
               </label>
               <label v-if="pointRole(selectedFeature) === 'blip'" class="fld">
                 <span>Map Icon</span>
-                <select :value="selectedFeature.sprite" @change="updateBlipSprite(($event.target as HTMLSelectElement).value)">
+                <select :disabled="!canEditMapField(selectedFeature,'sprite')" :value="selectedFeature.sprite" @change="updateBlipSprite(($event.target as HTMLSelectElement).value)">
                   <option v-for="sp in BLIP_SPRITES" :key="sp.id" :value="sp.id">
                     {{ sp.label }} ({{ sp.id }})
                   </option>
                 </select>
               </label>
               <div class="coord-grid">
-                <label class="fld"><span>X</span><input v-model.number="selectedFeature.x" type="number" step="0.1" /></label>
-                <label class="fld"><span>Y</span><input v-model.number="selectedFeature.y" type="number" step="0.1" /></label>
-                <label class="fld"><span>Z</span><input v-model.number="selectedFeature.z" type="number" step="0.1" /></label>
-                <label class="fld"><span>Heading</span><input v-model.number="selectedFeature.heading" type="number" step="1" /></label>
+                <label class="fld"><span>X</span><input v-model.number="selectedFeature.x" :disabled="!canEditMapField(selectedFeature,'x')" type="number" step="0.1" /></label>
+                <label class="fld"><span>Y</span><input v-model.number="selectedFeature.y" :disabled="!canEditMapField(selectedFeature,'y')" type="number" step="0.1" /></label>
+                <label class="fld"><span>Z</span><input v-model.number="selectedFeature.z" @change="selectedFeature.elevation='manual'" :disabled="!canEditMapField(selectedFeature,'z')" type="number" step="0.1" /></label>
+                <label class="fld"><span>Heading</span><input v-model.number="selectedFeature.heading" :disabled="!canEditMapField(selectedFeature,'heading')" type="number" step="1" /></label>
               </div>
             </template>
 
@@ -1456,19 +1492,19 @@ onBeforeUnmount(() => {
             <template v-else-if="selectedFeature.kind === 'circle'">
               <label class="fld">
                 <span>Name</span>
-                <input v-model="selectedFeature.name" class="mono" />
+                <input v-model="selectedFeature.name" :disabled="!canEditMapField(selectedFeature,'name')" class="mono" />
               </label>
               <label class="fld">
                 <span>Radius: {{ fmtNum(selectedFeature.radius) }} m. You can also drag the handle on the circle's edge.</span>
-                <input v-model.number="selectedFeature.radius" type="range" min="5" max="350" step="5" />
+                <input v-model.number="selectedFeature.radius" :disabled="!canEditMapField(selectedFeature,'radius')" type="range" min="5" max="350" step="5" />
               </label>
               <div class="coord-grid">
-                <label class="fld"><span>X</span><input v-model.number="selectedFeature.x" type="number" step="0.1" /></label>
-                <label class="fld"><span>Y</span><input v-model.number="selectedFeature.y" type="number" step="0.1" /></label>
-                <label class="fld"><span>Z</span><input v-model.number="selectedFeature.z" type="number" step="0.1" /></label>
+                <label class="fld"><span>X</span><input v-model.number="selectedFeature.x" :disabled="!canEditMapField(selectedFeature,'x')" type="number" step="0.1" /></label>
+                <label class="fld"><span>Y</span><input v-model.number="selectedFeature.y" :disabled="!canEditMapField(selectedFeature,'y')" type="number" step="0.1" /></label>
+                <label class="fld"><span>Z</span><input v-model.number="selectedFeature.z" :disabled="!canEditMapField(selectedFeature,'z')" type="number" step="0.1" /></label>
               </div>
               <label class="chk-row">
-                <input v-model="selectedFeature.debugPoly" type="checkbox" />
+                <input v-model="selectedFeature.debugPoly" :disabled="!canEditMapField(selectedFeature,'debugPoly')" type="checkbox" />
                 <span>Show the zone outline in game (for testing)</span>
               </label>
             </template>
@@ -1477,20 +1513,20 @@ onBeforeUnmount(() => {
             <template v-else-if="selectedFeature.kind === 'box'">
               <label class="fld">
                 <span>Name</span>
-                <input v-model="selectedFeature.name" class="mono" />
+                <input v-model="selectedFeature.name" :disabled="!canEditMapField(selectedFeature,'name')" class="mono" />
               </label>
               <div class="coord-grid">
-                <label class="fld"><span>Width (m)</span><input v-model.number="selectedFeature.width" type="number" min="2" step="1" /></label>
-                <label class="fld"><span>Length (m)</span><input v-model.number="selectedFeature.length" type="number" min="2" step="1" /></label>
-                <label class="fld"><span>Lowest height</span><input v-model.number="selectedFeature.minZ" type="number" step="1" /></label>
-                <label class="fld"><span>Highest height</span><input v-model.number="selectedFeature.maxZ" type="number" step="1" /></label>
+                <label class="fld"><span>Width (m)</span><input v-model.number="selectedFeature.width" :disabled="!canEditMapField(selectedFeature,'width')" type="number" min="2" step="1" /></label>
+                <label class="fld"><span>Length (m)</span><input v-model.number="selectedFeature.length" :disabled="!canEditMapField(selectedFeature,'length')" type="number" min="2" step="1" /></label>
+                <label class="fld"><span>Lowest height</span><input v-model.number="selectedFeature.minZ" :disabled="!canEditMapField(selectedFeature,'minZ')" type="number" step="1" /></label>
+                <label class="fld"><span>Highest height</span><input v-model.number="selectedFeature.maxZ" :disabled="!canEditMapField(selectedFeature,'maxZ')" type="number" step="1" /></label>
               </div>
               <label class="fld">
                 <span>Rotation: {{ fmtNum(selectedFeature.heading) }}°</span>
-                <input v-model.number="selectedFeature.heading" type="range" min="0" max="360" step="1" />
+                <input v-model.number="selectedFeature.heading" :disabled="!canEditMapField(selectedFeature,'heading')" type="range" min="0" max="360" step="1" />
               </label>
               <label class="chk-row">
-                <input v-model="selectedFeature.debugPoly" type="checkbox" />
+                <input v-model="selectedFeature.debugPoly" :disabled="!canEditMapField(selectedFeature,'debugPoly')" type="checkbox" />
                 <span>Show the zone outline in game (for testing)</span>
               </label>
             </template>
@@ -1499,7 +1535,7 @@ onBeforeUnmount(() => {
             <template v-else>
               <label class="fld">
                 <span>Name</span>
-                <input v-model="selectedFeature.name" class="mono" />
+                <input v-model="selectedFeature.name" :disabled="!canEditMapField(selectedFeature,'name')" class="mono" />
               </label>
 
               <div v-if="selectedPolyMetrics" class="metric-strip mono">
@@ -1511,27 +1547,27 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="coord-grid">
-                <label class="fld"><span>Lowest height</span><input v-model.number="selectedFeature.minZ" type="number" step="1" /></label>
-                <label class="fld"><span>Highest height</span><input v-model.number="selectedFeature.maxZ" type="number" step="1" /></label>
+                <label class="fld"><span>Lowest height</span><input v-model.number="selectedFeature.minZ" :disabled="!canEditMapField(selectedFeature,'minZ')" type="number" step="1" /></label>
+                <label class="fld"><span>Highest height</span><input v-model.number="selectedFeature.maxZ" :disabled="!canEditMapField(selectedFeature,'maxZ')" type="number" step="1" /></label>
               </div>
               <label class="chk-row">
-                <input v-model="selectedFeature.debugPoly" type="checkbox" />
+                <input v-model="selectedFeature.debugPoly" :disabled="!canEditMapField(selectedFeature,'debugPoly')" type="checkbox" />
                 <span>Show the zone outline in game (for testing)</span>
               </label>
 
               <div class="vtx-head">
                 <span>Points (drag on the map, or edit X and Y)</span>
-                <button type="button" class="mini-vtx-btn" title="Add a point" @click="addPolyVertex">
+                <button type="button" class="mini-vtx-btn" title="Add a point" :disabled="!!selectedFeature.source" @click="addPolyVertex">
                   <Plus :size="12" /> Add
                 </button>
               </div>
               <div class="vtx-list">
                 <div v-for="(pt, pi) in selectedFeature.points" :key="pi" class="vtx-row">
                   <span class="vtx-idx mono">#{{ pi + 1 }}</span>
-                  <input v-model.number="pt.x" type="number" step="0.5" class="vtx-num mono" :aria-label="`Point ${pi + 1} X`" />
-                  <input v-model.number="pt.y" type="number" step="0.5" class="vtx-num mono" :aria-label="`Point ${pi + 1} Y`" />
+                  <input v-model.number="pt.x" :disabled="!canEditMapField(selectedFeature,'points.'+pi+'.x')" type="number" step="0.5" class="vtx-num mono" :aria-label="`Point ${pi + 1} X`" />
+                  <input v-model.number="pt.y" :disabled="!canEditMapField(selectedFeature,'points.'+pi+'.y')" type="number" step="0.5" class="vtx-num mono" :aria-label="`Point ${pi + 1} Y`" />
                   <button
-                    v-if="selectedFeature.points.length > 3"
+                    v-if="!selectedFeature.source && selectedFeature.points.length > 3"
                     type="button"
                     class="del-btn"
                     title="Remove this point"
@@ -1544,6 +1580,7 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
+            <MapActions :key="selectedFeature.id" :id="selectedFeature.id" />
             <div class="insp-foot-actions">
               <button
                 type="button"
@@ -1638,7 +1675,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
   white-space: nowrap;
 }
-.seg button.active { background: var(--acc-soft); color: var(--acc); font-weight: 600; }
+.seg button.active { background: var(--acc-soft); color: var(--accent-ink); font-weight: 600; }
 
 .tool-btn {
   display: inline-flex;
@@ -1654,7 +1691,7 @@ onBeforeUnmount(() => {
 }
 .tool-btn:hover:not(:disabled) { border-color: var(--acc-border); }
 .tool-btn:disabled { opacity: 0.35; cursor: not-allowed; }
-.tool-btn.active { background: var(--acc-soft); border-color: var(--acc-border); color: var(--acc); }
+.tool-btn.active { background: var(--acc-soft); border-color: var(--acc-border); color: var(--accent-ink); }
 
 .map-body {
   flex: 1;
@@ -1776,7 +1813,7 @@ onBeforeUnmount(() => {
 .m-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .m-meta strong { font-size: 11.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .m-meta span { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.del-btn { border: none; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; padding: 3px; }
+.del-btn { min-width:24px; min-height:24px; border: none; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; padding: 3px; }
 .del-btn:hover { color: var(--err); }
 .rail-empty { margin: 0; padding: 2px 2px 4px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 
@@ -1890,25 +1927,23 @@ onBeforeUnmount(() => {
 .banner-ok:disabled { opacity: 0.4; cursor: not-allowed; }
 .tile-warning {
   position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
+  top: 10px;
+  right: 10px;
   z-index: 640;
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 9px;
-  width: min(340px, calc(100% - 32px));
-  padding: 14px 16px;
-  border-radius: 12px;
+  gap: 7px;
+  max-width: calc(100% - 62px);
+  padding: 6px 9px;
+  border-radius: 7px;
   background: rgba(24, 22, 20, 0.96);
   border: 1px solid var(--line2);
-  box-shadow: var(--shadow);
   color: #ede8e1;
   font-size: 12px;
-  line-height: 1.5;
-  text-align: center;
+  line-height: 1.4;
 }
+.tile-warning span {flex:1;min-width:min(120px,100%)}
 .tile-warning .tw-icon { color: #f0bc68; }
 .tile-warning .banner-cancel { color: #ede8e1; border-color: rgba(255, 255, 255, 0.28); }
 .banner-cancel {
@@ -2096,6 +2131,8 @@ onBeforeUnmount(() => {
 :deep(.scout-mid-wrap),
 :deep(.scout-move-wrap),
 :deep(.scout-rad-wrap) {
+  display:grid;
+  place-items:center;
   background: transparent;
   border: none;
 }

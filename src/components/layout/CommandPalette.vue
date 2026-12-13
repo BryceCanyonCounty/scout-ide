@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
+import {quickFiles} from '@/core/editor/quickFiles'
 import { Command, FileCode2, Search } from 'lucide-vue-next';
 import { ctxShort, ctxTitle } from '@/composables/useContextBadge';
 import { getShortcutKeys } from '@/composables/useKeybindings';
@@ -81,17 +82,7 @@ const filteredCommands = computed(() => {
   });
 });
 
-const filteredFiles = computed(() => {
-  const q = query.value.trim().toLowerCase();
-  if (!q) return props.files.slice(0, 60);
-  const terms = q.split(/\s+/);
-  return props.files
-    .filter((f) => {
-      const hay = `${f.name} ${f.relPath} ${f.context}`.toLowerCase();
-      return terms.every((t) => hay.includes(t));
-    })
-    .slice(0, 60);
-});
+const filteredFiles = computed(() => quickFiles(props.files,query.value));
 
 const activeCount = computed(() =>
   props.mode === 'commands' ? filteredCommands.value.length : filteredFiles.value.length

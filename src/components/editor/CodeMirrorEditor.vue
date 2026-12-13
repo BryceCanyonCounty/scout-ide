@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { moveBreakpoints } from '@/core/editor/breakpoints';
+import { createDocument, mountDocument, rememberDocument } from '@/core/editor/documents';
 import { Annotation, EditorState, StateEffect, StateField, Compartment, RangeSetBuilder } from '@codemirror/state';
 import {
   EditorView,
@@ -53,11 +55,6 @@ import {
   indentOnInput,
 } from '@codemirror/language';
 import { lua } from '@codemirror/legacy-modes/mode/lua';
-import { javascript } from '@codemirror/lang-javascript';
-import { html } from '@codemirror/lang-html';
-import { css } from '@codemirror/lang-css';
-import { json } from '@codemirror/lang-json';
-import { sql } from '@codemirror/lang-sql';
 import { setDiagnostics, lintGutter, type Diagnostic as CmDiagnostic } from '@codemirror/lint';
 import { tags as t } from '@lezer/highlight';
 import type { Diagnostic, RedLookupEntry, SymbolResolution } from '@/composables/useBackend';
@@ -72,16 +69,22 @@ const props = withDefaults(
     symbols: SymbolResolution[];
     wordWrap?: boolean;
     ghostText?: string | null;
+    breakpoints?: number[];
+    liveLine?: number;
   }>(),
   {
     wordWrap: true,
     ghostText: null,
+    breakpoints: undefined,
+    liveLine: undefined,
   }
 );
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
   (e: 'save'): void;
+  (e: 'breakpoint', line: number): void;
+  (e: 'breakpoints-moved', path: string, lines: number[]): void;
   (e: 'format'): void;
   (e: 'select-symbol', entry: RedLookupEntry): void;
   (
@@ -506,17 +509,41 @@ const luaLang = StreamLanguage.define({
   },
 });
 
-function languageForPath(filePath: string) {
-  const lower = filePath.toLowerCase();
-  if (lower.endsWith('.lua')) return luaLang;
-  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return javascript({ typescript: true });
-  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return javascript();
-  if (lower.endsWith('.html') || lower.endsWith('.vue')) return html();
-  if (lower.endsWith('.css') || lower.endsWith('.scss')) return css();
-  if (lower.endsWith('.json')) return json();
-  if (lower.endsWith('.sql')) return sql();
+async function loadLanguage(path:string) {
+  const ext=path.split('.').pop()?.toLowerCase()??'';
+  if (['ts','tsx','js','mjs','cjs','jsx'].includes(ext)) {
+    const {javascript}=await import('@codemirror/lang-javascript');
+    return javascript({typescript:ext.startsWith('ts'),jsx:ext.endsWith('x')});
+  }
+  if (ext==='html' || ext==='vue') return (await import('@codemirror/lang-html')).html();
+  if (ext==='css' || ext==='scss') return (await import('@codemirror/lang-css')).css();
+  if (ext==='json') return (await import('@codemirror/lang-json')).json();
+  if (ext==='sql') return (await import('@codemirror/lang-sql')).sql();
   return luaLang;
 }
+async function setLanguage(path:string) {
+  const lang=await loadLanguage(path).catch(()=>[]);
+  if (view && props.filePath===path) view.dispatch({effects:langCompartment.reconfigure(lang)});
+}
+
+const numberCompartment=new Compartment();
+function numberGutter() {
+  if (!props.breakpoints || !props.filePath.toLowerCase().endsWith('.lua')) return lineNumbers();
+  const lines=new Set(props.breakpoints);
+  return lineNumbers({
+    formatNumber:line=>props.liveLine===line?`▶ ${line}`:lines.has(line)?`● ${line}`:String(line),
+    domEventHandlers:{
+      mousedown(editor,block,e) {
+        if ((e as MouseEvent).button!==0) return false;
+        emit('breakpoint',editor.state.doc.lineAt(block.from).number);
+        return true;
+      },
+    },
+  });
+}
+watch([()=>props.breakpoints,()=>props.liveLine],()=>{
+  view?.dispatch({effects:numberCompartment.reconfigure(numberGutter())});
+});
 
 let cachedSymbolMap = new Map<string, RedLookupEntry | null>();
 
@@ -804,11 +831,10 @@ function handleContextMenu(ev: MouseEvent) {
 
 onMounted(() => {
   if (!hostEl.value) return;
-  const startState = EditorState.create({
-    doc: props.modelValue,
+  const startState = createDocument(props.filePath, props.modelValue, {
     extensions: [
       EditorState.allowMultipleSelections.of(true),
-      lineNumbers(),
+      numberCompartment.of(numberGutter()),
       lintGutter(),
       highlightSpecialChars(),
       highlightActiveLineGutter(),
@@ -827,7 +853,7 @@ onMounted(() => {
       syntaxCompartment.of(syntaxExtForTheme(prefs.theme)),
       wrapCompartment.of(props.wordWrap ? EditorView.lineWrapping : []),
       scoutEditorTheme,
-      langCompartment.of(languageForPath(props.filePath)),
+      langCompartment.of(props.filePath.toLowerCase().endsWith('.lua')?luaLang:[]),
       symbolDecorationsField,
       diagLineDecorationsField,
       ghostDecorationField,
@@ -926,6 +952,10 @@ onMounted(() => {
       ]),
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
+          if (props.breakpoints?.length) {
+            const lines = moveBreakpoints(props.breakpoints, update.startState.doc, update.state.doc, update.changes);
+            if (lines.join(',') !== props.breakpoints.join(',')) emit('breakpoints-moved', props.filePath, lines);
+          }
           emit('update:modelValue', update.state.doc.toString());
         }
         // A suggestion disappears from the screen as soon as the text or the cursor changes.
@@ -966,6 +996,9 @@ onMounted(() => {
     parent: hostEl.value,
   });
 
+  mountDocument(props.filePath, view);
+  if (!props.filePath.toLowerCase().endsWith('.lua')) void setLanguage(props.filePath);
+  view.dispatch({selection:view.state.selection});
   pushSymbols();
   pushDiagnostics();
 
@@ -1010,15 +1043,7 @@ watch(
   }
 );
 
-watch(
-  () => props.filePath,
-  (nextPath) => {
-    if (!view) return;
-    view.dispatch({
-      effects: langCompartment.reconfigure(languageForPath(nextPath)),
-    });
-  }
-);
+watch(()=>props.filePath,setLanguage);
 
 watch(
   () => prefs.theme,
@@ -1148,6 +1173,7 @@ function getSelectionRange(): { from: number; to: number; text: string } | null 
 defineExpose({ insertAtCursor, jumpToLine, runCommand, getCursorContext, getTokenAtCursor, getSelectionRange });
 
 onBeforeUnmount(() => {
+  if (view) rememberDocument(props.filePath, view);
   view?.destroy();
   view = null;
 });

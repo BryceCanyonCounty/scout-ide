@@ -7,11 +7,18 @@ export const RDR2_SCALE = 0.01552;
 export const RDR2_LAT_OFFSET = -63.6;
 export const RDR2_LNG_OFFSET = 111.29;
 
-export type TileTheme = 'detailed' | 'dark' | 'default' | 'black';
+export type TileTheme = 'detailed' | 'dark' | 'default' | 'black' | 'grid';
 export type MapTool = 'select' | 'blip' | 'polyzone' | 'box' | 'circle';
 export type MapCodeFormat = 'polyzone' | 'ox_lib' | 'native' | 'bcc' | 'config';
 
+import { indexLiterals, revision, type Literal } from '@/core/studio/literals';
+
 export interface SourceRef {
+  fields?: Record<string, Literal>;
+  baseline?: Record<string, string>;
+  revision?: string;
+  ordinal?: number;
+  start?: number;
   filePath: string;
   fileName: string;
   startLine: number;
@@ -27,7 +34,16 @@ export interface SourceRef {
 export type PointRole = 'blip' | 'ped' | 'prop' | 'vehicle' | 'location';
 
 /** A single point on the map. Despite the name, only `role: 'blip'` (or no role) is an in-game blip. */
-export interface BlipItem {
+export interface PlaceBehavior {
+  group?:string
+  events?:{enter?:string;exit?:string;interact?:string}
+}
+export interface BlipItem extends PlaceBehavior {
+  anchorId?:string
+  streamDistance?:number
+  freeze?:boolean
+  cleanup?:'leave'|'stop'
+  elevation?:'estimate'|'manual'|'live'
   id: string;
   kind: 'blip';
   label: string;
@@ -39,6 +55,7 @@ export interface BlipItem {
   heading: number;
   /** Missing on blips placed in Studio and saved before roles existed: those are blips. */
   role?: PointRole;
+  radius?: number;
   /** The ped, prop or vehicle model the code spawns here, when it names one. */
   model?: string;
   source?: SourceRef;
@@ -68,7 +85,7 @@ export function mapLayerInfo(layer: MapLayer) {
   return MAP_LAYERS.find((l) => l.id === layer) ?? MAP_LAYERS[0];
 }
 
-export interface CircleZoneItem {
+export interface CircleZoneItem extends PlaceBehavior {
   id: string;
   kind: 'circle';
   name: string;
@@ -81,7 +98,7 @@ export interface CircleZoneItem {
   source?: SourceRef;
 }
 
-export interface BoxZoneItem {
+export interface BoxZoneItem extends PlaceBehavior {
   id: string;
   kind: 'box';
   name: string;
@@ -98,7 +115,7 @@ export interface BoxZoneItem {
   source?: SourceRef;
 }
 
-export interface PolyZoneItem {
+export interface PolyZoneItem extends PlaceBehavior {
   id: string;
   kind: 'polyzone';
   name: string;
@@ -318,6 +335,7 @@ export function parseSpatialFeaturesFromLua(
   opts: { useSites?: UseSite[] } = {}
 ): MapFeature[] {
   const out: MapFeature[] = [];
+  const original = src;
   // Studio writes these from its own saved state; reading them back would copy every item again.
   if (isStudioOutputLua(src)) return out;
   // Commented-out code is not on the map. Blanking keeps every offset and line number.
@@ -364,7 +382,7 @@ export function parseSpatialFeaturesFromLua(
           fileName,
           startLine: lineAt(start),
           endLine: lineAt(end),
-          rawSnippet: m[0],
+          rawSnippet: original.slice(start,end), start,
         },
       });
     }
@@ -393,7 +411,7 @@ export function parseSpatialFeaturesFromLua(
         fileName,
         startLine: lineAt(start),
         endLine: lineAt(end),
-        rawSnippet: m[0],
+        rawSnippet: original.slice(start,end), start,
       },
     });
   }
@@ -430,7 +448,7 @@ export function parseSpatialFeaturesFromLua(
         fileName,
         startLine: lineAt(start),
         endLine: lineAt(end),
-        rawSnippet: m[0],
+        rawSnippet: original.slice(start,end), start,
       },
     });
   }
@@ -470,7 +488,7 @@ export function parseSpatialFeaturesFromLua(
       y,
       z,
       heading,
-      source: { filePath, fileName, startLine: lineNum, endLine: lineNum, rawSnippet: raw },
+      source: { filePath, fileName, startLine: lineNum, endLine: lineNum, rawSnippet: original.slice(start,start+raw.length), start },
     });
   };
 
@@ -545,7 +563,50 @@ export function parseSpatialFeaturesFromLua(
     );
   }
 
+  if(out.length) {
+    const literals=indexLiterals(original);
+    const digest=revision(original);
+    out.forEach((f,ordinal)=>{
+      const s=f.source!;
+      const at=s.start!;
+      s.revision=digest;
+      s.ordinal=ordinal;
+      if(f.kind==='blip'){
+        s.fields=literals.points.get(at) ?? {};
+        if (/^-?\d/.test(s.rawSnippet)){
+          [...s.rawSnippet.matchAll(/-?\d+(?:\.\d+)?/g)].forEach((m,i)=>{
+            const literal=literals.numbers.get(at+m.index!);
+            if(literal) s.fields![['x','y','z'][i]]=literal;
+          });
+        }
+        if(s.fields.label)f.label=s.fields.label.value;
+        if(s.fields.radius)f.radius=Number(s.fields.radius.value);
+        if(s.fields.heading)f.heading=Number(s.fields.heading.value);
+        if(s.fields.sprite)f.sprite=s.fields.sprite.value;
+      }else{
+        const offset=s.rawSnippet.search(/(?:Circle|Box|Poly)Zone\s*:/);
+        s.fields=literals.zones.get(at+offset) ?? {};
+      }
+      s.baseline=featureValues(f);
+    });
+  }
   return out;
+}
+
+export function featureValues(f:MapFeature) {
+  const values:Record<string,string>={};
+  for(const [key,value] of Object.entries(f)){
+    if(['source','id','color','kind','role','model','group','events','anchorId','streamDistance','freeze','cleanup','elevation'].includes(key))continue;
+    if(key==='points' && f.kind==='polyzone'){
+      values.vertices=String(f.points.length);
+      f.points.forEach((p,i)=>{values['points.'+i+'.x']=String(p.x);values['points.'+i+'.y']=String(p.y)});
+    }else values[key]=String(value);
+  }
+  return values;
+}
+
+export function canEditMapField(f:MapFeature,key:string){
+  return !f.source || !!f.source.fields?.[key];
 }
 
 // ---------- What code does with a point ----------
@@ -933,6 +994,10 @@ export const mapStudioState = reactive({
   codeFormat: 'polyzone' as MapCodeFormat,
   selectedId: 'poly_val_center' as string | null,
   focusRequestId: 0,
+  snap:0,
+  assetRequest:0,
+  placementRequest:0,
+  anchorId:'' ,
 });
 
 export const mapFeatures = ref<MapFeature[]>([

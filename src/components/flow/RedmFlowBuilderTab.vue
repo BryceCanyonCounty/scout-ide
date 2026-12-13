@@ -1,4 +1,11 @@
 <script setup lang="ts">
+import {studioActions} from '@/core/studio/extensions'
+import LogicList from './LogicList.vue'
+import {allowConnection} from './branchTest'
+import {mapFeatures} from '@/components/map/mapStudioModel'
+import DatabasePlan from './DatabasePlan.vue'
+import {shopRequested,localPromptEvents} from '@/composables/useResourceProject'
+import { canEditStep, type SourcedFlowNode } from './luaFlowImport';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   Workflow,
@@ -25,14 +32,17 @@ import {
   Redo2,
   ChevronRight,
 } from 'lucide-vue-next';
+import { parseTemplate, exportTemplate } from './packs';
 import { askUser } from '@/composables/useConfirm';
 import {
-  compileFlowToLua,
+  compileFlowGraph,
   compileServerDbLua,
   compileSqlSchema,
   createFlowNode,
   FLOW_NODE_CATALOG,
   FLOW_TEMPLATES,
+  missingTemplateTables,
+  type SqlTableDef,
   flowEdges,
   flowNodes,
   flowStudioState,
@@ -51,8 +61,9 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-generated-file', payload: { path: string; name: string; content: string; context: string }): void;
-  (e: 'wire-manifest', payload: { dbDriver: 'oxmysql' | 'feathersql'; includeNui?: boolean }): void;
+  (e: 'wire-manifest', payload: { dbDriver: import('@/core/studio/drivers').DbDriver; includeNui?: boolean }): void;
   (e: 'toast', msg: string): void;
+  (e:'debug-step',payload:{filePath?:string;line?:number;id:string;side:'server'|'client';stop:boolean}):void
   (e: 'open-source', payload: { filePath: string; line: number }): void;
 }>();
 
@@ -96,11 +107,26 @@ const codeDrawerTab = ref<'server' | 'client' | 'schema' | 'db'>('server');
 const copiedCode = ref(false);
 
 // Flow Undo / Redo History
-const undoStack = ref<Array<{ nodes: FlowNode[]; edges: FlowEdge[] }>>([]);
-const redoStack = ref<Array<{ nodes: FlowNode[]; edges: FlowEdge[] }>>([]);
+type HistoryEntry = {
+  nodes: FlowNode[];
+  edges: FlowEdge[];
+  settings: typeof flowStudioState;
+  addedTables?: SqlTableDef[];
+};
+const undoStack = ref<HistoryEntry[]>([]);
+const redoStack = ref<HistoryEntry[]>([]);
+
+function addTemplateTables(nodes: FlowNode[]) {
+  const added = missingTemplateTables(nodes, sqlTables.value);
+  if (!added.length) return;
+  undoStack.value[undoStack.value.length - 1].addedTables = JSON.parse(JSON.stringify(added));
+  sqlTables.value.push(...added);
+  selectedTableId.value ??= added[0].id;
+}
 
 function pushHistory() {
   undoStack.value.push({
+    settings: {...flowStudioState},
     nodes: JSON.parse(JSON.stringify(flowNodes.value)),
     edges: JSON.parse(JSON.stringify(flowEdges.value)),
   });
@@ -111,10 +137,19 @@ function pushHistory() {
 function undoFlow() {
   const prev = undoStack.value.pop();
   if (!prev) return;
+  // Keep any subsequent manual schema edits, even if their template is undone.
+  const removed = prev.addedTables?.filter(t => sqlTables.value.some(s => JSON.stringify(s) === JSON.stringify(t)));
+  if (removed?.length) {
+    sqlTables.value = sqlTables.value.filter(s => !removed.some(t => t.id === s.id));
+    if (removed.some(t => t.id === selectedTableId.value)) selectedTableId.value = sqlTables.value[0]?.id ?? null;
+  }
   redoStack.value.push({
+    addedTables: removed,
+    settings: {...flowStudioState},
     nodes: JSON.parse(JSON.stringify(flowNodes.value)),
     edges: JSON.parse(JSON.stringify(flowEdges.value)),
   });
+  Object.assign(flowStudioState,prev.settings);
   flowNodes.value = prev.nodes;
   flowEdges.value = prev.edges;
   selectedEdgeId.value = null;
@@ -123,10 +158,18 @@ function undoFlow() {
 function redoFlow() {
   const next = redoStack.value.pop();
   if (!next) return;
+  const added = next.addedTables?.filter(t => !sqlTables.value.some(s => s.id === t.id || s.name === t.name));
+  if (added?.length) {
+    sqlTables.value.push(...added);
+    selectedTableId.value ??= added[0].id;
+  }
   undoStack.value.push({
+    addedTables: JSON.parse(JSON.stringify(added ?? [])),
+    settings: {...flowStudioState},
     nodes: JSON.parse(JSON.stringify(flowNodes.value)),
     edges: JSON.parse(JSON.stringify(flowEdges.value)),
   });
+  Object.assign(flowStudioState,next.settings);
   flowNodes.value = next.nodes;
   flowEdges.value = next.edges;
   selectedEdgeId.value = null;
@@ -161,7 +204,18 @@ const filteredCatalog = computed(() => {
 
 // ---------- Words for people who have never programmed ----------
 /** What usually comes next after each kind of step, best first. */
+const listView=ref(false)
+const mapEvents=computed(()=>[...new Set([...localPromptEvents.value,...mapFeatures.value.flatMap(p=>Object.values(p.events||{})).filter(Boolean)])])
+function findStep(n:SourcedFlowNode,stop:boolean){
+  emit('debug-step',{filePath:n.source?.filePath,line:n.source?.line,id:n.id,side:n.category==='action'?'client':'server',stop})
+}
+function editStep(n:FlowNode){
+  listView.value=false
+  selectNodeFromKeyboard(n)
+  nextTick(fitView)
+}
 const NEXT_SUGGESTIONS: Record<FlowNodeKind, FlowNodeKind[]> = {
+  trigger_local: ['act_notify','act_nui','db_select'],
   trigger_command: ['act_notify', 'act_nui', 'fw_session', 'act_blip'],
   trigger_prompt: ['act_nui', 'act_notify', 'fw_session', 'fw_money'],
   trigger_nui: ['fw_session', 'fw_money', 'fw_item', 'act_notify'],
@@ -173,14 +227,18 @@ const NEXT_SUGGESTIONS: Record<FlowNodeKind, FlowNodeKind[]> = {
   db_insert: ['act_notify', 'act_nui'],
   db_update: ['act_notify', 'act_nui'],
   act_nui: ['act_notify'],
+  act_event:['act_notify','act_nui'],
   act_notify: ['act_nui', 'act_blip'],
   act_blip: ['act_notify'],
+  repeat_action: ['act_notify','act_blip','act_nui'],
+  if_rows: ['act_notify','act_nui'],
 };
 
 /** One plain sentence saying what a step does with its current settings. */
 function describeNode(n: FlowNode): string {
   const c = n.config;
   switch (n.kind) {
+    case 'trigger_local': return 'When the location sends '+(c.localEvent||'an event')
     case 'trigger_command':
       return c.command ? `When a player types /${c.command}` : 'When a player types a command';
     case 'trigger_prompt':
@@ -203,6 +261,7 @@ function describeNode(n: FlowNode): string {
       return `Change ${c.setCol || 'a value'} in ${c.table || '?'}`;
     case 'act_nui':
       return c.action ? `Tell the interface to "${c.action}"` : 'Open or update the interface';
+    case 'act_event': return 'Send the response to '+c.event
     case 'act_notify':
       if (c.sendEvent) return `Send "${c.sendEvent}" to the server`;
       if (c.message) return `Show: "${c.message.slice(0, 48)}"`;
@@ -219,9 +278,10 @@ const STEP_HELP: Partial<Record<FlowNodeKind, string>> = {
   trigger_command: 'Starts this chain when a player types the command in chat. Everything connected after it runs in order.',
   trigger_prompt: 'Shows a “hold key” prompt when the player stands near a spot. Holding the key starts this chain.',
   trigger_nui: 'Starts when a button in your interface is clicked. The button’s action name must match the one here.',
+  trigger_local:'Listens for a local location or prompt event and forwards the location ID to a server handler.',
   trigger_netevent: 'Starts on the server when a player’s game sends this message. Use it for anything that must be trusted, like money or items.',
   fw_session: 'Makes sure the player is logged in with a character before anything else happens.',
-  fw_money: 'Takes money from the player (for a purchase) or gives it (for a reward). Runs on the server so players can’t cheat it.',
+  fw_money: 'Takes money from the player (for a purchase) or gives it (for a reward). Validate the purchase on the server before granting items.',
   fw_item: 'Puts an item in the player’s satchel or takes one out.',
   db_select: 'Reads information you saved earlier, such as a player’s orders.',
   db_insert: 'Saves new information so it is still there after a restart.',
@@ -244,12 +304,14 @@ function isFromCode(n: FlowNode): boolean {
 
 /** A friendly warning when a step will not do what a beginner expects, or null when it is fine. */
 function nodeIssue(n: FlowNode): string | null {
+  const error = compiledFlow.value.issues.find(i => i.id === n.id);
+  if (error) return error.message;
   const c = n.config;
   if (n.kind === 'trigger_command' && !c.command) return 'Type the command name in its settings.';
   if (n.kind === 'trigger_nui' && !c.callbackName) return 'Type the button’s action name in its settings.';
   if (n.kind === 'trigger_netevent' && !c.eventName) return 'Give this message a name in its settings.';
   if (n.kind === 'fw_item' && !c.item) return 'Pick which item in its settings.';
-  if (n.category === 'database' && !c.table) return 'Pick a table in its settings.';
+  if (n.kind.startsWith('db_') && !c.table) return 'Pick a table in its settings.';
   // Steps read from your script already do something there, even when Scout can't draw it as steps.
   if (isFromCode(n)) return null;
   if (n.category === 'trigger' && !hasOutgoing(n.id)) return 'Nothing happens yet. Drag from + to add what happens next.';
@@ -374,15 +436,15 @@ function edgeLabel(edge: FlowEdge): string {
 }
 
 const compiledFlow = computed(() =>
-  compileFlowToLua(
-    flowNodes.value,
+  compileFlowGraph(
+    flowNodes.value, flowEdges.value,
     flowStudioState.framework,
     flowStudioState.dbDriver,
     props.resourceName
   )
 );
 const compiledSql = computed(() => compileSqlSchema(sqlTables.value));
-const compiledDbLua = computed(() => compileServerDbLua(sqlTables.value, flowStudioState.dbDriver));
+const compiledDbLua = computed(() => compileServerDbLua(sqlTables.value.filter(t=>!t.fromSource), flowStudioState.dbDriver));
 
 const activeDrawerCode = computed(() => {
   if (codeDrawerTab.value === 'server') return compiledFlow.value.serverLua;
@@ -469,11 +531,46 @@ function closeNodeBrowser() {
   if (opener && document.contains(opener)) nextTick(() => opener.focus());
 }
 
+async function loadSharedTemplate(event:Event) {
+  const input=event.target as HTMLInputElement;
+  const file=input.files?.[0];
+  input.value='';
+  if(!file) return;
+  try {
+    if(file.size>512*1024) throw Error('Template exceeds 512 KiB.');
+    const tpl=parseTemplate(await file.text());
+    const answer=await askUser({title:`Load ${tpl.label}?`,
+      message:`Replace the canvas with ${tpl.nodes.length} steps and use ${tpl.framework} with ${tpl.driver}? Check the generated Lua before saving.`,
+      buttons:[{id:'cancel',label:'Cancel'},{id:'apply',label:'Load template',kind:'primary'}]});
+    if(answer!=='apply') return;
+    pushHistory();
+    addTemplateTables(tpl.nodes);
+    flowNodes.value=tpl.nodes;
+    flowEdges.value=tpl.edges;
+    flowStudioState.framework=tpl.framework;
+    flowStudioState.dbDriver=tpl.driver;
+    activeNodeId.value=null;
+    selectedNodeIds.value=[];
+    selectedEdgeId.value=null;
+    closeNodeBrowser();
+    nextTick(fitView);
+  } catch(e){emit('toast',String(e));}
+}
+async function copyTemplate() {
+  try {
+    const text=exportTemplate(props.resourceName || 'Flow',flowNodes.value,flowEdges.value,flowStudioState.framework,flowStudioState.dbDriver);
+    await navigator.clipboard.writeText(text);
+    emit('toast','Flow copied. Save as a .json file to share.');
+  } catch(e){emit('toast',String(e));}
+}
+
 function loadTemplate(tplId: string) {
+  if(tplId==='shop-purchase'){shopRequested.value++;return}
   const tpl = FLOW_TEMPLATES.find((t) => t.id === tplId);
   if (!tpl) return;
   pushHistory();
   const built = tpl.build();
+  addTemplateTables(built.nodes);
   // Space nodes cleanly for generous readability
   built.nodes.forEach((n) => {
     n.x = Math.round(n.x * 1.15);
@@ -487,6 +584,15 @@ function loadTemplate(tplId: string) {
   nextTick(fitView);
 }
 
+function addStudioAction(e:Event){
+  const el=e.target as HTMLSelectElement
+  const action=studioActions.value.find(a=>a.ref===el.value)
+  el.value=''
+  if(!action)return
+  addNodeFromBrowser('act_event')
+  const node=selectedNode.value
+  if(node?.kind==='act_event'){node.title=action.label;node.config.event=action.event}
+}
 function addNodeFromBrowser(kind: FlowNodeKind) {
   pushHistory();
   const anchor = chainFromNodeId.value
@@ -506,7 +612,7 @@ function addNodeFromBrowser(kind: FlowNodeKind) {
 
   const node = createFlowNode(kind, x, y);
   flowNodes.value = [...flowNodes.value, node];
-  if (anchor) {
+  if (anchor&&allowConnection(anchor,node)) {
     flowEdges.value = [
       ...flowEdges.value,
       { id: `e_${Date.now()}`, from: anchor.id, to: node.id },
@@ -713,6 +819,11 @@ function startDragWire(ev: PointerEvent, fromNode: FlowNode) {
       openDropMenu(e.clientX, e.clientY, fromNode.id);
       return;
     }
+    if(!allowConnection(fromNode,target)&&target.category!=='trigger'){
+      emit('toast','These steps use incompatible sides or data. Check the Steps list for valid connections.')
+      draftWire.value=null
+      return
+    }
     if (target.category === 'trigger') {
       emit('toast', 'A “Starts when…” step begins its own chain, so nothing can lead into it.');
       draftWire.value = null;
@@ -813,7 +924,7 @@ function createTable() {
 
 async function deleteTable(id: string) {
   const table = sqlTables.value.find((t) => t.id === id);
-  if (!table) return;
+  if (!table||table.fromSource) return;
   // A table with columns is real work, and there is no undo here.
   if (table.columns.length > 0) {
     const answer = await askUser({
@@ -860,6 +971,7 @@ async function copyDrawerCode() {
 }
 
 function openActiveDrawerFile() {
+  if (['client','server'].includes(codeDrawerTab.value) && compiledFlow.value.issues.length) return emit('toast', compiledFlow.value.issues[0].message);
   if (codeDrawerTab.value === 'server') {
     emit('open-generated-file', { path: 'playground/server/flow.lua', name: 'flow.lua (server)', content: compiledFlow.value.serverLua, context: 'server' });
   } else if (codeDrawerTab.value === 'client') {
@@ -872,6 +984,7 @@ function openActiveDrawerFile() {
 }
 
 function exportClientServerFlow() {
+  if (compiledFlow.value.issues.length) return emit('toast', compiledFlow.value.issues[0].message);
   emit('open-generated-file', { path: 'playground/client/flow.lua', name: 'flow.lua (client)', content: compiledFlow.value.clientLua, context: 'client' });
   emit('open-generated-file', { path: 'playground/server/flow.lua', name: 'flow.lua (server)', content: compiledFlow.value.serverLua, context: 'server' });
   emit('toast', 'Opened client/flow.lua and server/flow.lua in the editor.');
@@ -977,6 +1090,10 @@ onBeforeUnmount(() => {
         <Sparkles :size="13" aria-hidden="true" /> Templates
       </button>
 
+      <select v-if="flowStudioState.activeView==='flow'&&studioActions.length" aria-label="Plugin actions" class="tool-btn" @change="addStudioAction">
+        <option value="">Plugin actions</option><option v-for="a in studioActions" :key="a.ref" :value="a.ref">{{ a.label }} · {{ a.owner }}</option>
+      </select>
+      <button v-if="flowStudioState.activeView==='flow'" type="button" class="tool-btn" :aria-pressed="listView" @click="listView=!listView;nextTick(fitView)">{{ listView?'Canvas':'Steps & tests' }}</button>
       <template v-if="!embedded">
       <div class="bar-div"></div>
 
@@ -988,13 +1105,15 @@ onBeforeUnmount(() => {
             <option value="vorp">VORP</option>
             <option value="bcc">BCC</option>
             <option value="rsg">RSG</option>
+            <option value="standalone">Standalone</option>
           </select>
         </label>
         <label class="inline-pick">
           <span>Database library</span>
           <select v-model="flowStudioState.dbDriver">
             <option value="oxmysql">oxmysql</option>
-            <option value="feathersql">FeatherSQL</option>
+            <option value="feather-mysql">Feather MySQL</option>
+            <option value="feathersql">FeatherSQL (legacy, unverified)</option>
           </select>
         </label>
       </div>
@@ -1040,11 +1159,20 @@ onBeforeUnmount(() => {
       </template>
     </header>
 
+    <div v-if="compiledFlow.issues.length" class="fn-issue" role="status">{{ compiledFlow.issues.length }} logic issues · {{ compiledFlow.issues[0].message }}</div>
+    <div v-else-if="compiledFlow.warnings.length&&flowStudioState.activeView==='flow'" class="fn-issue" role="status">{{ compiledFlow.warnings.map(w=>w.message).join(' ') }}</div>
+    <details v-if="compiledFlow.policies.length && flowStudioState.activeView==='flow'" class="fn-issue fn-policy">
+      <summary>Custom account changes need a server check</summary>
+      <p>For a purchase, choose Shop Purchase to get receipts and recovery. For custom actions, earlier steps can still take effect if a later step fails.</p>
+      <p>Handle each event on the server with <code>AddEventHandler</code>. Check the player and consume one entitlement before calling <code>decide(true)</code>. Never register these as network events.</p>
+      <code v-for="policy of compiledFlow.policies" :key="policy">{{ policy }} (player, characterId, decide)</code>
+    </details>
     <!-- Main Studio Stage + Optional Full-Width Bottom Code Drawer -->
     <div class="studio-body">
       <!-- VIEW 1: Logic canvas (pan and zoom) -->
+      <LogicList v-if="flowStudioState.activeView==='flow'&&listView" :resource="resourceName" :describe="describeNode" @history="pushHistory" @edit="editStep" @source="findStep" @remove="removeEdge" />
       <div
-        v-if="flowStudioState.activeView === 'flow'"
+        v-else-if="flowStudioState.activeView === 'flow'"
         ref="canvasEl"
         class="flow-canvas"
         :class="{ panning: isPanning || spaceHeld }"
@@ -1361,6 +1489,8 @@ onBeforeUnmount(() => {
           </template>
 
           <div v-else class="fb-list">
+            <label class="fb-tpl-card">Import shared template <input type="file" accept=".json" @change="loadSharedTemplate"></label>
+            <button class="fb-tpl-card" type="button" @click="copyTemplate">Copy this flow as JSON</button>
             <p class="fb-empty">Picking a template replaces the steps on the canvas. Ctrl+Z brings them back.</p>
             <button
               v-for="tpl in FLOW_TEMPLATES"
@@ -1424,30 +1554,37 @@ onBeforeUnmount(() => {
             </div>
             <label class="fld">
               <span>Name shown on the step</span>
-              <input v-model="selectedNode.title" />
+              <input v-model="selectedNode.title" :disabled="isFromCode(selectedNode)" />
             </label>
 
             <!-- Hand-built controls for each kind of step -->
-            <template v-if="selectedNode.kind === 'trigger_nui'">
+            <template v-if="selectedNode.kind==='trigger_local'">
+              <label class="fld"><span>Local event from map or prompt</span>
+                <input v-model="selectedNode.config.localEvent" :disabled="!canEditStep(selectedNode,'localEvent')" list="location-events" />
+                <datalist id="location-events"><option v-for="name in mapEvents" :key="name" :value="name" /></datalist>
+              </label>
+              <label class="fld"><span>Event sent to the server</span><input v-model="selectedNode.config.serverEvent" :disabled="!canEditStep(selectedNode,'serverEvent')" /></label>
+            </template>
+            <template v-else-if="selectedNode.kind === 'trigger_nui'">
               <label class="fld">
                 <span>Button's action name</span>
-                <input v-model="selectedNode.config.callbackName" class="mono" placeholder="selectItem" />
+                <input v-model="selectedNode.config.callbackName" :disabled="!canEditStep(selectedNode,'callbackName')" class="mono" placeholder="selectItem" />
                 <small class="fld-hint">Use the same name you gave the button in the Interface part, under "When clicked, tell Lua".</small>
               </label>
               <label class="fld">
                 <span>Event sent to the server</span>
-                <input v-model="selectedNode.config.serverEvent" class="mono" placeholder="scout:flow:selectItem" />
+                <input v-model="selectedNode.config.serverEvent" :disabled="!canEditStep(selectedNode,'serverEvent')" class="mono" placeholder="scout:flow:selectItem" />
               </label>
             </template>
 
             <template v-else-if="selectedNode.kind === 'trigger_prompt'">
               <label class="fld">
                 <span>Prompt text</span>
-                <input v-model="selectedNode.config.label" />
+                <input v-model="selectedNode.config.label" :disabled="!canEditStep(selectedNode,'label')" />
               </label>
               <label class="fld">
                 <span>Key</span>
-                <select v-model="selectedNode.config.controlHash">
+                <select v-model="selectedNode.config.controlHash" :disabled="!canEditStep(selectedNode,'controlHash')">
                   <option value="0x760A9C6F" title="INPUT_INTERACT_OPTION1 (0x760A9C6F)">G: Interact</option>
                   <option value="0xCEFD9220" title="INPUT_ENTER (0xCEFD9220)">E: Enter</option>
                   <option value="0xE30CD707" title="INPUT_RELOAD (0xE30CD707)">R: Reload</option>
@@ -1455,13 +1592,17 @@ onBeforeUnmount(() => {
                   <option value="0x4CC0E2FE" title="INPUT_OPEN_SATCHEL_MENU (0x4CC0E2FE)">B: Open satchel</option>
                 </select>
               </label>
+              <label v-if="!isFromCode(selectedNode)" class="fld">
+                <span>Hold time (ms)</span>
+                <input v-model="selectedNode.config.holdMs" type="number" min="100" max="30000" placeholder="1000" />
+              </label>
               <label class="fld">
                 <span>Where (x, y, z)</span>
-                <input v-model="selectedNode.config.coords" class="mono" />
+                <input v-model="selectedNode.config.coords" :disabled="!canEditStep(selectedNode,'coords')" class="mono" />
               </label>
               <label class="fld">
                 <span>How close the player must be (meters)</span>
-                <input v-model="selectedNode.config.distance" type="number" step="0.5" class="mono" />
+                <input v-model="selectedNode.config.distance" :disabled="!canEditStep(selectedNode,'distance')" type="number" step="0.5" class="mono" />
               </label>
             </template>
 
@@ -1469,14 +1610,14 @@ onBeforeUnmount(() => {
               <div class="fld-row">
                 <label class="fld">
                   <span>What to do</span>
-                  <select v-model="selectedNode.config.mode">
+                  <select v-model="selectedNode.config.mode" :disabled="!canEditStep(selectedNode,'mode')">
                     <option value="remove">Take from the player</option>
                     <option value="add">Give to the player</option>
                   </select>
                 </label>
                 <label class="fld">
                   <span>Currency</span>
-                  <select v-model="selectedNode.config.currency">
+                  <select v-model="selectedNode.config.currency" :disabled="!canEditStep(selectedNode,'currency')">
                     <option value="cash">Cash</option>
                     <option value="gold">Gold</option>
                   </select>
@@ -1484,13 +1625,14 @@ onBeforeUnmount(() => {
               </div>
               <label class="fld">
                 <span>Amount</span>
-                <input v-model="selectedNode.config.amount" type="number" step="1" class="mono" />
+                <small v-if="isFromCode(selectedNode)" class="fld-hint">{{ !canEditStep(selectedNode,'amount') ? 'View only. This value is calculated in your code.' : (selectedNode as SourcedFlowNode).source?.amountReference ? 'Linked to ' + (selectedNode as SourcedFlowNode).source?.amountReference + '. Changing it updates all uses.' : 'Editable in source' }}</small>
+                <input v-model="selectedNode.config.amount" :disabled="!canEditStep(selectedNode,'amount')" type="number" step="1" class="mono" />
               </label>
               <p v-if="flowStudioState.framework === 'feather'" class="fld-hint" role="note">
                 Feather handles money in feather-economy. The code Scout writes lists the lines to add to your server's Feather settings so this resource is allowed to change money.
               </p>
-              <p v-else-if="flowStudioState.framework === 'bcc'" class="fld-hint" role="note">
-                Scout writes this step for VORP, RSG and Feather. Here it leaves a marked note in the code where you add the call.
+              <p v-else-if="!['vorp','rsg','feather'].includes(flowStudioState.framework)" class="fld-hint" role="note">
+                Choose VORP, RSG or Feather to generate this step.
               </p>
             </template>
 
@@ -1498,29 +1640,29 @@ onBeforeUnmount(() => {
               <div class="fld-row">
                 <label class="fld">
                   <span>What to do</span>
-                  <select v-model="selectedNode.config.mode">
+                  <select v-model="selectedNode.config.mode" :disabled="!canEditStep(selectedNode,'mode')">
                     <option value="add">Give the item</option>
                     <option value="remove">Take the item</option>
                   </select>
                 </label>
                 <label class="fld">
                   <span>How many</span>
-                  <input v-model="selectedNode.config.count" type="number" min="1" class="mono" />
+                  <input v-model="selectedNode.config.count" :disabled="!canEditStep(selectedNode,'count')" type="number" min="1" class="mono" />
                 </label>
               </div>
               <label class="fld">
                 <span>Item name, as your inventory knows it</span>
-                <input v-model="selectedNode.config.item" class="mono" />
+                <input v-model="selectedNode.config.item" :disabled="!canEditStep(selectedNode,'item')" class="mono" />
               </label>
-              <p v-if="flowStudioState.framework === 'bcc'" class="fld-hint" role="note">
-                Scout writes this step for VORP, RSG and Feather. Here it leaves a marked note in the code where you add the call.
+              <p v-if="!['vorp','rsg','feather'].includes(flowStudioState.framework)" class="fld-hint" role="note">
+                Choose VORP, RSG or Feather to generate this step.
               </p>
             </template>
 
             <template v-else-if="selectedNode.kind === 'act_notify' && selectedNode.config.sendEvent !== undefined">
               <label class="fld">
                 <span>Message name sent to the server</span>
-                <input v-model="selectedNode.config.sendEvent" class="mono" />
+                <input v-model="selectedNode.config.sendEvent" :disabled="!canEditStep(selectedNode,'sendEvent')" class="mono" />
                 <small class="fld-hint">
                   The server step listening for this exact name runs next. Renaming that server step renames this too.
                 </small>
@@ -1530,7 +1672,7 @@ onBeforeUnmount(() => {
             <template v-else-if="selectedNode.kind === 'act_notify'">
               <label class="fld">
                 <span>Message shown to the player</span>
-                <input v-model="selectedNode.config.message" placeholder="Item added to your satchel!" />
+                <input v-model="selectedNode.config.message" :disabled="!canEditStep(selectedNode,'message')" placeholder="Item added to your satchel!" />
                 <small v-if="isFromCode(selectedNode) && !selectedNode.config.message" class="fld-hint">
                   This message is built while the game runs, so there is no fixed text to change here.
                 </small>
@@ -1540,10 +1682,20 @@ onBeforeUnmount(() => {
               </p>
             </template>
 
+            <template v-else-if="selectedNode.kind==='if_rows'">
+              <p class="fld-hint">The first wire runs when rows are found. The second runs when the result is empty.</p>
+              <p v-for="(wire,i) in flowEdges.filter(e=>e.from===selectedNode?.id)" :key="wire.id">
+                {{ i===0?'Rows found':'Empty' }} → {{ flowNodes.find(n=>n.id===wire.to)?.title }}
+              </p>
+            </template>
+            <template v-else-if="selectedNode.kind==='repeat_action'">
+              <label class="fld">Repetitions (1 to 20)<input v-model="selectedNode.config.count" :disabled="!canEditStep(selectedNode,'count')" inputmode="numeric"></label>
+            </template>
             <template v-else-if="selectedNode.category === 'database'">
+              <label v-if="selectedNode.kind==='db_select'" class="fld">Maximum rows<input v-model="selectedNode.config.limit" :disabled="!canEditStep(selectedNode,'limit')" inputmode="numeric"></label>
               <label class="fld">
                 <span>Table</span>
-                <select v-model="selectedNode.config.table" class="mono">
+                <select v-model="selectedNode.config.table" :disabled="!canEditStep(selectedNode,'table')" class="mono">
                   <option v-for="t in sqlTables" :key="t.id" :value="t.name">{{ t.name }}</option>
                   <option v-if="!sqlTables.some((t) => t.name === selectedNode!.config.table)" :value="selectedNode.config.table">
                     {{ selectedNode.config.table }}
@@ -1553,18 +1705,18 @@ onBeforeUnmount(() => {
               </label>
               <label v-if="selectedNode.config.columns !== undefined" class="fld">
                 <span>Columns to fill, separated by commas</span>
-                <input v-model="selectedNode.config.columns" class="mono" />
+                <input v-model="selectedNode.config.columns" :disabled="!canEditStep(selectedNode,'columns')" class="mono" />
               </label>
               <label v-if="selectedNode.config.whereCol !== undefined" class="fld">
                 <span>Column that holds the character ID</span>
-                <input v-model="selectedNode.config.whereCol" class="mono" />
+                <input v-model="selectedNode.config.whereCol" :disabled="!canEditStep(selectedNode,'whereCol')" class="mono" />
                 <small class="fld-hint">Only rows that belong to the player's character are used.</small>
               </label>
               <div v-if="selectedNode.config.setCol !== undefined" class="fld" role="group" aria-label="Change a column to a new value">
                 <span>Change this column to this value</span>
                 <div class="fld-row">
-                  <input v-model="selectedNode.config.setCol" class="mono" placeholder="status" aria-label="Column to change" />
-                  <input v-model="selectedNode.config.setVal" class="mono" placeholder="completed" aria-label="New value" />
+                  <input v-model="selectedNode.config.setCol" :disabled="!canEditStep(selectedNode,'setCol')" class="mono" placeholder="status" aria-label="Column to change" />
+                  <input v-model="selectedNode.config.setVal" :disabled="!canEditStep(selectedNode,'setVal')" class="mono" placeholder="completed" aria-label="New value" />
                 </div>
               </div>
             </template>
@@ -1573,7 +1725,7 @@ onBeforeUnmount(() => {
             <template v-else>
               <label v-for="key in Object.keys(selectedNode.config)" :key="key" class="fld">
                 <span>{{ configLabel(key) }}</span>
-                <input v-model="selectedNode.config[key]" class="mono" />
+                <input v-model="selectedNode.config[key]" :disabled="!canEditStep(selectedNode,key)" class="mono" />
               </label>
               <p v-if="Object.keys(selectedNode.config).length === 0" class="fld-hint">This step has no settings.</p>
             </template>
@@ -1622,7 +1774,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="icon-x danger sm"
-                title="Remove table"
+                v-if="!tbl.fromSource" title="Remove table"
                 :aria-label="`Remove the table ${tbl.name}`"
                 @click="deleteTable(tbl.id)"
               >
@@ -1634,6 +1786,8 @@ onBeforeUnmount(() => {
 
         <div class="sql-editor-pane">
           <template v-if="selectedTable">
+            <p v-if="selectedTable.fromSource" class="fld-hint">Read from the resource. Edit the original SQL for this table. Imported definitions are excluded from generated SQL.</p>
+            <fieldset :disabled="selectedTable.fromSource" class="column-editor">
             <div class="sql-tbl-head">
               <div class="sql-tbl-meta">
                 <input v-model="selectedTable.name" class="tbl-title-in mono" aria-label="Table name" />
@@ -1715,6 +1869,8 @@ onBeforeUnmount(() => {
                 </button>
               </div>
             </div>
+            </fieldset>
+            <DatabasePlan :id="selectedTable.id" />
           </template>
           <p v-else class="sql-empty" role="status">
             {{ sqlTables.length === 0 ? 'Create a table on the left to start adding columns.' : 'Pick a table on the left to change its columns.' }}
@@ -1760,6 +1916,9 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.fn-policy { overflow-wrap:anywhere; max-height:32%;overflow:auto;display:block }
+.fn-policy summary { cursor:pointer; font-weight:600 }
+.fn-policy > code {display:block;user-select:text;margin-top:5px}
 .flow-node .fn-title {
   white-space: normal;
   overflow: hidden;
@@ -2488,6 +2647,7 @@ onBeforeUnmount(() => {
 .sql-empty { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .col-cnt { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
 
+.column-editor{display:grid;gap:12px;border:0;margin:0;padding:0;min-width:0}
 .sql-editor-pane {
   padding: 18px 22px;
   overflow-y: auto;

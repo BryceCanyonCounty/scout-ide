@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LocalModelChoice from './LocalModelChoice.vue';
 import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue';
 import {
   Cpu,
@@ -67,13 +68,18 @@ import {
   forgetSavedKey,
   selectByokProvider,
   localModelInstalled,
+  localModelBusy,
+  localModelName,
+  localModelStarting,
+  localModelChange,
+  startLocalModel,
+  stopLocalModel,
   memories,
   providerHealth,
   refreshAgentHealth,
   refreshCloudModels,
   refreshMemoryAndSkills,
   scoutMdText,
-  sessions,
   skills,
   slmInstall,
   slmStatus,
@@ -85,6 +91,9 @@ import {
   friendlyError,
   gitRemoteState,
   type GitSetupInfo,
+  isTauriRuntime,
+  type SessionSummary,
+  type ResourceInfo,
   type HmrStatus,
   type RedLookupStats,
   type ScoutSkill,
@@ -105,6 +114,7 @@ const props = defineProps<{
   initialSection?: SettingsSection;
   stats: RedLookupStats | null;
   workspaceRoot: string | null;
+  resources?: ResourceInfo[];
   autoHmrOnSave: boolean;
   hmrStatus?: HmrStatus | null;
   hmrInstalled?: boolean;
@@ -189,7 +199,7 @@ const setupItems = computed<SetupItem[]>(() => {
   const git = gitInfo.value;
 
   let modelStatus = 'Scout needs a model to answer. Use the built-in one, or add your own API key.';
-  if (localModelInstalled.value) modelStatus = 'The built-in model is installed on this PC.';
+  if (localModelInstalled.value) modelStatus = `${localModelName.value} is available on this PC.`;
   else if (anyModelConfigured.value) modelStatus = `Using ${BYOK_PRESETS[agentConfig.byokProvider].label} with your key.`;
 
   let gitStatus = 'Keep a history of your changes and back your work up to GitHub.';
@@ -491,6 +501,7 @@ function formatBytes(n: number) {
 const modelDownloadable = computed(() => slmInstall.plan?.model_downloadable ?? true);
 /** There is something Install can fetch (unknown until the plan loads, so assume yes). */
 const canInstallLocalModel = computed(() => {
+  if (slmStatus.value?.custom || localModelBusy.value) return false;
   const plan = slmInstall.plan;
   if (!plan) return true;
   return Boolean(plan.runtime || plan.model);
@@ -527,22 +538,6 @@ async function runLocalInstall() {
   }
 }
 
-/**
- * Which built-in model is on this PC. Scout runs whichever model file it finds, so this is
- * shown as a fact, not offered as a choice between files that may not be there.
- */
-const installedModel = computed(() => {
-  const tier = slmStatus.value?.model_tier ?? '';
-  if (/custom/i.test(tier)) {
-    const file = slmStatus.value?.model_path?.split(/[\\/]/).pop() ?? '';
-    return { name: 'Your own model file', about: file ? `Scout is using ${file}.` : 'Scout is using the model file you added.' };
-  }
-  if (/lite/i.test(tier)) {
-    return { name: 'Lite model', about: 'Smaller and quicker. Good for laptops, or while the game is running.' };
-  }
-  return { name: 'Full model', about: 'The full model. Best answers.' };
-});
-
 async function checkModelsAgain() {
   try {
     await refreshAgentHealth();
@@ -554,23 +549,20 @@ async function checkModelsAgain() {
 watch(
   () => [section.value, localModelInstalled.value] as const,
   ([sec, installed]) => {
-    if (sec === 'ai' && !installed && !slmInstall.plan && !slmInstall.running) loadSlmInstallPlan();
+    if (sec === 'ai' && !slmStatus.value?.custom && !installed && !slmInstall.plan && !slmInstall.running) loadSlmInstallPlan();
   },
   { immediate: true }
 );
 
 async function toggleLocalScout() {
+  if (localModelBusy.value) return;
   const stopping = Boolean(slmStatus.value?.running);
   try {
-    if (stopping) {
-      slmStatus.value = await backend.stopSlm();
-      emit('toast', 'Built-in model stopped.');
-    } else {
-      slmStatus.value = await backend.startSlm();
-      emit('toast', 'Built-in model started.');
-    }
+    if (stopping) await stopLocalModel();
+    else await startLocalModel();
+    emit('toast', stopping ? 'Local model stopped.' : 'Local model started.');
   } catch (err) {
-    emit('toast', `Could not ${stopping ? 'stop' : 'start'} the built-in model. ${friendlyError(err)}`);
+    emit('toast', `Could not ${stopping ? 'stop' : 'start'} the local model. ${friendlyError(err)}`);
   }
 }
 
@@ -594,7 +586,10 @@ async function addMemory() {
 
 async function removeMemory(id: number) {
   try {
-    await backend.deleteMemory(id, props.workspaceRoot);
+    if (!await backend.deleteMemory(id, props.workspaceRoot)) {
+      emit('toast', 'The note was not found in this folder.')
+      return
+    }
     memories.value = memories.value.filter((m) => m.id !== id);
     emit('toast', 'Note deleted.');
   } catch (err) {
@@ -686,6 +681,52 @@ async function createSkill() {
 }
 
 /** When a past chat was last used, in the user's own date format. Empty if the date cannot be read. */
+const historyScope = ref('')
+const historyRoot = computed(() => historyScope.value || props.workspaceRoot)
+const historyEnabled = ref<boolean | null>(null)
+const confirmingClear = ref(false)
+const historyBusy = ref(false)
+const sessions = ref<SessionSummary[]>([])
+const historyNote = ref('')
+let historyGeneration = 0
+async function historyAction(action?: 'toggle' | 'clear') {
+  const id = ++historyGeneration
+  const root = historyRoot.value
+  const enabled = historyEnabled.value
+  historyBusy.value = true
+  confirmingClear.value = false
+  historyNote.value = ''
+  sessions.value = []
+  try {
+    const removed = action === 'clear' ? await backend.clearLocalHistory(root) : null
+    const active = await backend.chatHistoryEnabled(root, action === 'toggle' ? !enabled : undefined)
+    const rows = active ? await backend.listEpisodicSessions(root) : []
+    if (id !== historyGeneration || root !== historyRoot.value) return
+    historyEnabled.value = active
+    sessions.value = rows
+    if (removed !== null) historyNote.value = 'Cleared '+removed+' saved turns. Older project files were left in place.'
+  } catch (e) {
+    if (id === historyGeneration) {
+      historyEnabled.value = null
+      historyNote.value = friendlyError(e)
+    }
+  } finally {
+    if (id === historyGeneration) historyBusy.value = false
+  }
+}
+
+watch(() => props.workspaceRoot, () => { historyScope.value = '' })
+watch(() => props.resources, resources => {
+  if (!resources?.some(r => r.path === historyScope.value)) historyScope.value = ''
+})
+watch([section,historyRoot], () => {
+  historyGeneration++
+  historyEnabled.value = null
+  sessions.value = []
+  confirmingClear.value = false
+  if (section.value === 'memory' && isTauriRuntime()) void historyAction()
+}, {immediate:true})
+
 function sessionDate(updatedAt: string) {
   const when = new Date(updatedAt);
   if (Number.isNaN(when.getTime())) return '';
@@ -921,7 +962,7 @@ onMounted(() => {
           <div class="sec-head">
             <div>
               <h1>Models</h1>
-              <p>Scout can think with the built-in model on this PC, or with a cloud model using your own API key.</p>
+              <p>Choose a model on this PC or connect a cloud account with your own API key.</p>
             </div>
             <button type="button" class="btn-ghost" @click="checkModelsAgain">
               <RefreshCw :size="13" aria-hidden="true" /> Check Again
@@ -939,7 +980,7 @@ onMounted(() => {
                   :aria-pressed="agentConfig.mode === 'slm'"
                   @click="agentConfig.mode = 'slm'"
                 >
-                  <Cpu :size="13" aria-hidden="true" /> Built-in Model
+                  <Cpu :size="13" aria-hidden="true" /> Local Model
                 </button>
                 <button
                   type="button"
@@ -952,8 +993,7 @@ onMounted(() => {
               </div>
             </div>
             <p class="desc">
-              The built-in model runs on this PC. A cloud model uses your own API key. Either way Scout gets the same
-              tools: RedLookup, the simulator, notes and skills.
+              Local prompts run on this PC. Cloud prompts go to your chosen provider. Both can use RedLookup, the simulator, notes and skills.
             </p>
           </section>
 
@@ -964,16 +1004,16 @@ onMounted(() => {
                 <span class="status-dot" :class="{ live: slmStatus?.running }" aria-hidden="true"></span>
                 <div>
                   <h3>
-                    Built-in model
-                    <span v-if="localModelInstalled" class="state-word">{{ slmStatus?.running ? 'Running' : 'Stopped' }}</span>
+                    Local model
+                    <span v-if="localModelInstalled" class="state-word">{{ localModelStarting ? 'Starting…' : localModelChange === 'stopping' ? 'Stopping…' : slmStatus?.running ? 'Running' : 'Stopped' }}</span>
                   </h3>
-                  <div class="sub">Runs on this PC and works offline. Trained on RedLookup data and the main RedM frameworks.</div>
+                  <div class="sub">Runs on this PC. Sending a message starts the selected model when needed.</div>
                 </div>
               </div>
-              <button v-if="localModelInstalled" type="button" class="btn-primary" @click="toggleLocalScout">
+              <button v-if="localModelInstalled" type="button" class="btn-primary" :disabled="localModelBusy" @click="toggleLocalScout">
                 <Square v-if="slmStatus?.running" :size="12" aria-hidden="true" />
                 <Play v-else :size="12" aria-hidden="true" />
-                {{ slmStatus?.running ? 'Stop' : 'Start' }}
+                {{ localModelStarting ? 'Starting…' : slmStatus?.running ? 'Stop' : 'Start' }}
               </button>
               <button v-else-if="slmInstall.running" type="button" class="btn-ghost" @click="cancelLocalModelInstall">
                 <X :size="13" aria-hidden="true" /> Cancel
@@ -984,7 +1024,7 @@ onMounted(() => {
               <span v-else class="pill">Not installed</span>
             </div>
 
-            <div v-if="!localModelInstalled" class="setup-steps">
+            <div v-if="!localModelInstalled && !slmStatus?.custom" class="setup-steps">
               <div v-if="slmInstall.running" class="install-progress" role="status">
                 <div class="install-line">
                   <span>{{ installLine }}</span>
@@ -1042,21 +1082,7 @@ onMounted(() => {
 
             <!-- Only the model that is really on this PC is shown. No size is printed here: once
                  it is installed there is no download to measure, and a guessed number goes stale. -->
-            <div v-if="localModelInstalled" class="installed-model">
-              <strong>{{ installedModel.name }}</strong>
-              <span class="muted">{{ installedModel.about }}</span>
-            </div>
-
-            <div v-if="localModelInstalled" class="meta-strip">
-              <span
-                class="pill"
-                :class="{ warn: slmStatus?.rdr2_running, ok: !slmStatus?.rdr2_running }"
-                :title="slmStatus?.rdr2_running ? 'RedM is using your graphics card, so Scout runs on the CPU to keep the game smooth.' : 'Your graphics card is free, so Scout can use it for faster answers.'"
-              >
-                <Zap :size="12" aria-hidden="true" />
-                {{ slmStatus?.rdr2_running ? 'The game is running, so Scout uses the CPU' : 'Graphics card is free, so Scout runs at full speed' }}
-              </span>
-            </div>
+            <LocalModelChoice />
           </section>
 
           <!-- Cloud model -->
@@ -1273,7 +1299,8 @@ onMounted(() => {
               <div>
                 <h3>Saved notes ({{ memories.length }})</h3>
                 <div class="sub">
-                  Facts, gotchas and preferences. Scout adds these on its own as it learns your server. You can add or delete them here.
+                  Add or remove project facts and preferences here. Scout stores notes locally.
+                  If you edit <code>.scout/memory/MEMORY.md</code> by hand, Scout keeps your file and saves new notes in the app.
                 </div>
               </div>
               <input v-model="memFilter" class="input search-mini" aria-label="Filter notes" placeholder="Filter notes…" />
@@ -1305,7 +1332,8 @@ onMounted(() => {
                 <div class="mem-card-top">
                   <span class="cat-pill">{{ memoryKindLabel(m.category) }}</span>
                   <strong>{{ m.title }}</strong>
-                  <button
+                  <span v-if="m.workspace_key==='global' && workspaceRoot" class="pill">All folders</span>
+                  <button v-else
                     type="button"
                     class="icon-del"
                     title="Delete this note"
@@ -1318,14 +1346,34 @@ onMounted(() => {
                 <p>{{ m.content }}</p>
               </div>
               <div v-if="filteredMemories.length === 0" class="empty-note">
-                {{ memFilter.trim() ? 'No notes match that filter.' : 'Nothing saved yet. Scout adds notes on its own as it learns your server.' }}
+                {{ memFilter.trim() ? 'No notes match that filter.' : 'Nothing saved yet. You can add a note here or approve one from Scout.' }}
               </div>
             </div>
           </section>
 
-          <section v-if="sessions.length" class="card">
-            <h3>Past chats ({{ sessions.length }})</h3>
-            <div class="session-list">
+          <section v-if="isTauriRuntime()" class="card" aria-label="Local chat history">
+            <h3>Past chats</h3>
+            <label>History for
+              <select v-model="historyScope" class="input" :disabled="historyBusy">
+                <option value="">{{ workspaceRoot ? 'Whole folder · '+folderName : 'No folder' }}</option>
+                <option v-for="r in resources?.filter(r=>r.path!==workspaceRoot)" :key="r.path" :value="r.path">{{ r.name }} · {{ r.path }}</option>
+              </select>
+            </label>
+            <label class="row-actions">
+              <input type="checkbox" :checked="historyEnabled===true" :disabled="historyBusy||historyEnabled===null" @change="historyAction('toggle')" />
+              Save and recall model chats on this device
+            </label>
+            <p class="sub">Build replies stay in Scout’s local database. Turning this off also hides older chats from this folder’s .scout/sessions files. It leaves open chats and saved notes alone.</p>
+            <div class="row-actions">
+              <button v-if="!confirmingClear" type="button" class="btn-ghost" :disabled="historyBusy" @click="confirmingClear=true">Clear local history</button>
+              <template v-else>
+                <span>Remove saved turns for {{ historyRoot || 'chats without a folder' }} from this device?</span>
+                <button type="button" class="btn-ghost" @click="confirmingClear=false">Keep</button>
+                <button type="button" class="btn-primary" @click="historyAction('clear')">Remove local turns</button>
+              </template>
+            </div>
+            <p v-if="historyNote" role="status" class="sub">{{ historyNote }}</p>
+            <div v-if="sessions.length" class="session-list">
               <div v-for="s in sessions" :key="s.id" class="session-row">
                 <span class="session-date">{{ sessionDate(s.updated_at) || 'Earlier chat' }}</span>
                 <span class="muted flex1">{{ s.preview }}</span>
@@ -2171,16 +2219,6 @@ onMounted(() => {
 .setup-step.done .step-mark { background: var(--ok); border-color: var(--ok); }
 .setup-step.done strong { color: var(--muted); }
 
-.installed-model {
-  padding: 12px;
-  border-radius: 9px;
-  background: var(--subtle);
-  border: 1px solid var(--line2);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 13px;
-}
 .state-word {
   margin-left: 6px;
   font-size: 11.5px;

@@ -10,7 +10,7 @@
 
 use super::*;
 
-const ENDPOINT: &str = "https://api.openai.com/v1/responses";
+pub(super) const ENDPOINT: &str = "https://api.openai.com/v1/responses";
 
 /// What one response asked for.
 #[derive(Debug, Default, PartialEq)]
@@ -111,14 +111,14 @@ pub(super) fn mask_old_outputs(input: &mut [Value], keep_recent: usize) {
     }
 }
 
-fn post(api_key: &str, payload: &Value) -> std::result::Result<Value, ProviderHttpError> {
-    let resp = ureq::post(ENDPOINT)
+fn post(endpoint: &str, api_key: &str, payload: &Value) -> std::result::Result<Value, ProviderHttpError> {
+    let resp = ureq::post(endpoint)
         // Reasoning models can take minutes on a hard step.
         .timeout(Duration::from_secs(300))
         .set("Content-Type", "application/json")
         .set("Authorization", &format!("Bearer {api_key}"))
         .send_json(payload.clone())
-        .map_err(|e| provider_http_error("openai", ENDPOINT, e))?;
+        .map_err(|e| provider_http_error("openai", endpoint, e))?;
     resp.into_json().map_err(|e| ProviderHttpError {
         status: 0,
         message: format!("OpenAI sent a reply Scout could not read: {e}"),
@@ -127,6 +127,7 @@ fn post(api_key: &str, payload: &Value) -> std::result::Result<Value, ProviderHt
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_openai_responses_loop(
+    endpoint: &str,
     req: &AgentTurnRequest,
     system_prompt: &str,
     history: &[AgentMessage],
@@ -144,7 +145,8 @@ pub(super) fn run_openai_responses_loop(
         .ok_or_else(|| anyhow!("API key required for openai. Paste your BYOK key in the Agent settings."))?;
 
     let read_only = is_subagent || req.execution_mode.as_deref() == Some("plan");
-    let tools = tool_definitions(read_only, !is_subagent);
+    let all_tools = tool_definitions(read_only, !is_subagent);
+    let mut tools = routing::schema(req, &all_tools);
     let deep_think = req.thinking_mode.as_deref() == Some("deep");
     let provider_label = format!("openai ({})", req.model);
 
@@ -152,7 +154,9 @@ pub(super) fn run_openai_responses_loop(
         .iter()
         .map(|msg| json!({ "role": msg.role, "content": msg.content }))
         .collect();
-    input.push(json!({ "role": "user", "content": build_user_context(req) }));
+    let user_context = build_user_context(req, &native_hints(req, services));
+    let mut review = start_review(history, &user_context);
+    input.push(json!({ "role": "user", "content": user_context }));
 
     let mut traces = Vec::new();
     let mut edited_files = Vec::new();
@@ -161,8 +165,8 @@ pub(super) fn run_openai_responses_loop(
     let mut budget = budget;
     // Earlier turns sit before this turn's request, which is the last item so far.
     let mut history_range = (0usize, input.len() - 1);
-    let fixed_tokens =
-        estimate_value_tokens(&Value::String(system_prompt.to_string())) + estimate_value_tokens(&tools);
+    let prompt_cost = estimate_value_tokens(&Value::String(system_prompt.to_string()));
+    let mut fixed_tokens = prompt_cost + estimate_value_tokens(&tools);
     let limit = request_limit(&req.provider, 0);
     let mut overflow_retried = false;
     // Deep thinking asks for more reasoning. Not every model accepts the setting, so it is
@@ -187,8 +191,8 @@ pub(super) fn run_openai_responses_loop(
 
     let send = |payload: &Value| -> std::result::Result<Value, ProviderHttpError> {
         call_with_retries(&services.cancel, "openai", on_event, || {
-            let (key, body) = (api_key.to_string(), payload.clone());
-            run_cancellable(&services.cancel, move || post(&key, &body)).unwrap_or_else(|| Err(stopped_mid_reply()))
+            let (endpoint, key, body) = (endpoint.to_owned(), api_key.to_string(), payload.clone());
+            run_cancellable(&services.cancel, move || post(&endpoint, &key, &body)).unwrap_or_else(|| Err(stopped_mid_reply()))
         })
     };
 
@@ -215,6 +219,7 @@ pub(super) fn run_openai_responses_loop(
             "tools": tools,
             "store": false,
         });
+        routing::remove_unavailable_tools(req, &mut payload);
         if send_effort {
             payload["reasoning"] = json!({ "effort": "high" });
         }
@@ -270,12 +275,24 @@ pub(super) fn run_openai_responses_loop(
             if reply.trim().is_empty() {
                 end_early!("OpenAI sent back an empty reply.".to_string());
             }
+            reply = match review_reply(&mut review, reply, step + 1 < max_steps, &edited_files, req, services, on_event, is_subagent) {
+                Reviewed::Show(text) => text,
+                Reviewed::Correct(ask) => {
+                    // What the model returned goes back unchanged, then what is wrong with it.
+                    if let Some(items) = response.get("output").and_then(|v| v.as_array()) {
+                        input.extend(items.iter().cloned());
+                    }
+                    input.push(json!({ "role": "user", "content": ask }));
+                    continue;
+                }
+            };
             return Ok(AgentTurnResponse {
                 reply,
                 traces,
                 edited_files,
                 checkpoints,
                 budget,
+                model_notes: None,
                 provider_used: provider_label,
             });
         }
@@ -293,6 +310,7 @@ pub(super) fn run_openai_responses_loop(
                 ok: None,
             });
 
+            req.require_tools()?;
             let (tool_out, ok, summary) = run_tool_step(
                 &mut guard,
                 &fn_name,
@@ -306,6 +324,11 @@ pub(super) fn run_openai_responses_loop(
                 &mut checkpoints,
             );
 
+            if ok && fn_name == "discover_tools" {
+                tools = all_tools.clone();
+                fixed_tokens = prompt_cost + estimate_value_tokens(&tools);
+            }
+            note_given(&mut review, &fn_name, &fn_args_raw, &tool_out, &edited_files);
             on_event(AgentStreamEvent {
                 kind: "tool_done".into(),
                 message: summary.clone(),
@@ -314,6 +337,7 @@ pub(super) fn run_openai_responses_loop(
             });
 
             traces.push(AgentToolTrace {
+                observation: super::record_observation(&fn_name, &fn_args_raw, &tool_out),
                 tool: fn_name,
                 args: fn_args_raw.chars().take(140).collect(),
                 summary,
@@ -328,12 +352,43 @@ pub(super) fn run_openai_responses_loop(
         }
     }
 
+    // Out of steps. A list of steps with no answer under it helps nobody: have the model say
+    // where things stand, with the tools still listed but not to be called.
+    let mut written = None;
+    if !services.cancel.load(Ordering::Relaxed) {
+        note_wrap_up(on_event);
+        input.push(json!({ "role": "user", "content": WRAP_UP_REQUEST }));
+        mask_old_outputs(&mut input, 4);
+        let fit = fit_request(&mut input, &mut history_range, fixed_tokens, limit, false);
+        note_fit(&fit, &mut budget, &req.provider, on_event, is_subagent);
+        let mut payload = json!({
+            "model": req.model,
+            "instructions": system_prompt,
+            "input": input,
+            "tools": tools,
+            "tool_choice": "none",
+            "store": false,
+        });
+        routing::remove_unavailable_tools(req, &mut payload);
+        if send_effort {
+            payload["reasoning"] = json!({ "effort": "high" });
+        }
+        if let Ok(response) = send(&payload) {
+            written = Some(parse_output(&response).text).filter(|t| !t.trim().is_empty()).map(|text| {
+                match review_reply(&mut review, text, false, &edited_files, req, services, on_event, is_subagent) {
+                    Reviewed::Show(text) | Reviewed::Correct(text) => text,
+                }
+            });
+        }
+    }
+
     Ok(AgentTurnResponse {
-        reply: step_limit_reply(max_steps, edited_files.len()),
+        reply: out_of_steps_reply(written, max_steps, edited_files.len()),
         traces,
         edited_files,
         checkpoints,
         budget,
+        model_notes: None,
         provider_used: provider_label,
     })
 }

@@ -1,3 +1,8 @@
+import { drivers, sqlCall, type DbDriver } from '@/core/studio/drivers'
+import {installSql} from '@/core/studio/database'
+import type { Framework } from './frameworks';
+import { planGraph, triggerBindings, type Chain } from './graph';
+import { approvalEvent, accountStart, checkEligibility, accountFinish } from './flowAccounts'
 import { reactive, ref } from 'vue';
 import { blipSpriteName, escapeLuaString } from '@/components/map/mapStudioModel';
 
@@ -25,15 +30,18 @@ const featherJobKey = (v: unknown): string => {
 /** A control hash such as 0x760A9C6F. */
 const hexHash = (v: unknown, fallback: string): string => (/^0x[0-9A-Fa-f]{1,16}$/.test(String(v ?? '').trim()) ? String(v).trim() : fallback);
 
-export type RedmFrameworkTarget = 'feather' | 'vorp' | 'bcc' | 'rsg';
-export type RedmDbDriver = 'oxmysql' | 'feathersql';
+export type RedmFrameworkTarget = Framework;
+export type RedmDbDriver = DbDriver;
 
 export type FlowNodeCategory = 'trigger' | 'framework' | 'database' | 'action';
 export type FlowNodeKind =
   | 'trigger_nui'
   | 'trigger_prompt'
   | 'trigger_command'
+  | 'trigger_local'
   | 'trigger_netevent'
+  | 'if_rows'
+  | 'repeat_action'
   | 'fw_session'
   | 'fw_money'
   | 'fw_item'
@@ -41,6 +49,7 @@ export type FlowNodeKind =
   | 'db_insert'
   | 'db_update'
   | 'act_nui'
+  | 'act_event'
   | 'act_notify'
   | 'act_blip';
 
@@ -57,6 +66,7 @@ export interface FlowNode {
 }
 
 export interface FlowEdge {
+  branch?:'rows'|'empty';
   id: string;
   from: string;
   to: string;
@@ -70,6 +80,8 @@ export interface SqlColumn {
   autoInc?: boolean;
   notNull?: boolean;
   defaultVal?: string;
+  index?: 'normal'|'unique'|'';
+  references?: {table:string;column:string};
 }
 
 export interface SqlTableDef {
@@ -122,7 +134,7 @@ export const FLOW_NODE_CATALOG: NodeCatalogEntry[] = [
     title: 'Hold Prompt',
     subtitle: 'When a player holds a key at a place',
     keywords: 'prompt key hold interact coords location uiprompt',
-    defaultConfig: { label: 'Open Outfitter', controlHash: '0x760A9C6F', coords: '-365.4, 791.2, 116.1', distance: '2.5', serverEvent: 'scout:flow:interact' },
+    defaultConfig: { label: 'Open Outfitter', holdMs:'1000', controlHash: '0x760A9C6F', coords: '-365.4, 791.2, 116.1', distance: '2.5', serverEvent: 'scout:flow:interact' },
   },
   {
     kind: 'trigger_command',
@@ -134,6 +146,11 @@ export const FLOW_NODE_CATALOG: NodeCatalogEntry[] = [
     defaultConfig: { command: 'outfitter', serverEvent: 'scout:flow:command' },
   },
   {
+    kind:'trigger_local',category:'trigger',side:'client',title:'Location or local event',
+    subtitle:'When a zone or prompt triggers a client action',keywords:'zone enter exit place local prompt',
+    defaultConfig:{localEvent:'market:enter',serverEvent:'market:visit'}
+  },
+  {
     kind: 'trigger_netevent',
     category: 'trigger',
     side: 'server',
@@ -141,6 +158,14 @@ export const FLOW_NODE_CATALOG: NodeCatalogEntry[] = [
     subtitle: 'When the server receives an event you name',
     keywords: 'netevent RegisterNetEvent TriggerServerEvent server event',
     defaultConfig: { eventName: 'scout:flow:action' },
+  },
+  {
+    kind: 'if_rows', category: 'database', side: 'server', title: 'If rows found',
+    subtitle: 'First wire for results, second wire for empty', keywords: 'branch condition if else database', defaultConfig: {},
+  },
+  {
+    kind: 'repeat_action', category: 'framework', side: 'server', title: 'Repeat action',
+    subtitle: 'Repeat the next client action up to 20 times', keywords: 'loop repeat count', defaultConfig: { count: '2' },
   },
   {
     kind: 'fw_session',
@@ -206,6 +231,10 @@ export const FLOW_NODE_CATALOG: NodeCatalogEntry[] = [
     defaultConfig: { action: 'open', message: 'Purchase complete!' },
   },
   {
+    kind:'act_event',category:'action',side:'client',title:'Send a local event',
+    subtitle:'Ask another client resource to handle the response',keywords:'client notify event plugin',defaultConfig:{event:'market:bell'}
+  },
+  {
     kind: 'act_notify',
     category: 'action',
     side: 'client',
@@ -244,22 +273,22 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
   {
     id: 'shop-purchase',
     label: 'Shop Purchase',
-    desc: 'A button in your interface charges the player, saves a receipt and gives the item.',
+    desc: 'Connect a real catalog, checkout, receipt and failure paths in Studio.',
     build: () => {
       const n1 = { ...createFlowNode('trigger_nui', 36, 130), id: 'f_nui' };
       const n2 = { ...createFlowNode('fw_session', 260, 130), id: 'f_sess' };
       const n3 = { ...createFlowNode('fw_money', 484, 54), id: 'f_money' };
-      const n4 = { ...createFlowNode('db_insert', 484, 210), id: 'f_sql' };
-      const n5 = { ...createFlowNode('fw_item', 708, 54), id: 'f_item' };
-      const n6 = { ...createFlowNode('act_notify', 708, 210), id: 'f_noti' };
+      const n4 = { ...createFlowNode('db_insert', 708, 54), id: 'f_sql' };
+      const n5 = { ...createFlowNode('fw_item', 932, 54), id: 'f_item' };
+      const n6 = { ...createFlowNode('act_notify', 1156, 54), id: 'f_noti' };
       return {
         nodes: [n1, n2, n3, n4, n5, n6],
         edges: [
           { id: 'e1', from: n1.id, to: n2.id },
           { id: 'e2', from: n2.id, to: n3.id },
-          { id: 'e3', from: n2.id, to: n4.id },
-          { id: 'e4', from: n3.id, to: n5.id },
-          { id: 'e5', from: n4.id, to: n6.id },
+          { id: 'e3', from: n3.id, to: n4.id },
+          { id: 'e4', from: n4.id, to: n5.id },
+          { id: 'e5', from: n5.id, to: n6.id },
         ],
       };
     },
@@ -340,6 +369,17 @@ export const DEFAULT_SQL_TABLES: SqlTableDef[] = [
     ],
   },
   {
+    id: 'tbl_stashes',
+    name: 'scout_stashes',
+    description: 'Personal stash contents by character',
+    columns: [
+      { id: 's1', name: 'id', type: 'INT', primary: true, autoInc: true, notNull: true },
+      { id: 's2', name: 'char_id', type: 'VARCHAR(64)', notNull: true },
+      { id: 's3', name: 'item_name', type: 'VARCHAR(64)', notNull: true },
+      { id: 's4', name: 'quantity', type: 'INT', notNull: true, defaultVal: '1' },
+    ],
+  },
+  {
     id: 'tbl_bounties',
     name: 'scout_bounties',
     description: 'Bounties that players have taken or finished',
@@ -353,40 +393,34 @@ export const DEFAULT_SQL_TABLES: SqlTableDef[] = [
   },
 ];
 
+/** Populate an empty project without replacing an existing or imported table. */
+export function missingTemplateTables(nodes: FlowNode[], existing: SqlTableDef[]): SqlTableDef[] {
+  const used = new Set(nodes.filter(n => n.kind.startsWith('db_')).map(n => n.config.table));
+  return DEFAULT_SQL_TABLES
+    .filter(t => used.has(t.name) && !existing.some(e => e.name.toLowerCase() === t.name))
+    .map(t => ({
+      ...t,
+      id: existing.some(e => e.id === t.id) ? nextNodeId('tbl') : t.id,
+      columns: t.columns.map(c => ({ ...c })),
+    }));
+}
+
 // ---------- SQL and Lua generators ----------
 // Text inside these functions ends up in the user's files. Comments are kept plain; the code itself must not change.
 
 export function compileSqlSchema(tables: SqlTableDef[]): string {
-  if (tables.length === 0) return '-- No tables yet. Add one in the Database part and its SQL shows up here.\n';
-  return (
-    `-- Created by Scout IDE from the Database part. Works with oxmysql and FeatherSQL.\n\n` +
-    tables
-      .map((tbl) => {
-        const cols = tbl.columns.map((c) => {
-          const parts = [`    \`${c.name}\` ${c.type}`];
-          if (c.notNull) parts.push('NOT NULL');
-          if (c.autoInc) parts.push('AUTO_INCREMENT');
-          if (c.defaultVal) parts.push(`DEFAULT ${c.defaultVal}`);
-          return parts.join(' ');
-        });
-        const pks = tbl.columns.filter((c) => c.primary).map((c) => `\`${c.name}\``);
-        if (pks.length) cols.push(`    PRIMARY KEY (${pks.join(', ')})`);
-        return `CREATE TABLE IF NOT EXISTS \`${tbl.name}\` (\n${cols.join(',\n')}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n`;
-      })
-      .join('\n')
-  );
+  return installSql(tables)
 }
 
 export function compileServerDbLua(tables: SqlTableDef[], driver: RedmDbDriver): string {
-  const header =
-    driver === 'feathersql'
-      ? `-- Created by Scout IDE from the Database part (FeatherSQL)\nlocal FeatherSQL = exports['feather-sql']\n\nlocal DB = {}\n`
-      : `-- Created by Scout IDE from the Database part (oxmysql)\n-- Make sure '@oxmysql/lib/MySQL.lua' is listed in server_scripts in fxmanifest.lua\n\nlocal DB = {}\n`;
-
-  const queryCall = (method: 'query' | 'insert' | 'update' | 'single', sql: string, params: string) =>
-    driver === 'feathersql'
-      ? `FeatherSQL:${method}([[${sql}]], ${params})`
-      : `MySQL.${method === 'query' ? 'prepare' : method}.await([[${sql}]], ${params})`;
+  const library=drivers[driver]
+  const header = [
+    '-- Created by Scout IDE from the Database part ('+library.label+')',
+    ...(library.include ? ["-- Make sure '"+library.include+"' is listed first in server_scripts in fxmanifest.lua"] : []),
+    ...(driver==='feathersql'?["local FeatherSQL = exports['feather-sql']"]:driver==='feather-mysql'?['local FeatherDB = DB']:[]),
+    '', 'local DB = {}', ''
+  ].join('\n')
+  const queryCall = (method: 'query' | 'insert',sql:string,values:string)=>sqlCall(driver,method,sql,values)
 
   const blocks = tables.map((tbl) => {
     const pascal = tbl.name
@@ -401,23 +435,67 @@ export function compileServerDbLua(tables: SqlTableDef[], driver: RedmDbDriver):
 
     return `--- Fetch rows from ${tbl.name} by ${filterCol}
 function DB.Get${pascal}(${filterCol})
-    return ${queryCall('query', `SELECT * FROM \`${tbl.name}\` WHERE \`${filterCol}\` = ?`, `{ ${filterCol} }`)}
+    return ${queryCall('query', `SELECT * FROM \`${tbl.name}\` WHERE \`${filterCol}\` = ?`, filterCol)}
 end
 
 --- Insert a new row into ${tbl.name}. Values are passed as parameters, never pasted into the SQL.
 function DB.Insert${pascal}(${paramNames})
-    return ${queryCall('insert', `INSERT INTO \`${tbl.name}\` (${colNames}) VALUES (${placeholders})`, `{ ${paramNames} }`)}
+    return ${queryCall('insert', `INSERT INTO \`${tbl.name}\` (${colNames}) VALUES (${placeholders})`, paramNames)}
 end`;
   });
 
   return `${header}\n${blocks.join('\n\n')}\n\nreturn DB\n`;
 }
 
+export function compileFlowGraph(nodes: FlowNode[], edges: FlowEdge[], framework: RedmFrameworkTarget, driver: RedmDbDriver, resource: string) {
+  const { issues, chains, warnings } = planGraph(nodes, edges, framework);
+  const fragments = issues.length ? [] : chains.map(chain => compileFlowToLua(chain.nodes, framework, driver, resource, chain));
+  const join = (side: 'clientLua' | 'serverLua') => issues.length
+    ? issues.map(i => '-- ' + i.message.replace(/[\r\n]/g, ' ')).join('\n')
+    : fragments.map(f => 'do\n' + f[side] + '\nend\n').join('\n');
+  // Derive dependencies from the nodes themselves. Text in a label or
+  // comment that resembles a Lua export never becomes a requirement.
+  const dependencies = new Set<string>()
+  const policies:string[]=[]
+  for (const {nodes:steps} of chains) {
+    const policy=approvalEvent(resource,steps)
+    if(policy){
+      policies.push(policy)
+      // Imported server AddEventHandler callbacks are the intended consumer.
+      // An imported network listener on the same event is never an approval.
+      for(const n of nodes){
+        if(!('source' in n)||!triggerBindings(n).some(b=>b.side==='server'&&b.name===policy))continue
+        const raw=(n as import('./luaFlowImport').SourcedFlowNode).source?.anchors?.eventName?.raw
+        if(!raw?.startsWith('AddEventHandler'))
+          issues.push({id:n.id,message:'Use only a local server handler for '+policy+'. Remove its network registration.'})
+      }
+    }
+    if(steps.some(n=>n.kind==='trigger_prompt'))dependencies.add('bcc-utils')
+    if(steps.some(n=>n.kind.startsWith('db_')))dependencies.add(drivers[driver].resource)
+    const items=steps.some(n=>n.kind==='fw_item')
+    if(framework==='vorp'){
+      dependencies.add('vorp_core')
+      if(items)dependencies.add('vorp_inventory')
+    }else if(framework==='rsg'){
+      dependencies.add('rsg-core')
+      if(items)dependencies.add('rsg-inventory')
+    }else if(framework==='feather'){
+      dependencies.add('feather-core')
+      if(items)dependencies.add('feather-inventory')
+      if(steps.some(n=>n.kind==='fw_money'))dependencies.add('feather-economy')
+      if(steps.some(n=>n.kind==='fw_session'&&n.config.requireJob))dependencies.add('feather-jobs')
+    }
+  }
+  return { issues, warnings, policies, dependencies:[...dependencies].sort(), clientLua: join('clientLua'), serverLua: join('serverLua') };
+}
+
+/** Low-level emitter for one ordered chain. Studio always goes through compileFlowGraph. */
 export function compileFlowToLua(
   nodes: FlowNode[],
   framework: RedmFrameworkTarget,
   driver: RedmDbDriver,
-  resourceName: string
+  resourceName: string,
+  chain?: Chain
 ): { clientLua: string; serverLua: string } {
   const safeRes = resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_flow';
   const trigger = nodes.find((n) => n.category === 'trigger');
@@ -436,7 +514,7 @@ export function compileFlowToLua(
     clientLines.push(
       `RegisterNUICallback('${cb}', function(data, cb)`,
       `    TriggerServerEvent('${serverEvent}', data)`,
-      `    cb({ ok = true })`,
+      `    cb({ status = 'sent' })`,
       `end)`,
       ``
     );
@@ -448,26 +526,37 @@ export function compileFlowToLua(
     clientLines.push(
       `local PROMPT_COORDS = vector3(${coords})`,
       `local BccUtils = exports['bcc-utils'].initiate()`,
-      `local promptGroup = BccUtils.Prompt:SetupPromptGroup()`,
-      `local actionPrompt = promptGroup:RegisterPrompt('${lbl}', ${hash}, 1, 1, true, 'hold', { timedeventhash = 'MEDIUM_TIMED_EVENT' })`,
-      ``,
+      `local promptGroup = (BccUtils.Prompts or BccUtils.Prompt):SetupPromptGroup()`,
+      `local actionPrompt = promptGroup:RegisterPrompt('${lbl}', ${hash}, 1, 1, true, 'customhold', { holdtime = ${Math.min(30000,Math.max(100,Math.round(num(trigger.config.holdMs,1000))))} })`,
+      `local stopped, down = false, false`,
       `CreateThread(function()`,
-      `    while true do`,
+      `    while not stopped do`,
       `        local sleep = 1000`,
       `        local dist = #(GetEntityCoords(PlayerPedId()) - PROMPT_COORDS)`,
+      `        local completed = false`,
       `        if dist < ${dist} then`,
       `            sleep = 0`,
       `            promptGroup:ShowGroup('${lbl}')`,
-      `            if actionPrompt:HasCompleted() then`,
-      `                TriggerServerEvent('${serverEvent}', {})`,
-      `                Wait(500)`,
-      `            end`,
+      `            completed = UiPromptHasHoldModeCompleted(actionPrompt.Prompt)`,
+      `            if completed and not down then TriggerServerEvent('${serverEvent}', {}) end`,
       `        end`,
+      `        down = completed`,
       `        Wait(sleep)`,
       `    end`,
       `end)`,
+      `AddEventHandler('onResourceStop', function(res)`,
+      `    if res~=GetCurrentResourceName() or stopped then return end`,
+      `    stopped=true`,
+      `    actionPrompt:DeletePrompt()`,
+      `end)`,
       ``
     );
+  } else if(trigger?.kind==='trigger_local'){
+    clientLines.push(
+      `AddEventHandler('${eventName(trigger.config.localEvent,'market:enter')}',function(place)`,
+      `    TriggerServerEvent('${serverEvent}',{place=type(place)=='string' and place or nil})`,
+      'end)',''
+    )
   } else if (trigger?.kind === 'trigger_command') {
     const cmd = ident(trigger.config.command, 'outfitter');
     clientLines.push(
@@ -482,12 +571,29 @@ export function compileFlowToLua(
   const clientActions = nodes.filter((n) => n.category === 'action');
   clientLines.push(`RegisterNetEvent('${serverEvent}:response', function(payload)`);
   clientLines.push(`    payload = payload or {}`);
+  const usesStorage=nodes.some(n=>n.kind.startsWith('db_'))
+  const policy=approvalEvent(safeRes,nodes)
+  if(usesStorage||policy)clientLines.push(
+    "    if payload.ok==false then",
+    `        print('[${safeRes}] '..(payload.message or 'Request failed'))`,
+    `        TriggerEvent('${safeRes}:scout:failed',payload.step,payload.code)`,
+    ...(trigger?.kind==='trigger_nui'?["        SendNUIMessage({action='notice',message=payload.message})"]:[]),
+    "        return",
+    "    end"
+  );
   for (const act of clientActions) {
+    if (chain) {
+      const parent = nodes.find(p => p.id === chain.edges.find(e => e.to === act.id)?.from);
+      const times = parent?.kind === 'repeat_action' ? Number(parent.config.count) : 1;
+      clientLines.push(`    -- Scout step ${act.id}`, `    if payload.steps and payload.steps['${act.id}'] then`, `    for _ = 1, ${times} do`);
+    }
     if (act.kind === 'act_nui') {
       clientLines.push(
         `    SetNuiFocus(true, true)`,
         `    SendNUIMessage({ action = '${lstr(act.config.action, 'open')}', message = payload.message or '${lstr(act.config.message, 'Done')}', rows = payload.rows })`
       );
+    }else if(act.kind==='act_event'){
+      clientLines.push(`    TriggerEvent('${eventName(act.config.event,'market:bell')}', payload)`)
     } else if (act.kind === 'act_notify') {
       const msg = lstr(act.config.message, 'Done');
       if (framework === 'vorp') {
@@ -507,6 +613,7 @@ export function compileFlowToLua(
         `    activeBlips[#activeBlips + 1] = blip`
       );
     }
+    if (chain) clientLines.push(`    TriggerEvent('${safeRes}:scout:step:${act.id}','${act.id}')`,'    end', '    end');
   }
   clientLines.push(`end)`, ``);
   clientLines.push(
@@ -521,11 +628,13 @@ export function compileFlowToLua(
   // --- Server Lua ---
   const serverLines: string[] = [
     `-- Server logic for ${safeRes}. Created by Scout IDE from the Logic part.`,
-    `-- Framework: ${framework.toUpperCase()} | Database library: ${driver === 'feathersql' ? 'FeatherSQL' : 'oxmysql'}`,
+    `-- Framework: ${framework.toUpperCase()} | Database library: ${drivers[driver].label}`,
   ];
 
-  if (driver === 'feathersql') {
+  if (usesStorage && driver === 'feathersql') {
     serverLines.push(`local FeatherSQL = exports['feather-sql']`);
+  } else if (usesStorage && driver==='feather-mysql') {
+    serverLines.push('local FeatherDB = DB');
   }
   if (framework === 'vorp') {
     serverLines.push(`local VORPcore = exports.vorp_core:GetCore()`);
@@ -585,7 +694,7 @@ export function compileFlowToLua(
         `    return nil`,
         `end`,
         ``,
-        `-- Every money change needs its own key, so a retried request is never paid twice.`,
+        `-- A key identifies this transfer attempt. A retry must obtain fresh server approval.`,
         `local function featherKey(characterId, why)`,
         `    return ('%s.%s.%s.%d.%d'):format('${reasonBase}', why, characterId, GetGameTimer(), math.random(1, 999999999))`,
         `end`
@@ -593,8 +702,8 @@ export function compileFlowToLua(
     }
   }
 
-  serverLines.push(``, `RegisterNetEvent('${serverEvent}', function(data)`);
-  serverLines.push(`    local src = source`);
+  if(policy)serverLines.push('',...accountStart(policy,safeRes,serverEvent))
+  else serverLines.push('',`RegisterNetEvent('${serverEvent}', function(data)`,'    local src = source')
   serverLines.push(`    data = type(data) == 'table' and data or {}`);
 
   // Session / Character extraction
@@ -609,6 +718,7 @@ export function compileFlowToLua(
       `    local user = VORPcore.getUser(src)`,
       `    if not user then return end`,
       `    local character = user.getUsedCharacter`,
+      `    if not character or not character.charIdentifier then return end`,
       `    local charId = tostring(character.charIdentifier)`
     );
   } else if (framework === 'rsg') {
@@ -634,41 +744,67 @@ export function compileFlowToLua(
         `    if not (succeeded(job) and job.value.matched == true) then return end`
       );
     } else {
-      serverLines.push(
-        `    -- TODO: only let players with the job '${requiredJob}' continue.`,
-        `    -- Scout does not write the job check for this framework yet. Add your framework's call here.`
-      );
+      throw Error('This framework does not support the requested operation.');
     }
   }
 
+  if(policy)serverLines.push(...checkEligibility)
   serverLines.push(`    local response = { ok = true }`);
 
-  const sqlFn = (method: 'query' | 'insert' | 'update', sql: string, params: string) =>
-    driver === 'feathersql'
-      ? `FeatherSQL:${method}([[${sql}]], ${params})`
-      : `MySQL.${method === 'query' ? 'prepare' : method}.await([[${sql}]], ${params})`;
+  if(usesStorage)serverLines.push(
+    "    local function databaseStep(step,expected,work)",
+    "        local ok,value=pcall(work)",
+    "        if ok and type(value)==expected then return true end",
+    `        print('[${safeRes}] Database step '..step..' did not finish. Check the driver and table setup.')`,
+    `        TriggerEvent('${safeRes}:scout:failed',step,'database')`,
+    `        TriggerClientEvent('${serverEvent}:response',src,{ok=false,code='database',step=step,message='The database step failed. Check the server before retrying.'})`,
+    "        return false",
+    "    end"
+  )
 
+  const sqlFn = (method: 'query' | 'insert' | 'update', sql: string, params: string) =>
+    sqlCall(driver,method,sql,params)
+
+  if (chain) serverLines.push('    response.steps = {}', '    local branches = {}', '    local results = {}');
   for (const n of nodes) {
+    if (chain) {
+      const inputs = chain.edges.filter(e => e.to === n.id);
+      const clauses = inputs.map(e => {
+        const source = nodes.find(p => p.id === e.from)!;
+        const ran = `response.steps['${e.from}']`;
+        if (source.kind !== 'if_rows') return ran;
+        const yes = e.branch?e.branch==='rows':chain.edges.find(w => w.from === e.from) === e;
+        return `(${ran} and branches['${e.from}'] == ${yes})`;
+      });
+      serverLines.push(`    -- Scout step ${n.id}`, `    if ${clauses.join(' or ') || 'true'} then`, `    response.steps['${n.id}'] = true`);
+      if (n.kind === 'if_rows') serverLines.push(`    local rows = results['${inputs[0].from}']`, `    branches['${n.id}'] = type(rows) == 'table' and next(rows) ~= nil`);
+    }
+    if(policy&&n.category!=='action')serverLines.push(`    step = '${lstr(n.id)}'`)
+    const storage=n.kind.startsWith('db_')
+    if(storage)serverLines.push(`    if not databaseStep('${n.id}', '${n.kind==='db_select'?'table':'number'}', function()`)
     if (n.kind === 'fw_money') {
       const amt = Math.abs(num(n.config.amount, 25)) || 25;
       const mode = n.config.mode || 'remove';
       const gold = n.config.currency === 'gold';
       const curIdx = gold ? 1 : 0;
       if (framework === 'vorp') {
-        if (mode === 'remove') {
-          serverLines.push(
-            `    if character.${gold ? 'gold' : 'money'} < ${amt} then return end`,
-            `    character.removeCurrency(${curIdx}, ${amt})`
-          );
-        } else {
-          serverLines.push(`    character.addCurrency(${curIdx}, ${amt})`);
-        }
+        const field=gold?'gold':'money'
+        const remove=mode==='remove'
+        serverLines.push(
+          '    do',
+          `    local before=tonumber(character.${field})`,
+          ...(remove?[`    if before and before < ${amt} then return reject('funds','You do not have enough money.') end`]:[]),
+          `    if not before or character.${remove?'remove':'add'}Currency(${curIdx}, ${amt})==false then return end`,
+          '    character=VORPcore.getUser(src).getUsedCharacter',
+          `    if tostring(character.charIdentifier)~=charId or math.abs(tonumber(character.${field})-(before ${remove?'-':'+'} ${amt}))>0.00001 then return end`,
+          '    end'
+        )
       } else if (framework === 'rsg') {
         const type = gold ? 'gold' : 'cash';
         serverLines.push(
           mode === 'remove'
             ? `    if not player.Functions.RemoveMoney('${type}', ${amt}, '${safeRes}') then return end`
-            : `    player.Functions.AddMoney('${type}', ${amt}, '${safeRes}')`
+            : `    if not player.Functions.AddMoney('${type}', ${amt}, '${safeRes}') then return end`
         );
       } else if (framework === 'feather') {
         // feather-economy counts in cents: 25 dollars is 2500.
@@ -698,24 +834,29 @@ export function compileFlowToLua(
           );
         }
       } else {
-        serverLines.push(
-          `    -- TODO: ${mode === 'remove' ? 'take' : 'give'} ${amt} ${n.config.currency === 'gold' ? 'gold' : 'cash'} ${mode === 'remove' ? 'from' : 'to'} the character (charId).`,
-          `    -- Scout does not write money changes for this framework yet. Add your framework's call here.`
-        );
+        throw Error('This framework does not support the requested operation.');
       }
     } else if (n.kind === 'fw_item') {
       const item = lstr(n.config.item, 'saddlebag');
       const count = Math.max(1, Math.floor(num(n.config.count, 1)));
       const mode = n.config.mode || 'add';
       if (framework === 'vorp') {
+        const remove=mode==='remove'
         serverLines.push(
-          `    exports.vorp_inventory:${mode === 'remove' ? 'subItem' : 'addItem'}(src, '${item}', ${count})`
-        );
+          '    do',
+          `    local before=exports.vorp_inventory:getItemCount(src,false,'${item}')`,
+          "    if type(before)~='number' then return end",
+          remove?`    if before < ${count} then return reject('items','You do not have enough items.') end`:
+            `    if exports.vorp_inventory:canCarryItem(src,'${item}',${count})~=true then return reject('capacity','There is no space for this item.') end`,
+          `    if exports.vorp_inventory:${remove?'subItem':'addItem'}(src, '${item}', ${count})==false then return end`,
+          `    if exports.vorp_inventory:getItemCount(src,false,'${item}')~=before ${remove?'-':'+'} ${count} then return end`,
+          '    end'
+        )
       } else if (framework === 'rsg') {
         serverLines.push(
           mode === 'remove'
             ? `    if not exports['rsg-inventory']:RemoveItem(src, '${item}', ${count}, nil, '${safeRes}') then return end`
-            : `    exports['rsg-inventory']:AddItem(src, '${item}', ${count}, nil, nil, '${safeRes}')`
+            : `    if not exports['rsg-inventory']:AddItem(src, '${item}', ${count}, nil, nil, '${safeRes}') then return end`
         );
       } else if (framework === 'feather') {
         serverLines.push(
@@ -724,17 +865,14 @@ export function compileFlowToLua(
             : `    if not succeeded(FeatherInventory.Items.GrantItem('${item}', ${count}, src)) then return end`
         );
       } else {
-        serverLines.push(
-          `    -- TODO: ${mode === 'remove' ? 'take' : 'give'} ${count} x '${item}' ${mode === 'remove' ? 'from' : 'to'} the player.`,
-          `    -- Scout does not write inventory changes for this framework yet. Add your inventory's call here.`
-        );
+        throw Error('This framework does not support the requested operation.');
       }
     } else if (n.kind === 'db_select') {
       const tbl = ident(n.config.table, 'scout_outfitter_orders');
       const whereCol = ident(n.config.whereCol, 'char_id');
       const lim = Math.max(1, Math.floor(num(n.config.limit, 20)));
       serverLines.push(
-        `    response.rows = ${sqlFn('query', `SELECT * FROM \`${tbl}\` WHERE \`${whereCol}\` = ? LIMIT ${lim}`, '{ charId }')}`
+        `    response.rows = ${sqlFn('query', `SELECT * FROM \`${tbl}\` WHERE \`${whereCol}\` = ? LIMIT ${lim}`, 'charId')}`
       );
     } else if (n.kind === 'db_insert') {
       const tbl = ident(n.config.table, 'scout_outfitter_orders');
@@ -743,9 +881,20 @@ export function compileFlowToLua(
         .map((c) => ident(c, ''))
         .filter(Boolean);
       const qMarks = cols.map(() => '?').join(', ');
-      const vals = cols.map((c) => (c.includes('char') ? 'charId' : `data.${c} or '${c}'`)).join(', ');
+      // Built-in receipts use the server's configured price and item.
+      const charge = nodes.find(step => step.kind === 'fw_money' && step.config.mode === 'remove');
+      const reward = nodes.find(step => step.kind === 'fw_item' && step.config.mode === 'add');
+      const vals = cols.map(c => {
+        if (c.includes('char')) return 'charId';
+        if (tbl === 'scout_outfitter_orders') {
+          if (c === 'price') return String(Math.abs(num(charge?.config.amount ?? '0', 0)));
+          if (c === 'item_name') return `'${lstr(reward?.config.item ?? '', 'saddlebag')}'`;
+        }
+        if (tbl === 'scout_bounties' && c === 'status') return "'active'";
+        return `data.${c} or '${c}'`;
+      }).join(', ');
       serverLines.push(
-        `    response.insertId = ${sqlFn('insert', `INSERT INTO \`${tbl}\` (${cols.map((c) => `\`${c}\``).join(', ')}) VALUES (${qMarks})`, `{ ${vals} }`)}`
+        `    response.insertId = ${sqlFn('insert', `INSERT INTO \`${tbl}\` (${cols.map((c) => `\`${c}\``).join(', ')}) VALUES (${qMarks})`, vals)}`
       );
     } else if (n.kind === 'db_update') {
       const tbl = ident(n.config.table, 'scout_outfitter_orders');
@@ -753,12 +902,19 @@ export function compileFlowToLua(
       const setVal = lstr(n.config.setVal, 'completed');
       const whereCol = ident(n.config.whereCol, 'char_id');
       serverLines.push(
-        `    ${sqlFn('update', `UPDATE \`${tbl}\` SET \`${setCol}\` = ? WHERE \`${whereCol}\` = ?`, `{ '${setVal}', charId }`)}`
+        `        response.affectedRows = ${sqlFn('update', `UPDATE \`${tbl}\` SET \`${setCol}\` = ? WHERE \`${whereCol}\` = ?`, `'${setVal}', charId`)}`
       );
     }
+    if(storage)serverLines.push(
+      '        return response.'+(n.kind==='db_select'?'rows':n.kind==='db_insert'?'insertId':'affectedRows'),
+      '    end) then return false end'
+    )
+    if (chain && n.kind==='db_select') serverLines.push(`    results['${n.id}'] = response.rows`);
+    if (chain) serverLines.push(`    TriggerEvent('${safeRes}:scout:step:${n.id}','${n.id}')`,'    end');
   }
 
   serverLines.push(`    TriggerClientEvent('${serverEvent}:response', src, response)`);
+  if(policy)serverLines.push(...accountFinish)
   serverLines.push(`end)`, ``);
 
   return {

@@ -1,5 +1,22 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import {recordTraces,replayRows} from '@/core/studio/liveTrace'
+import {activityRequest,startActivity,scanCoverage,shopRequested,interaction,addActivity} from '@/composables/useResourceProject'
+import type {Framework,Recipe} from '@/core/studio/interaction'
+import { runHeadline } from '@/core/studio/simulation';
+import { useScriptLayout } from '@/composables/useScriptLayout';
+import { useResourceSimulator } from '@/composables/useResourceSimulator';
+import { patchMapFile } from '@/core/studio/mapChanges';
+import type { FileEdit } from '@/composables/useBackend';
+import { saveDesign } from '@/core/workspace/studioSave';
+import { MAX_BREAKPOINTS } from '@/core/editor/breakpoints';
+import { useRecovery } from '@/core/editor/recovery';
+import { usePlugins } from '@/core/workspace/plugins';
+import { useLiveDebugger } from '@/core/workspace/live';
+import { forgetDocument } from '@/core/editor/documents';
+import { useWorkspaceWatch } from '@/core/workspace/watch';
+import { useReview } from '@/core/workspace/useReview';
+import { useWorkspaceIndex } from '@/core/workspace/useIndex';
+import { defineAsyncComponent, computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -26,7 +43,6 @@ import {
   ChevronRight,
   ChevronDown,
   ListTree,
-  Database,
   Plus,
   Play,
   Square,
@@ -56,9 +72,6 @@ import {
   AlignLeft,
   BookOpenText,
   Server,
-  PanelsTopLeft,
-  Keyboard,
-  Boxes,
   Pin,
   PinOff,
   FolderX,
@@ -72,26 +85,30 @@ import CodeMirrorEditor from '@/components/editor/CodeMirrorEditor.vue';
 import RedLookupPalette from '@/components/redlookup/RedLookupPalette.vue';
 import RedLookupInspector from '@/components/redlookup/RedLookupInspector.vue';
 import FileTreeNode from '@/components/layout/FileTreeNode.vue';
-import ImagePreviewTab from '@/components/viewer/ImagePreviewTab.vue';
-import NuiPreviewSandbox from '@/components/nui/NuiPreviewSandbox.vue';
-import { nuiStudioState } from '@/components/nui/nuiDesignerModel';
-import NewResourceWizard from '@/components/wizard/NewResourceWizard.vue';
+const ImagePreviewTab = defineAsyncComponent(() => import('@/components/viewer/ImagePreviewTab.vue'));
+const NuiPreviewSandbox = defineAsyncComponent(() => import('@/components/nui/NuiPreviewSandbox.vue'));
+import { nuiStudioState,nuiDesignWidgets } from '@/components/nui/nuiDesignerModel';
+const NewResourceWizard = defineAsyncComponent(() => import('@/components/wizard/NewResourceWizard.vue'));
 import ContextMenu, { type ContextMenuItem } from '@/components/layout/ContextMenu.vue';
 import CommandPalette, { type IdeCommand, type QuickFileItem } from '@/components/layout/CommandPalette.vue';
 import UpdatePrompt from '@/components/layout/UpdatePrompt.vue';
 import ConfirmDialog from '@/components/layout/ConfirmDialog.vue';
-import { askUser } from '@/composables/useConfirm';
+import { askUser, confirmState } from '@/composables/useConfirm';
 import { attachToScout } from '@/composables/useScoutAttach';
 import { setBeforeAppUpdateInstall } from '@/composables/useAppUpdate';
 import { checkForAppUpdate, startAppUpdateChecks } from '@/composables/useAppUpdate';
-import ScoutAgentPanel from '@/components/agent/ScoutAgentPanel.vue';
-import SettingsTab, { type SettingsSection } from '@/components/settings/SettingsTab.vue';
-import DiffViewer from '@/components/editor/DiffViewer.vue';
-import InlineAiEditBar from '@/components/editor/InlineAiEditBar.vue';
-import VisualManifestEditor from '@/components/editor/VisualManifestEditor.vue';
-import ResourceGraphTab from '@/components/workspace/ResourceGraphTab.vue';
-import ResourceAssemblerTab from '@/components/studio/ResourceAssemblerTab.vue';
-import ResourceStudioShell, { type StudioViewMode } from '@/components/studio/ResourceStudioShell.vue';
+import {usePlayTests} from '@/composables/usePlayTests'
+import ScriptHome from '@/components/workspace/ScriptHome.vue'
+const ScoutAgentPanel = defineAsyncComponent(() => import('@/components/agent/ScoutAgentPanel.vue'));
+const SettingsTab = defineAsyncComponent(() => import('@/components/settings/SettingsTab.vue'));
+import type { SettingsSection } from '@/components/settings/SettingsTab.vue';
+const DiffViewer = defineAsyncComponent(() => import('@/components/editor/DiffViewer.vue'));
+const InlineAiEditBar = defineAsyncComponent(() => import('@/components/editor/InlineAiEditBar.vue'));
+const VisualManifestEditor = defineAsyncComponent(() => import('@/components/editor/VisualManifestEditor.vue'));
+const ResourceGraphTab = defineAsyncComponent(() => import('@/components/workspace/ResourceGraphTab.vue'));
+const ResourceAssemblerTab = defineAsyncComponent(() => import('@/components/studio/ResourceAssemblerTab.vue'));
+const ResourceStudioShell = defineAsyncComponent(() => import('@/components/studio/ResourceStudioShell.vue'));
+import type { StudioViewMode } from '@/components/studio/ResourceStudioShell.vue';
 import {
   buildScoutPartPrompt,
   resourceName,
@@ -99,38 +116,32 @@ import {
   resourceIsExisting,
   bindExistingResource,
   resetStudioParts,
-  plannedResourceWrites,
-  scoutManifestPatch,
-  markResourceSaved,
-  markStudioClean,
+  markStudioClean, detachStudioDraft,
   hasUnsavedChanges as studioHasUnsavedChanges,
-  importStudioDesign,
-  exportStudioDesign,
-  changedOutsideStudio,
+  isGeneratedFile, importStudioDesign,
   STUDIO_DESIGN_PATH,
-  RESOURCE_PARTS,
   type ResourcePartId,
 } from '@/composables/useResourceProject';
 import { type MapFeature } from '@/components/map/mapStudioModel';
 import { flowEdges, flowNodes, flowStudioState, sqlTables } from '@/components/flow/flowModel';
-import { buildFlowFromResource, parseSqlTables, patchLogicSources, type SourcedFlowNode } from '@/components/flow/luaFlowImport';
-import GitReleaseTab, { type GitView } from '@/components/release/GitReleaseTab.vue';
-import Rdr3WorldMapTab from '@/components/map/Rdr3WorldMapTab.vue';
+import { buildFlowFromResource, parseSqlTables, type SourcedFlowNode } from '@/components/flow/luaFlowImport';
+const GitReleaseTab = defineAsyncComponent(() => import('@/components/release/GitReleaseTab.vue'));
+import type { GitView } from '@/components/release/GitReleaseTab.vue';
+const Rdr3WorldMapTab = defineAsyncComponent(() => import('@/components/map/Rdr3WorldMapTab.vue'));
 import {
   countSpatialFeaturesInLua,
   blipSpriteName,
   findUseSites,
-  formatSingleFeatureForCode,
   mapFeatures,
   mapStudioState,
   parseSpatialFeaturesFromLua,
   snapshotMapHistory,
   type UseSite,
 } from '@/components/map/mapStudioModel';
-import RedmFlowBuilderTab from '@/components/flow/RedmFlowBuilderTab.vue';
-import SimProfilerPanel from '@/components/simulator/SimProfilerPanel.vue';
+const RedmFlowBuilderTab = defineAsyncComponent(() => import('@/components/flow/RedmFlowBuilderTab.vue'));
+const SimProfilerPanel = defineAsyncComponent(() => import('@/components/simulator/SimProfilerPanel.vue'));
 import { getShortcutKeys, matchesShortcut } from '@/composables/useKeybindings';
-import frameworkPacks from '../packages/framework-packs/redm-frameworks.json';
+const FrameworkSnippets=defineAsyncComponent(()=>import('@/components/workspace/FrameworkSnippets.vue'));
 import {
   backend,
   isTauriRuntime,
@@ -148,9 +159,7 @@ import {
   type RedLookupStats,
   type ScaffoldResult,
   type SearchHit,
-  type SimResult,
   type SymbolResolution,
-  type WorkspaceAnalysis,
 } from '@/composables/useBackend';
 import { initPreferencesSync, prefs } from '@/composables/usePreferences';
 import { ctxShort, ctxTitle } from '@/composables/useContextBadge';
@@ -187,39 +196,14 @@ interface OpenTab {
   settingsSection?: SettingsSection;
 }
 
-const PLAYGROUND_LUA = `-- Welcome to Scout IDE.
--- Press Ctrl+K to look up natives, peds, objects and controls.
--- Press F5 to run this file in the simulator. No game needed.
+const PLAYGROUND_LUA = `-- Practice file. Nothing here is installed on your server.
+-- Press F5 to load this example in the simulator.
+RegisterCommand('whereami', function()
+    local point = GetEntityCoords(PlayerPedId())
+    print(point.x, point.y, point.z)
+end, false)
 
-local BccUtils = exports['bcc-utils'].initiate()
-local FeatherMenu = exports['feather-menu'].initiate()
-
-local HORSE_MODEL = 'a_c_horse_arabian_white'
-local SALOON_BLIP = 'blip_saloon'
-local INTERACT_KEY = 0x760A9C6F
-local SATCHEL_KEY = 0x4CC0E2FE
-
-CreateThread(function()
-    -- A native called by its hash:
-    local prompt = Citizen.InvokeNative(0x04F97DE45A519419)
-    print('Initialized Scout prompt handle:', prompt, 'for horse', HORSE_MODEL)
-
-    local target = vector3(-365.4, 791.2, 116.1)
-    while true do
-        local sleep = 1000
-        local dist = #(GetEntityCoords(PlayerPedId()) - target)
-        if dist < 3.0 then
-            sleep = 0
-            TriggerServerEvent('scout:valentine:checkIn', HORSE_MODEL)
-        end
-        Wait(sleep)
-    end
-end)
-
-AddEventHandler('onResourceStop', function(res)
-    if res ~= GetCurrentResourceName() then return end
-    print('[Scout] Cleaned up prompts and blips')
-end)
+print('Ready. Type /whereami in a private test session to see your position.')
 `;
 
 initPreferencesSync();
@@ -228,24 +212,22 @@ initPreferencesSync();
 const stats = ref<RedLookupStats | null>(null);
 const detectedServers = ref<DetectedServerPath[]>([]);
 const workspaceRoot = ref<string | null>(null);
-const fileTree = ref<FileNode[]>([]);
-const analysis = ref<WorkspaceAnalysis | null>(null);
-const scanning = ref(false);
+const {fileTree,analysis,indexedQuickFiles,scanning,refreshWorkspace,clearIndex}=useWorkspaceIndex(workspaceRoot);
 
 // Multi-kind Tabs
-const tabs = ref<OpenTab[]>([
-  {
-    id: 'playground/client/welcome.lua',
-    kind: 'code',
-    path: 'playground/client/welcome.lua',
-    name: 'welcome.lua',
-    content: PLAYGROUND_LUA,
-    savedContent: PLAYGROUND_LUA,
-    context: 'client',
-  },
-]);
-const activeTabId = ref<string>('playground/client/welcome.lua');
-const activeDiagnostics = ref<Diagnostic[]>([]);
+function startTab():OpenTab {
+  return {id:'launcher:home',kind:'launcher',path:'launcher:home',name:'Start',content:'',savedContent:'',context:'shared'}
+}
+const tabs = ref<OpenTab[]>([startTab()])
+const activeTabId=ref(tabs.value[0].id)
+function openPracticeExample(){
+  const path='playground/client/welcome.lua'
+  if(!tabs.value.some(t=>t.id===path))tabs.value.push({id:path,path,kind:'code',name:'welcome.lua',content:PLAYGROUND_LUA,savedContent:PLAYGROUND_LUA,context:'client'})
+  activeTabId.value=path
+}
+const builtinDiagnostics = ref<Diagnostic[]>([]);
+const pluginDiagnostics = shallowRef<Diagnostic[]>([]);
+const activeDiagnostics = computed(()=>[...builtinDiagnostics.value,...pluginDiagnostics.value]);
 const activeSymbols = ref<SymbolResolution[]>([]);
 const cursorPos = ref<{ line: number; col: number; selectedLines: number; selectedChars: number; selectedText: string; selectionFrom?: number; selectionTo?: number }>({ line: 1, col: 1, selectedLines: 0, selectedChars: 0, selectedText: '' });
 const wordWrap = ref(true);
@@ -270,7 +252,14 @@ const draggingPane = ref<'left' | 'right' | 'bottom' | null>(null);
 
 // Sidebar / Dock / Bottom Console state
 const leftView = ref<'explorer' | 'search' | 'events' | 'snippets'>('explorer');
-const bottomTab = ref<'diagnostics' | 'simulator' | 'hmr'>('diagnostics');
+const ChangeReview = defineAsyncComponent(()=>import('@/components/workspace/ChangeReview.vue'));
+const ToolsPanel = defineAsyncComponent(()=>import('@/components/workspace/ToolsPanel.vue'));
+const activity=ref<string[]>([]);
+const toolAction=shallowRef<{name:string}|null>(null);
+const breakpoints=ref<Record<string,number[]>>({});
+const emptyBreakpoints:number[]=[];
+const mirrorLayout=ref(false);
+const bottomTab = ref<'diagnostics' | 'simulator' | 'hmr' | 'tools'>('diagnostics');
 const eventFilter = ref('');
 const workspaceSearchQuery = ref('');
 const workspaceReplaceText = ref('');
@@ -282,24 +271,16 @@ const workspaceSearchHits = ref<SearchHit[]>([]);
 const searchingWorkspace = ref(false);
 
 const leftSidebarOpen = ref(true);
-const bottomPanelOpen = ref(true);
+const homePanel=ref(false)
+const codePanel=ref(true)
+const panelScope=computed(()=>tabs.value.find(t=>t.id===activeTabId.value)?.kind==='launcher'?homePanel:codePanel)
+const bottomPanelOpen=computed({get:()=>panelScope.value.value,set:value=>{panelScope.value.value=value}})
 const rightDockOpen = ref(true);
 // Scout is the hero of the right dock; RedLookup takes over only when you actually inspect something.
 const rightTab = ref<'inspector' | 'agent'>('agent');
 
 // The rail carries text labels so nobody has to decode icons; Compact density drops them.
 const railWidth = computed(() => (prefs.density === 'compact' ? 44 : 56));
-
-// Studio parts shown on the New Tab page — same names, hints and icons as inside the Studio itself.
-const STUDIO_PART_ICONS: Partial<Record<ResourcePartId, unknown>> = {
-  map: MapIcon,
-  logic: Workflow,
-  database: Database,
-  interface: PanelsTopLeft,
-  prompts: Keyboard,
-  assets: Boxes,
-};
-const launcherParts = RESOURCE_PARTS.filter((p) => p.id !== 'overview');
 
 function selectLeftRailView(view: 'explorer' | 'search' | 'events' | 'snippets') {
   if (leftSidebarOpen.value && leftView.value === view) {
@@ -328,7 +309,7 @@ function applyStudioFocus(kind: TabKind | undefined) {
       savedPanelsBeforeStudio = {
         left: leftSidebarOpen.value,
         right: rightDockOpen.value,
-        bottom: bottomPanelOpen.value,
+        bottom: codePanel.value,
       };
     }
     leftSidebarOpen.value = false;
@@ -338,7 +319,7 @@ function applyStudioFocus(kind: TabKind | undefined) {
   } else if (savedPanelsBeforeStudio) {
     leftSidebarOpen.value = savedPanelsBeforeStudio.left;
     rightDockOpen.value = savedPanelsBeforeStudio.right;
-    bottomPanelOpen.value = savedPanelsBeforeStudio.bottom;
+    codePanel.value = savedPanelsBeforeStudio.bottom;
     savedPanelsBeforeStudio = null;
   }
 }
@@ -458,7 +439,7 @@ const activeLuaSpatialCount = computed(() => {
   return countSpatialFeaturesInLua(tab.content);
 });
 
-const lastActiveCodeTab = ref<OpenTab | null>(tabs.value[0] ?? null);
+const lastActiveCodeTab = ref<OpenTab | null>(null);
 /** The HTML file that was showing most recently. The Interface preview follows it. */
 const lastActiveHtmlTab = shallowRef<OpenTab | null>(null);
 
@@ -493,76 +474,45 @@ function handleJumpFromMapToCode(payload: { filePath: string; line: number }) {
 }
 
 const studioDiskRevision = ref(0);
-
-async function patchFeatureOnDisk(
-  payload: { filePath: string; rawSnippet: string; replacement: string; line: number },
-  opts: { quiet?: boolean; skipHmr?: boolean } = {}
-): Promise<boolean> {
-  const openTab = tabs.value.find((t) => t.path === payload.filePath && t.kind === 'code');
-  let content: string;
-  if (openTab) {
-    content = openTab.content;
-  } else {
-    try {
-      content = await backend.readFile(payload.filePath);
-    } catch (err) {
-      if (!opts.quiet) showToast(`Could not read ${payload.filePath}. ${friendlyError(err)}`);
-      return false;
-    }
-  }
-
-  if (payload.rawSnippet === payload.replacement) return true;
-  if (!content.includes(payload.rawSnippet)) {
-    if (!opts.quiet) {
-      showToast('Could not update the file because its code changed after it was put on the map. Use Import from Open File to read it again.');
-    }
-    return false;
-  }
-
-  const updated = content.replace(payload.rawSnippet, () => payload.replacement);
-  try {
-    await backend.saveFile(payload.filePath, updated);
-    if (openTab) {
-      openTab.content = updated;
-      openTab.savedContent = updated;
-    }
-    studioDiskRevision.value++;
-  } catch (err) {
-    if (!opts.quiet) showToast(`Could not save your changes. ${friendlyError(err)}`);
-    return false;
-  }
-
-  if (!opts.skipHmr && autoHmrOnSave.value && payload.filePath.toLowerCase().endsWith('.lua')) {
-    try {
-      await backend.triggerHmrForFile(payload.filePath, updated, []);
-      await pollHmrState();
-    } catch {
-      // ignore HMR errors when server is offline
-    }
-  }
-
-  if (!opts.quiet) {
-    const fileName = payload.filePath.split(/[\\/]/).pop() || payload.filePath;
-    showToast(`Saved ${fileName} (line ${payload.line}).${autoHmrOnSave.value ? ' Your changes reload in game when your server is connected.' : ''}`);
-  }
-  return true;
+const studioPreview=shallowRef<{root:string; edits:FileEdit[]; resolve:(ok:boolean)=>void} | null>(null);
+function previewStudioChanges(edits:FileEdit[]){
+  const root=workspaceRoot.value;
+  if(!root || studioPreview.value || pendingReview.value) return Promise.resolve(false);
+  return new Promise<boolean>(resolve=>{studioPreview.value={root,edits,resolve}});
+}
+function finishStudioPreview(ok:boolean){
+  const pending=studioPreview.value;
+  studioPreview.value=null;
+  pending?.resolve(ok && pending.root===workspaceRoot.value);
 }
 
-async function handlePatchCodeFromMap(payload: {
-  filePath: string;
-  rawSnippet: string;
-  replacement: string;
-  line: number;
-}) {
-  await patchFeatureOnDisk(payload);
+async function handlePatchCodeFromMap(payload:{filePath:string}) {
+  if(resourcePath.value && isInsidePath(payload.filePath,resourcePath.value)){
+    await saveStudioResource();
+    return;
+  }
+  try{
+    if(tabs.value.some(t=>samePath(t.path,payload.filePath) && isUnsaved(t)))throw new Error('Save the open file before updating its locations.');
+    const expected=await backend.readFile(payload.filePath);
+    const items=JSON.parse(JSON.stringify(mapFeatures.value.filter(f=>f.source?.filePath===payload.filePath))) as MapFeature[];
+    const content=patchMapFile(items,expected,expected);
+    if(content===expected)return;
+    const edits=[{path:payload.filePath,expected,content}];
+    if(!await previewStudioChanges(edits))return;
+    await backend.commitFiles(edits,true,workspaceRoot.value!);
+    await reloadTabsFromDisk([payload.filePath],'Map');
+    mapFeatures.value=mapFeatures.value.map(f=>items.find(x=>x.id===f.id)??f);
+    studioDiskRevision.value++;
+  }catch(error){ showToast(friendlyError(error),'error'); }
 }
 
 /** Re-reads the bound resource's Lua/SQL so Logic and Database always match the files on disk. */
 async function refreshStudioLogicFromDisk() {
   if (!resourcePath.value || !workspaceRoot.value) return;
+  const resource=resourcePath.value;
   try {
     const rPrefix = resourcePath.value.replace(/\\/g, '/').toLowerCase() + '/';
-    const files = (await backend.listWorkspaceFiles(workspaceRoot.value, 4000)).filter((f) =>
+    const files = (await backend.listWorkspaceFiles(resource, 4000)).filter((f) => !isGeneratedFile(f.path) &&
       f.path.replace(/\\/g, '/').toLowerCase().startsWith(rPrefix)
     );
     const lua: Array<{ path: string; name: string; content: string }> = [];
@@ -580,13 +530,15 @@ async function refreshStudioLogicFromDisk() {
         }
       }
     }
+    if (resourcePath.value!==resource || studioHasUnsavedChanges.value) return;
     const logic = buildFlowFromResource(lua);
     const handAdded = flowNodes.value.filter((n) => !(n as SourcedFlowNode).source);
     const keepIds = new Set(handAdded.map((n) => n.id));
     flowNodes.value = [...logic.nodes, ...handAdded];
     flowEdges.value = [...logic.edges, ...flowEdges.value.filter((e) => keepIds.has(e.from) || keepIds.has(e.to))];
     const tables = sqlSrc.flatMap((s) => parseSqlTables(s));
-    if (tables.length) sqlTables.value = [...tables, ...sqlTables.value.filter((t) => !t.fromSource && !tables.some((x) => x.name === t.name))];
+    sqlTables.value = [...tables, ...sqlTables.value.filter((t) => !t.fromSource && !tables.some((x) => x.name === t.name))];
+    markStudioClean();
   } catch {
     // keep what is on screen
   }
@@ -594,51 +546,49 @@ async function refreshStudioLogicFromDisk() {
 
 const studioPreferredLine = ref<number | null>(null);
 
+async function inspectLogicStep(payload:{filePath?:string;line?:number;id:string;side:'client'|'server';stop:boolean}){
+  const rel=resourceIsExisting.value?'scout/'+payload.side+'.lua':payload.side+'/main.lua'
+  const path=payload.filePath||studioResourceFiles.value.find(f=>f.relPath.replace(/\\/g,'/').toLowerCase()===rel)?.path
+  if(!path||!resourcePath.value||!isInsidePath(path,resourcePath.value)){
+    showToast('Save the resource and open its generated file to locate this step.')
+    return
+  }
+  const current=tabs.value.find(t=>t.path===path)
+  try{
+    const code=current?.content??await backend.readFile(path)
+    const line=payload.line||code.split('\n').findIndex(s=>s.trim()==='-- Scout step '+payload.id)+2
+    if(!payload.line&&line<2){showToast('This step is missing from the file. Review and save the current design first.');return}
+    if(!payload.stop){openFlowSource({filePath:path,line});return}
+    await openFileByPath(path,line)
+    if(activeTab.value?.path===path&&activeTab.value.content===code)toggleBreakpoint(line)
+    else showToast('Reopen the current version before setting this breakpoint.')
+  }catch(e){showToast(friendlyError(e),'error')}
+}
+function openTraceSource(payload:{filePath:string;line:number}){
+  const normalize=(s:string)=>s.replace(/\\/g,'/').toLowerCase()
+  const existing=studioResourceFiles.value.find(f=>normalize(f.path)===normalize(payload.filePath))
+  if(existing)openFlowSource({filePath:existing.path,line:payload.line})
+  else if(workspaceRoot.value&&isInsidePath(payload.filePath,workspaceRoot.value)&&
+    !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(payload.filePath)&&/\.(?:lua|sql)$/i.test(payload.filePath)&&
+    (!resourcePath.value||!isInsidePath(payload.filePath,resourcePath.value)))void openFileByPath(payload.filePath,payload.line)
+  else showToast('Save the activity and reopen this resource to inspect the generated source.')
+}
 function openFlowSource(payload: { filePath: string; line: number }) {
   studioPreferredFile.value = payload.filePath;
   studioPreferredLine.value = payload.line;
   studioView.value = 'split';
 }
 
-async function handleSaveStudioDiskFile(payload: { path: string; content: string }) {
-  try {
-    await backend.saveFile(payload.path, payload.content);
-    const openTab = tabs.value.find((t) => t.path === payload.path && t.kind === 'code');
-    if (openTab) {
-      openTab.content = payload.content;
-      openTab.savedContent = payload.content;
-    }
-    studioDiskRevision.value++;
-    nuiReloadNonce.value++;
-
-    const lower = payload.path.toLowerCase();
-    if (lower.endsWith('.html')) {
-      boundResourceHtml.value = payload.content;
-      boundResourceHtmlPath.value = payload.path;
-    } else if (lower.endsWith('.lua')) {
-      const tNorm = payload.path.replace(/\\/g, '/').toLowerCase();
-      const kept = mapFeatures.value.filter(
-        (f) => f.source?.filePath.replace(/\\/g, '/').toLowerCase() !== tNorm
-      );
-      const fileName = payload.path.split(/[\\/]/).pop() || payload.path;
-      const fresh = parseStudioLua(payload.content, payload.path, fileName);
-      mapFeatures.value = [...kept, ...fresh];
-      void refreshStudioLogicFromDisk();
-      markStudioClean();
-      if (autoHmrOnSave.value) {
-        try {
-          await backend.triggerHmrForFile(payload.path, payload.content, []);
-          await pollHmrState();
-        } catch {
-          // ignore if server offline
-        }
-      }
-    }
-    const name = payload.path.split(/[\\/]/).pop() || payload.path;
-    showToast(`Saved ${name}.${autoHmrOnSave.value && lower.endsWith('.lua') ? ' Your changes reload in game when your server is connected.' : ''}`);
-  } catch (err) {
-    showToast(`Could not save the file. ${friendlyError(err)}`);
-  }
+// A source opened from Studio joins the normal document list on its first edit.
+// Both views then share one draft, save path, recovery entry and close guard.
+function studioDocument(path:string) {
+  return tabs.value.find(t=>t.kind==='code' && samePath(path,t.path));
+}
+function editStudioDocument(path:string,content:string,disk:string) {
+  const existing=studioDocument(path);
+  if (existing) { existing.content=content; return; }
+  const {text:savedContent,eol}=splitEol(disk);
+  tabs.value.push({id:path,path,name:path.split(/[\\/]/).pop()!,kind:'code',context:'shared',content,savedContent,eol});
 }
 
 const activeBreadcrumbs = computed(() => {
@@ -867,7 +817,7 @@ watch(activeTabId, () => {
   checkpointDiff.value = null;
   outlineOpen.value = false;
   // Everything below belongs to the file that was showing, not the one being switched to.
-  activeDiagnostics.value = [];
+  builtinDiagnostics.value = [];
   activeSymbols.value = [];
   ghostText.value = null;
   inlineEditOpen.value = false;
@@ -893,8 +843,12 @@ const autoHmrOnSave = ref(true);
 const hmrStatus = ref<HmrStatus | null>(null);
 const hmrLogs = ref<HmrLogLine[]>([]);
 const fxCmdInput = ref('');
-const simResult = ref<SimResult | null>(null);
-const simulating = ref(false);
+const { simResult, simulating, simMode, runSimulator:runLuaSimulator, askAboutRun, invalidate:invalidateSimulation } = useResourceSimulator({
+  tabs, active:()=>activeTab.value, resource:()=>activeFileResource.value, selection:()=>cursorPos.value.selectedText,
+  show:()=>{bottomTab.value='simulator';bottomPanelOpen.value=true},
+  toast:message=>showToast(message),
+  ask:question=>{pendingAgentPrompt.value=question;rightTab.value='agent';rightDockOpen.value=true}
+});
 
 // Toast & Mascot
 const toastMsg = ref<string | null>(null);
@@ -1075,6 +1029,7 @@ function showToast(msg: string, kind?: 'info' | 'error') {
     .replace(/:\s*(DesktopOnlyError|TypeError|Error):\s*/i, ': ');
   if (/reading 'invoke'|__TAURI_INTERNALS__/i.test(clean)) clean = 'This action needs the Scout IDE desktop app.';
   const isError = kind ? kind === 'error' : /^(could not|couldn't|cannot|can't)\b|\bfailed\b/i.test(clean);
+  activity.value = [new Date().toLocaleTimeString()+' · '+clean,...activity.value].slice(0,100);
   toastMsg.value = clean;
   toastIsError.value = isError;
   copiedPulse.value = !isError;
@@ -1091,7 +1046,7 @@ async function inspectActiveTab() {
   const seq = ++inspectSeq;
   const tab = activeTab.value;
   if (!tab || tab.kind !== 'code' || !tab.path.toLowerCase().endsWith('.lua')) {
-    activeDiagnostics.value = [];
+    builtinDiagnostics.value = [];
     activeSymbols.value = [];
     return;
   }
@@ -1099,7 +1054,7 @@ async function inspectActiveTab() {
     const res = await backend.inspectLuaFile(tab.path, tab.content);
     // A slow answer for a file the user has since left must not show up on the new one.
     if (seq !== inspectSeq || activeTab.value?.id !== tab.id) return;
-    activeDiagnostics.value = res.diagnostics;
+    builtinDiagnostics.value = res.diagnostics;
     activeSymbols.value = res.symbols;
     tab.context = res.context;
   } catch (err) {
@@ -1149,28 +1104,6 @@ function applyQuickFix(d: Diagnostic) {
 }
 
 // ---------- Workspace & File CRUD ----------
-async function refreshWorkspace() {
-  if (!workspaceRoot.value) return;
-  scanning.value = true;
-  try {
-    const [tree, ws, deepFiles] = await Promise.all([
-      backend.listDirectory(workspaceRoot.value, 2),
-      backend.scanWorkspace(workspaceRoot.value),
-      backend.listWorkspaceFiles(workspaceRoot.value, 2500),
-    ]);
-    fileTree.value = tree;
-    analysis.value = ws;
-    indexedQuickFiles.value = deepFiles.map((f) => ({
-      name: f.name,
-      path: f.path,
-      relPath: f.rel_path,
-      context: f.context,
-    }));
-  } finally {
-    scanning.value = false;
-  }
-}
-
 const workspaceKind = computed<WorkspaceKind | null>(() => {
   if (!workspaceRoot.value) return null;
   return analysis.value?.workspace_kind ?? 'folder';
@@ -1211,12 +1144,16 @@ const allAvailableServers = computed(() => {
 
 const hasUnpinnedRecent = computed(() => recentWorkspaces.value.some((w) => !w.pinned));
 
-async function openWorkspace(rootPath: string, opts?: { silent?: boolean }) {
+async function openWorkspace(rootPath: string, opts?: { silent?: boolean; keepNewDraft?:boolean }) {
   const prevRoot = workspaceRoot.value;
+  const keepDraft=!!opts?.keepNewDraft||Boolean(resourcePath.value && isInsidePath(resourcePath.value,rootPath));
+  if (prevRoot && !keepDraft && !samePath(rootPath,prevRoot) && !(await confirmDiscardStudio())) return;
   workspaceRoot.value = rootPath;
   try {
     await refreshWorkspace();
+    if (workspaceRoot.value!==rootPath) return;
   } catch (err) {
+    if (workspaceRoot.value!==rootPath) return;
     if (opts?.silent) {
       workspaceRoot.value = prevRoot;
       setLastWorkspacePath(null);
@@ -1232,13 +1169,19 @@ async function openWorkspace(rootPath: string, opts?: { silent?: boolean }) {
   recordRecentWorkspace(rootPath, kind, label);
   setLastWorkspacePath(rootPath);
 
+  if (prevRoot && !keepDraft && !samePath(rootPath,prevRoot)) {
+    resetStudioParts();
+    resourcePath.value=null;
+    resourceIsExisting.value=false;
+    markStudioClean();
+  }
   // Keep Resource Studio synced with the opened server or single script (never stuck on demo data)
   if (!studioHasUnsavedChanges.value && analysis.value?.resources.length) {
     const normRoot = rootPath.replace(/\\/g, '/').toLowerCase();
     const curRes = resourcePath.value?.replace(/\\/g, '/').toLowerCase() ?? '';
     if (!curRes || !curRes.startsWith(normRoot)) {
       const defRes = pickDefaultResource(analysis.value.resources);
-      if (defRes) void bindStudioResource(defRes, true);
+      if (defRes) await bindStudioResource(defRes, true);
     }
   }
 
@@ -1260,30 +1203,29 @@ async function openWorkspace(rootPath: string, opts?: { silent?: boolean }) {
   }
 }
 
-function closeWorkspace() {
-  if (!workspaceRoot.value) return;
+async function closeWorkspace() {
+  const root = workspaceRoot.value;
+  if (!root || studioSaving.value) return;
+  const closing = tabs.value.filter(t => isInsidePath(t.path, root));
+  if (!(await settleUnsavedWork(closing)) || !(await confirmDiscardStudio()) || root !== workspaceRoot.value) return;
+  resetStudioParts();
+  resourcePath.value = null;
+  resourceIsExisting.value = false;
+  markStudioClean();
+  splitTabId.value = null;
+  lastReplace.value = null;
+  workspaceSearchHits.value = [];
+  void nextTick(() => closing.forEach(t => forgetDocument(t.path)));
   const closedRoot = workspaceRoot.value.replace(/\\/g, '/').toLowerCase();
   workspaceRoot.value = null;
-  fileTree.value = [];
-  analysis.value = null;
-  indexedQuickFiles.value = [];
+  clearIndex();
   setLastWorkspacePath(null);
   tabs.value = tabs.value.filter((t) => {
     if (t.path.startsWith('playground/') || t.kind === 'launcher' || t.kind === 'settings') return true;
     const norm = t.path.replace(/\\/g, '/').toLowerCase();
-    return !norm.startsWith(closedRoot);
+    return !isInsidePath(norm, closedRoot);
   });
-  if (tabs.value.length === 0) {
-    tabs.value.push({
-      id: 'playground/client/welcome.lua',
-      kind: 'code',
-      path: 'playground/client/welcome.lua',
-      name: 'welcome.lua',
-      content: PLAYGROUND_LUA,
-      savedContent: PLAYGROUND_LUA,
-      context: 'client',
-    });
-  }
+  if (!tabs.value.length) tabs.value.push(startTab());
   if (!tabs.value.some((t) => t.id === activeTabId.value)) {
     activeTabId.value = tabs.value[0].id;
   }
@@ -1400,6 +1342,8 @@ function isInsidePath(child: string, parent: string): boolean {
  * Replace All, a Git pull, another editor). Unsaved typing is never thrown away without asking.
  */
 async function reloadTabsFromDisk(paths: string[], cause: string) {
+  invalidateSimulation(paths);
+  releaseChanges.value=[...paths];
   // In a browser there is no disk to read: an empty answer would look like "the file changed".
   if (!isTauriRuntime()) return;
   const conflicts: { tab: OpenTab; disk: string; eol: '\n' | '\r\n' }[] = [];
@@ -1790,7 +1734,10 @@ async function handleAgentEditedFiles(paths: string[], quiet = false) {
 // Multi-kind tab helpers
 let untitledCount = 1;
 function openUntitledLuaTab() {
-  const id = `untitled-${untitledCount++}.lua`;
+  let id: string;
+  do {
+    id = `untitled-${untitledCount++}.lua`;
+  } while (tabs.value.some(t => t.id === id));
   tabs.value.push({
     id,
     kind: 'code',
@@ -1883,21 +1830,26 @@ const expandedResourcePaths = ref<Set<string>>(new Set());
 const showSystemResources = ref(false);
 const studioPreferredFile = ref<string | null>(null);
 const studioAllResources = ref(false);
-let sidebarBeforeVisual: boolean | null = null;
 
 const inVisualStudio = computed(
   () => activeTab.value?.kind === 'studio' && studioView.value === 'visual'
 );
 
-watch(inVisualStudio, (entering) => {
-  if (entering) {
-    sidebarBeforeVisual = leftSidebarOpen.value;
+// applyStudioFocus owns transitions between tabs. A second restore here
+// would overwrite the code layout when switching out of Visual mode.
+watch(studioView, (mode) => {
+  if (mode === 'visual' && activeTab.value?.kind === 'studio' && leftView.value === 'explorer') {
     leftSidebarOpen.value = false;
-  } else if (sidebarBeforeVisual !== null) {
-    leftSidebarOpen.value = sidebarBeforeVisual;
-    sidebarBeforeVisual = null;
   }
-});
+}, { flush: 'sync' });
+
+function toggleSidePanel() {
+  if (inVisualStudio.value && !leftSidebarOpen.value) {
+    studioView.value = 'split';
+    leftView.value = 'explorer';
+  }
+  leftSidebarOpen.value = !leftSidebarOpen.value;
+}
 
 const customServerResources = computed(() =>
   (analysis.value?.resources ?? []).filter((r) => !SYSTEM_RESOURCE_NAMES.has(r.name.toLowerCase()))
@@ -2058,6 +2010,48 @@ watch(resourceName, (n) => {
 });
 
 const studioSaving = ref(false);
+const lastStudioCheckpoint = ref<string | null>(null)
+watch([resourcePath,studioDiskRevision],async ([base],_,onCleanup)=>{
+  lastStudioCheckpoint.value=null
+  if (!base) return
+  let cancelled=false
+  onCleanup(()=>{cancelled=true})
+  const list=await backend.listCheckpoints().catch(()=>[])
+  if(!cancelled)lastStudioCheckpoint.value=list.find(c=>c.tool==='studio'&&!c.undone&&isInsidePath(c.path,base))?.id??null
+},{immediate:true})
+async function undoStudioSave(){
+  const path=resourcePath.value
+  const checkpoint=lastStudioCheckpoint.value
+  if(!path||!checkpoint||studioSaving.value)return
+  if(studioHasUnsavedChanges.value||tabs.value.some(t=>isInsidePath(t.path,path)&&isUnsaved(t))){
+    showToast('Save or discard the open edits in this script before restoring its previous version.','error')
+    return
+  }
+  studioSaving.value=true
+  let restored=false
+  try{
+    const paths=await backend.undoStudio(path,checkpoint)
+    restored=true
+    studioDiskRevision.value++
+    const remaining:string[]=[]
+    for(const file of paths){
+      const tab=tabs.value.find(t=>samePath(t.path,file))
+      if(!tab||isUnsaved(tab))continue
+      if((await backend.readOptional(file))===null)closeTab(tab.id)
+      else remaining.push(file)
+    }
+    await reloadTabsFromDisk(remaining,'Restore')
+    await refreshWorkspace()
+    if(resourcePath.value!==path||studioHasUnsavedChanges.value)return
+    const resource=analysis.value?.resources.find(r=>samePath(r.path,path))
+    if(resource)await bindStudioResource(resource,true,true)
+    else if(await backend.readOptional(path+'/fxmanifest.lua')===null)detachStudioDraft()
+    else throw new Error('Reopen the script to reload the restored files.')
+    showToast(`Restored ${paths.length} file${paths.length===1?'':'s'}. ${resource?'Reload the script before playing.':'Your design is back in drafts.'}`)
+  }catch(err){
+    showToast((restored?'Files were restored. Refresh the workspace. ':'Could not undo that save. ')+friendlyError(err),'error')
+  }finally{studioSaving.value=false}
+}
 
 /** Before Resource Studio drops what is on screen: offer to save it. False means "stay". */
 async function confirmDiscardStudio(): Promise<boolean> {
@@ -2075,23 +2069,79 @@ async function confirmDiscardStudio(): Promise<boolean> {
   return answer === 'discard';
 }
 
+const practiceOrigins=ref(new Map<string,{root:string,resource:string}>())
+const practiceOriginal=computed(()=>resourcePath.value?practiceOrigins.value.get(resourcePath.value.replace(/\\/g,'/').toLowerCase()):undefined)
+
+async function switchPractice(root:string,script:string){
+  await openWorkspace(root)
+  if(!workspaceRoot.value||!samePath(workspaceRoot.value,root))return false
+  const found=analysis.value?.resources.find(r=>samePath(r.path,script))
+  if(!found)return false
+  if(!resourcePath.value||!samePath(resourcePath.value,script))await bindStudioResource(found,true,true)
+  if(!resourcePath.value||!samePath(resourcePath.value,script))return false
+  studioAllResources.value=false
+  openStudio('overview')
+  return true
+}
+async function returnFromPractice(){
+  const original=practiceOriginal.value
+  if(!original||studioSaving.value)return
+  if(await switchPractice(original.root,original.resource))showToast('Back in the original. The practice copy is still available in recent folders.')
+}
+async function copyForPractice(){
+  const path=resourcePath.value
+  const root=workspaceRoot.value
+  if(!root||!path||studioSaving.value)return
+  const changed=()=>root!==workspaceRoot.value||path!==resourcePath.value||studioHasUnsavedChanges.value||tabs.value.some(t=>isInsidePath(t.path,path)&&isUnsaved(t))
+  if(changed()){
+    showToast('Save or discard changes to this script before copying the files on disk.','info')
+    return
+  }
+  studioSaving.value=true
+  try{
+    const parent=await backend.pickFolderDialog()
+    if(!parent||changed())return
+    const report=await backend.auditRelease(path)
+    const answer=await askUser({
+      title:'Make a local practice copy?',
+      message:`Copy ${report.included.length} saved files and the Studio design for ${report.resource_name} to a new folder in ${parent}.\n\nLeaves out Git history, chats, environment files and other package exclusions (${report.excluded.length}). Custom code and any database references stay intact. Use a separate test database before playing. No startup changes.`,
+      buttons:[{id:'cancel',label:'Cancel'},{id:'copy',label:'Copy and open',kind:'primary'}]
+    })
+    if(answer!=='copy'||changed())return
+    const copy=await backend.practiceCopy(path,parent,report.digest)
+    practiceOrigins.value.set(copy.replace(/\\/g,'/').toLowerCase(),{root,resource:path})
+    if(changed()||!(await switchPractice(copy,copy)))showToast('Practice copy saved at '+copy)
+    else showToast('Editing a practice copy. Use the script menu to return to the original.')
+  }catch(e){showToast('Could not open a practice copy. '+friendlyError(e),'error')}
+  finally{studioSaving.value=false}
+}
+
 function studioFeatureKey(f: MapFeature): string {
   const name = f.kind === 'blip' ? f.label : f.name;
   const where = f.kind === 'polyzone' ? f.points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(';') : `${f.x.toFixed(1)},${f.y.toFixed(1)}`;
   return `${f.kind}|${name}|${where}`;
 }
 
-async function bindStudioResource(r: ResourceInfo, silent = false) {
+async function bindStudioResource(r: ResourceInfo, silent = false, fullScan=false) {
   if (silent ? studioHasUnsavedChanges.value : !(await confirmDiscardStudio())) return;
   const sep = r.path.includes('\\') ? '\\' : '/';
-  bindExistingResource({ name: r.name, path: r.path, dependencies: r.dependencies });
   resetStudioParts();
+  bindExistingResource({ name: r.name, path: r.path, dependencies: r.dependencies });
   // Bring back what was built here before (logic, tables, interface, prompts, map).
   let designLoaded = false;
+  const coverage=scanCoverage.value
+  coverage.active=true
+  const current=()=>resourcePath.value===r.path && scanCoverage.value===coverage
   try {
-    designLoaded = importStudioDesign(await backend.readFile([r.path, ...STUDIO_DESIGN_PATH].join(sep)));
-  } catch {
-    // Nothing saved for this resource yet.
+    const raw=await backend.readOptional([r.path, ...STUDIO_DESIGN_PATH].join(sep));
+    if (!current()) return;
+    if (raw!==null) {
+      designLoaded=importStudioDesign(raw);
+      if (!designLoaded) coverage.designIssue='Studio cannot open this version of .scout/studio.json. Check the file in Code or restore a working copy.'
+    }
+  } catch (e) {
+    if (!current()) return;
+    coverage.designIssue='Could not read .scout/studio.json. '+friendlyError(e)
   }
   const savedFeatures = designLoaded ? [...mapFeatures.value] : [];
   boundResourceHtml.value = '';
@@ -2102,21 +2152,30 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
   let importedTables: ReturnType<typeof parseSqlTables> = [];
   if (workspaceRoot.value) {
     try {
-      const files = await backend.listWorkspaceFiles(workspaceRoot.value, 4000);
+      const files = await backend.listWorkspaceFiles(r.path, fullScan?20000:4000);
+      if (!current()) return;
       const rPrefix = r.path.replace(/\\/g, '/').toLowerCase() + '/';
       const resFiles = files.filter((f) => f.path.replace(/\\/g, '/').toLowerCase().startsWith(rPrefix));
-      const luaFiles = resFiles
-        .filter((f) => f.name.toLowerCase().endsWith('.lua') && f.name.toLowerCase() !== 'fxmanifest.lua')
-        .slice(0, 30);
+      coverage.indexLimit=files.length>=(fullScan?20000:4000)
+      const allLua = resFiles
+        .filter((f) => !isGeneratedFile(f.path) && f.name.toLowerCase().endsWith('.lua') && f.name.toLowerCase() !== 'fxmanifest.lua')
+      coverage.total=allLua.length
+      const luaFiles=fullScan?allLua:allLua.slice(0,30)
+      coverage.skippedByLimit=allLua.slice(luaFiles.length).map(f=>f.path)
       const luaContents: Array<{ path: string; name: string; content: string }> = [];
       for (const f of luaFiles) {
         try {
-          luaContents.push({ path: f.path, name: f.name, content: await backend.readFile(f.path) });
+          if(!current())return
+          const content = await backend.readFile(f.path)
+          luaContents.push({path:f.path,name:f.name,content})
+          coverage.inspected.push(f.path)
+          coverage.prompts+=(content.match(/\b(?:UiPromptRegisterBegin|PromptRegisterBegin|RegisterPrompt|Uiprompt:new)\s*\(/gi)??[]).length
         } catch {
-          // skip unreadable files
+          coverage.skipped.push(f.path)
         }
       }
       // Every file's calls first, so each position is read knowing how the whole resource uses it.
+      if (!current()) return;
       studioUseSites.clear();
       for (const l of luaContents) studioUseSites.set(useSitesKey(l.path), findUseSites(l.content));
       const useSites = [...studioUseSites.values()].flat();
@@ -2125,13 +2184,19 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
       }
       // Logic & Database come straight from the script's real code, so every part is live-linked.
       const sqlSources = [...luaContents.map((l) => l.content)];
-      for (const sf of resFiles.filter((f) => f.name.toLowerCase().endsWith('.sql')).slice(0, 10)) {
+      const sqlFiles=resFiles.filter((f) => !isGeneratedFile(f.path) && f.name.toLowerCase().endsWith('.sql'))
+      coverage.sqlTotal=sqlFiles.length
+      if(!fullScan)coverage.skippedByLimit.push(...sqlFiles.slice(10).map(f=>f.path))
+      for (const sf of fullScan?sqlFiles:sqlFiles.slice(0,10)) {
+        if (!current()) return;
         try {
           sqlSources.push(await backend.readFile(sf.path));
+          coverage.sql.push(sf.path)
         } catch {
-          // skip unreadable sql
+          coverage.skipped.push(sf.path)
         }
       }
+      if(!current())return
       importedLogic = buildFlowFromResource(luaContents);
       importedTables = sqlSources.flatMap((s) => parseSqlTables(s));
       const htmlFile =
@@ -2139,20 +2204,24 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
         resFiles.find((f) => f.name.toLowerCase().endsWith('.html'));
       if (htmlFile) {
         try {
-          boundResourceHtml.value = await backend.readFile(htmlFile.path);
+          const html=await backend.readFile(htmlFile.path);
+          if (!current()) return;
+          coverage.menu=htmlFile.path
+          boundResourceHtml.value = html;
           boundResourceHtmlPath.value = htmlFile.path;
           nuiStudioState.studioMode = 'preview';
           // Show the resource's own page, not the designer's starter layout.
           nuiStudioState.designDirty = false;
           nuiReloadNonce.value++;
         } catch {
-          // ignore unreadable html
+          coverage.skipped.push(htmlFile.path)
         }
       }
-    } catch {
-      // ignore listing failures
+    } catch (e) {
+      coverage.failure='Could not finish inspecting the script. '+friendlyError(e)
     }
   }
+  if (!current()) return;
   if (designLoaded) {
     // The code is the truth: everything read from it comes fresh, so a saved copy of a blip that
     // has since moved or gone never lingers. Only what was placed in Studio itself is kept.
@@ -2160,6 +2229,12 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
     const placed = savedFeatures
       .filter((f) => !f.source)
       .map((f) => (f.kind === 'blip' ? { ...f, sprite: blipSpriteName(f.sprite) } : f));
+    // Preserve references to source-backed locations across a fresh import.
+    for(const point of imported){
+      const candidates=savedFeatures.filter(p=>p.source&&point.source&&samePath(p.source.filePath,point.source.filePath)&&p.kind===point.kind&&
+        p.source.rawSnippet===point.source.rawSnippet)
+      if(candidates.length===1&&imported.filter(other=>other.source?.rawSnippet===point.source?.rawSnippet&&other.source?.filePath===point.source?.filePath).length===1)point.id=candidates[0].id
+    }
     const seen = new Set(imported.map(studioFeatureKey));
     mapFeatures.value = [...imported, ...placed.filter((f) => !seen.has(studioFeatureKey(f)))];
   } else {
@@ -2179,7 +2254,10 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
   }
   // What was just loaded is the starting point, not unsaved work.
   markStudioClean();
-  if (!silent || imported.length || designLoaded) {
+  coverage.active=false
+  if (coverage.designIssue||coverage.failure) {
+    showToast(coverage.designIssue||coverage.failure,'error')
+  } else if (!silent || imported.length || designLoaded) {
     showToast(
       designLoaded
         ? `Editing ${r.name}. Your saved Studio work is loaded.`
@@ -2192,12 +2270,25 @@ async function bindStudioResource(r: ResourceInfo, silent = false) {
 
 /** Save the resource being built in Resource Studio. Returns true when everything was written. */
 async function saveStudioResource(): Promise<boolean> {
-  if (!workspaceRoot.value) {
-    showToast('Open your server folder first. Your resource is saved inside it.');
+  if (resourcePath.value && workspaceRoot.value && !isInsidePath(resourcePath.value,workspaceRoot.value)) {
+    showToast('Reopen the original workspace before saving the recovered resource.', 'error');
     return false;
   }
+  if (!workspaceRoot.value||(!resourcePath.value&&workspaceKind.value==='resource')) {
+    if(!isTauriRuntime()){showToast('Use the desktop app to choose a destination for your design.');return false}
+    const picked=await backend.pickFolderDialog()
+    if(!picked)return false
+    const destination=await backend.scanWorkspace(picked)
+    if(destination.workspace_kind==='resource'){showToast('Choose a parent folder or server. Each script needs its own folder.','error');return false}
+    await openWorkspace(picked,{keepNewDraft:true})
+    if(!workspaceRoot.value||!samePath(workspaceRoot.value,picked))return false
+  }
   const sep = workspaceRoot.value.includes('\\') ? '\\' : '/';
-  const base = resourcePath.value ?? `${workspaceRoot.value}${sep}${resourceName.value}`;
+  if (!resourcePath.value && !/^[a-zA-Z0-9_-]+$/.test(resourceName.value)) {
+    showToast('Use letters, digits, underscores or dashes in the resource name.', 'error');
+    return false;
+  }
+  const base = resourcePath.value ?? [workspaceRoot.value,...(workspaceKind.value==='server' ? ['resources','[local]']:[]), resourceName.value].join(sep);
   if (!resourcePath.value) {
     const clash = analysis.value?.resources.find((r) => r.path === base || r.name === resourceName.value);
     if (clash) {
@@ -2205,166 +2296,45 @@ async function saveStudioResource(): Promise<boolean> {
       return false;
     }
   }
+  if (studioSaving.value) return false;
   studioSaving.value = true;
   try {
-    // 1. Automatically patch any edited source-backed map features directly in their real files on disk (no extra button or open tab required!)
-    const patchedFiles = new Map<string, string>();
-    for (const f of mapFeatures.value) {
-      if (!f.source) continue;
-      const replacement = formatSingleFeatureForCode(f, mapStudioState.codeFormat, {
-        keepSourcePrefix: true,
-      });
-      if (replacement !== f.source.rawSnippet) {
-        const ok = await patchFeatureOnDisk(
-          {
-            filePath: f.source.filePath,
-            rawSnippet: f.source.rawSnippet,
-            replacement,
-            line: f.source.startLine,
-          },
-          { quiet: true, skipHmr: true }
-        );
-        if (ok) {
-          f.source.rawSnippet = replacement;
-          patchedFiles.set(f.source.filePath, replacement);
-        }
-      }
-    }
-
-    // If this is an existing resource and we only updated real source-backed features on disk,
-    // save & HMR immediately without generating extra scout/ files.
-    // 2. Logic steps read from the script write their edited settings straight back into the original Lua.
-    const logicPatch = await patchLogicSources(flowNodes.value as SourcedFlowNode[], async (p) => {
-      const open = tabs.value.find((t) => t.path === p && t.kind === 'code');
-      return open ? open.content : backend.readFile(p);
+    const paths = await saveDesign(base, sep, {
+      read: path => backend.readOptional(path),
+      dirty: path => tabs.value.some(t => samePath(t.path, path) && isUnsaved(t)),
+      approve: async paths => (await askUser({
+        title: 'Replace files edited outside Studio?',
+        message: `Saving will overwrite manual changes in ${paths.join(', ')}.`,
+        buttons: [{ id: 'cancel', label: 'Cancel', kind: 'primary' }, { id: 'replace', label: 'Replace', kind: 'danger' }],
+      })) === 'replace',
+      preview: previewStudioChanges,
+      verifyWrites: true,
+      commit: edits => backend.commitFiles(edits, true, workspaceRoot.value!),
     });
-    for (const [fp, content] of logicPatch.files) {
-      await backend.saveFile(fp, content);
-      const open = tabs.value.find((t) => t.path === fp && t.kind === 'code');
-      if (open) {
-        open.content = content;
-        open.savedContent = content;
-      }
-      patchedFiles.set(fp, content);
+    if (!paths) return false;
+    if (!paths.length) {
+      showToast('Already up to date. No files changed.')
+      return !studioHasUnsavedChanges.value
     }
-    if (logicPatch.skipped.length) {
-      showToast(`Some settings were not written because they are not valid there: ${logicPatch.skipped.slice(0, 3).join(', ')}`);
-    }
-
-    const hasUnsourcedStudioWork =
-      !resourceIsExisting.value ||
-      mapFeatures.value.some((f) => !f.source) ||
-      flowNodes.value.some((n) => !(n as SourcedFlowNode).source) ||
-      sqlTables.value.some((t) => !t.fromSource);
-
-    if (resourceIsExisting.value && patchedFiles.size > 0 && !hasUnsourcedStudioWork) {
-      if (autoHmrOnSave.value) {
-        for (const [fp] of patchedFiles) {
-          if (fp.toLowerCase().endsWith('.lua')) {
-            try {
-              const latest = await backend.readFile(fp);
-              await backend.triggerHmrForFile(fp, latest, []);
-            } catch {
-              // ignore when server offline
-            }
-          }
-        }
-        await pollHmrState();
-      }
-      markResourceSaved(base);
-      lastStudioSavePath.value = base;
-      studioDiskRevision.value++;
-      showToast(
-        `Saved ${patchedFiles.size} ${patchedFiles.size === 1 ? 'file' : 'files'} in ${resourceName.value}.${autoHmrOnSave.value ? ' Your changes reload in game when your server is connected.' : ''}`
-      );
-      return true;
-    }
-
-    const writes = plannedResourceWrites(base, sep);
-    const relOf = (p: string) => p.slice(base.length + 1).replace(/\\/g, '/');
-
-    // Files changed by hand since Studio last wrote them are never replaced without asking.
-    // Only the desktop app can read the disk; in a browser there is nothing to compare with.
-    const changed: string[] = [];
-    if (isTauriRuntime()) {
-      for (const w of writes) {
-        let disk: string;
-        try {
-          disk = await backend.readFile(w.path);
-        } catch {
-          continue; // not there yet
-        }
-        if (changedOutsideStudio(relOf(w.path), disk, w.content)) changed.push(relOf(w.path));
-      }
-    }
-    if (changed.length) {
-      const one = changed.length === 1;
-      const answer = await askUser({
-        title: one ? `Replace ${changed[0]}?` : `Replace ${changed.length} files?`,
-        message:
-          `${changed.slice(0, 6).join(', ')}${changed.length > 6 ? ` and ${changed.length - 6} more` : ''} ` +
-          `${one ? 'was' : 'were'} changed outside Resource Studio. Saving replaces ${one ? 'it' : 'them'} with what Studio has now, ` +
-          `so anything added by hand in ${one ? 'that file' : 'those files'} is lost. Copy what you need first.`,
-        buttons: [
-          { id: 'cancel', label: 'Cancel', kind: 'primary' },
-          { id: 'replace', label: one ? 'Replace It' : 'Replace Them', kind: 'danger' },
-        ],
-      });
-      if (answer !== 'replace') return false;
-    }
-
-    for (const w of writes) await backend.saveFile(w.path, w.content);
-    if (resourceIsExisting.value) {
-      const manifestPath = `${base}${sep}fxmanifest.lua`;
-      try {
-        const existing = await backend.readFile(manifestPath);
-        const patched = scoutManifestPatch(existing);
-        if (patched) await backend.saveFile(manifestPath, patched);
-      } catch {
-        // resource without readable manifest — generated parts are still written
-      }
-    }
-    // The design itself, so opening this resource again brings every part back.
-    const firstSave = !lastStudioSavePath.value || lastStudioSavePath.value !== base;
-    await backend.saveFile(
-      [base, ...STUDIO_DESIGN_PATH].join(sep),
-      exportStudioDesign(writes.map((w) => ({ rel: relOf(w.path), content: w.content })))
-    );
-    markResourceSaved(base);
     lastStudioSavePath.value = base;
     studioDiskRevision.value++;
-    await reloadTabsFromDisk(writes.map((w) => w.path), 'Resource Studio');
-    await refreshWorkspace();
-    if (autoHmrOnSave.value) {
-      const luaTargets = [
-        ...Array.from(patchedFiles.keys()),
-        ...writes.map((w) => w.path),
-      ].filter((p) => p.toLowerCase().endsWith('.lua'));
-      const seenLua = new Set<string>();
-      for (const lp of luaTargets) {
-        if (seenLua.has(lp)) continue;
-        seenLua.add(lp);
-        try {
-          const latest = await backend.readFile(lp);
-          await backend.triggerHmrForFile(lp, latest, []);
-        } catch {
-          // ignore if server offline
-        }
+    await reloadTabsFromDisk(paths, 'Resource Studio');
+    await refreshWorkspace().catch(e => showToast(friendlyError(e), 'error'));
+    const target = paths.find(path => /\.(lua|html|js|css)$/i.test(path));
+    if (autoHmrOnSave.value && hmrStatus.value?.companion_connected && target) {
+      try {
+        const job = await backend.triggerHmrForFile(target, '', [], workspaceKind.value === 'resource' ? effectiveServerRoot.value : null);
+        if (job?.error) throw new Error(job.error);
+        await pollHmrState();
+      } catch (err) {
+        showToast(`Saved. Live Reload failed. ${friendlyError(err)}`, 'error');
+        return !studioHasUnsavedChanges.value;
       }
-      if (seenLua.size) await pollHmrState();
     }
-    showToast(
-      patchedFiles.size > 0
-        ? `Saved ${resourceName.value} (updated ${patchedFiles.size} of your own ${patchedFiles.size === 1 ? 'file' : 'files'}).${autoHmrOnSave.value ? ' Your changes reload in game when your server is connected.' : ''}`
-        : resourceIsExisting.value
-          ? `Saved ${resourceName.value}.${autoHmrOnSave.value ? ' Your changes reload in game when your server is connected.' : ''}`
-          : firstSave
-            ? `Created ${resourceName.value} with ${writes.length} files in your folder.`
-            : `Saved ${resourceName.value}.`
-    );
-    return true;
+    showToast(`Saved ${paths.length} files in ${resourceName.value}.`);
+    return !studioHasUnsavedChanges.value;
   } catch (err) {
-    showToast(`Could not save ${resourceName.value}. ${friendlyError(err)}`);
+    showToast(`Could not save ${resourceName.value}. ${friendlyError(err)}`, 'error');
     return false;
   } finally {
     studioSaving.value = false;
@@ -2383,11 +2353,49 @@ async function handleGitPulled() {
 
 /** Closing the app or restarting for an update: nothing unsaved is dropped without asking. */
 async function settleBeforeExit(): Promise<boolean> {
-  return (await settleUnsavedWork(tabs.value)) && (await confirmDiscardStudio());
+  if (pendingReview.value) {
+    showToast('Finish or discard the current proposal before closing.');
+    return false;
+  }
+  if (studioSaving.value || !(await settleUnsavedWork(tabs.value)) || !(await confirmDiscardStudio()) || !(await recovery.close())) return false;
+  await plugins.shutdown();
+  return true;
 }
 
-function askScoutAboutPart(part: ResourcePartId) {
-  pendingAgentPrompt.value = buildScoutPartPrompt(part);
+const agentAllScripts=ref(false)
+const agentTarget=computed(()=>activeTab.value?.kind==='studio'?
+  analysis.value?.resources.find(r=>resourcePath.value&&samePath(r.path,resourcePath.value))??null:activeFileResource.value)
+const agentScope=computed(()=>agentAllScripts.value?null:agentTarget.value)
+const agentDraft=computed(()=>activeTab.value?.kind==='studio'&&!resourcePath.value?resourceName.value:null)
+watch([workspaceRoot,()=>agentTarget.value?.path,agentDraft],()=>{agentAllScripts.value=false})
+const agentBuffers=computed(()=>tabs.value.filter(t=>t.kind==='code'&&agentScope.value&&isInsidePath(t.path,agentScope.value.path)))
+const {latest:studioTestResults,playRequest,testing:testingActivity}=usePlayTests()
+const canTestActivity=computed(()=>activeTab.value?.kind==='studio'&&!!interaction.value)
+async function runSimulator(action?:Parameters<typeof runLuaSimulator>[0]){
+  if(!canTestActivity.value||action)return runLuaSimulator(action)
+  activityRequest.value++
+  studioView.value='visual'
+  studioPart.value='overview'
+  await nextTick()
+  playRequest.value++
+}
+const agentVisual=computed(()=>{
+  if(activeTab.value?.kind!=='studio'||agentAllScripts.value||!rightDockOpen.value)return ''
+  const evidence=studioTestResults.value.slice(-4).map(({id,product,passed,summary,revision})=>({id,product,passed,summary,revision}))
+  const replay=resourcePath.value?replayRows(resourceName.value).slice(-20):[]
+  const trace=replay.length?'\nTest server observations, verify revision and wallet independently\n'+JSON.stringify(replay):''
+  return trace+buildScoutPartPrompt(studioPart.value).split('\nMy question:')[0]+(evidence.length?'\nSimulated actions with mocks\n'+JSON.stringify(evidence):'')
+})
+const liveEvidence=computed(()=>{
+  const status=liveStatus.value
+  if(!status?.id||!status.path||!agentScope.value||!isInsidePath(status.path,agentScope.value.path))return ''
+  return 'Debugger · '+status.phase+' · '+status.path+(status.pause?' at line '+status.pause.line:'')
+})
+function askScoutAboutPart(part: ResourcePartId, source?: 'play' | 'live') {
+  agentAllScripts.value=false
+  pendingAgentPrompt.value = source==='play' ? 'Explain the selected play test and what to try next.'
+    : source==='live' ? 'Explain the selected live replay and the first failed step.'
+    : 'Explain this '+part+' selection, its connections and what still needs testing.';
   rightTab.value = 'agent';
   rightDockOpen.value = true;
 }
@@ -2443,6 +2451,27 @@ function handleGenerateVisualNuiLua(luaCode: string) {
     activeTabId.value = id;
   }
   showToast('Opened client/nui_bridge.lua as a scratch file. It is the Lua that drives this interface.');
+}
+
+async function homeChange(r:ResourceInfo) {
+  if(!resourcePath.value||!samePath(resourcePath.value,r.path))await bindStudioResource(r)
+  if(resourcePath.value&&samePath(resourcePath.value,r.path)){
+    studioAllResources.value=false
+    studioView.value='visual'
+    openStudio('overview')
+  }
+}
+async function homeFix(r:ResourceInfo){
+  try{
+    const files=await backend.listWorkspaceFiles(r.path,5000)
+    const lua=files.find(f=>/\.lua$/i.test(f.path)&&!/(?:fxmanifest|__resource)\.lua$/i.test(f.path))
+    if(!lua){showToast('No Lua file found for '+r.name+'. Choose another script or inspect its files.');return}
+    await openFileByPath(lua.path)
+    await nextTick()
+    if(activeFileResource.value?.path!==r.path)return
+    simMode.value='resource'
+    await runSimulator()
+  }catch(e){showToast(friendlyError(e),'error')}
 }
 
 function openNewTabLauncher() {
@@ -2546,7 +2575,7 @@ function openGeneratedFileTab(payload: { path: string; name: string; content: st
 }
 
 function wireManifestAutomatically(opts: {
-  dbDriver?: 'oxmysql' | 'feathersql';
+  dbDriver?: import('@/core/studio/drivers').DbDriver;
   includeNui?: boolean;
   includeNuiBridge?: boolean;
   includeFlow?: boolean;
@@ -2576,7 +2605,7 @@ function wireManifestAutomatically(opts: {
   }
 
   const ensureInBlock = (blockName: string, entry: string) => {
-    if (src.includes(entry)) return;
+    if (src.includes("'"+entry+"'")||src.includes('"'+entry+'"')) return;
     const re = new RegExp(`${blockName}\\s*\\{`);
     if (re.test(src)) {
       src = src.replace(re, `${blockName} {\n    '${entry}',`);
@@ -2594,6 +2623,9 @@ function wireManifestAutomatically(opts: {
   if (opts.dbDriver === 'oxmysql') {
     ensureInBlock('server_scripts', '@oxmysql/lib/MySQL.lua');
     ensureInBlock('dependencies', 'oxmysql');
+  } else if (opts.dbDriver === 'feather-mysql') {
+    ensureInBlock('server_scripts', '@feather-mysql/lib/DB.lua');
+    ensureInBlock('dependencies','feather-mysql');
   } else if (opts.dbDriver === 'feathersql') {
     ensureInBlock('dependencies', 'feather-sql');
   }
@@ -2635,7 +2667,8 @@ function openSettingsTab(section: SettingsSection = 'setup') {
 function closeTab(id: string) {
   const idx = tabs.value.findIndex((t) => t.id === id);
   if (idx === -1) return;
-  tabs.value.splice(idx, 1);
+  const [removed] = tabs.value.splice(idx, 1);
+  if (removed.kind === 'code') void nextTick(() => forgetDocument(removed.path));
   if (splitTabId.value === id) {
     splitTabId.value = null;
     splitDiffMode.value = false;
@@ -2643,6 +2676,36 @@ function closeTab(id: string) {
   if (activeTabId.value === id) {
     activeTabId.value = tabs.value[Math.max(0, idx - 1)]?.id ?? '';
   }
+}
+
+watch(shopRequested,async()=>{
+  try{
+    if(interaction.value?.recipe!=='shop'){
+      if(!interaction.value && !nuiDesignWidgets.value.length && !flowNodes.value.some(n=>n.kind==='trigger_nui')){
+        addActivity('shop')
+      }else{
+        const answer=await askUser({
+          title:'Start a connected shop?',
+          message:'The shop uses its own menu and purchase handler. Start a separate draft to keep the current files intact.',
+          buttons:[{id:'cancel',label:'Keep editing'},{id:'shop',label:'New shop draft',kind:'primary'}]
+        })
+        if(answer!=='shop'||!(await confirmDiscardStudio()))return
+        startActivity(resourceName.value+'-shop','shop','standalone')
+      }
+    }
+    studioView.value='visual'
+    studioAllResources.value=false
+    openStudio('overview')
+  }catch(e){showToast(friendlyError(e),'error')}
+})
+
+async function beginActivity(request:{name:string;recipe:Recipe;framework:Framework}){
+  if(!(await confirmDiscardStudio()))return
+  startActivity(request.name,request.recipe,request.framework)
+  studioAllResources.value=false
+  studioPreferredFile.value=null
+  studioView.value='visual'
+  openStudio('overview')
 }
 
 async function handleResourceCreated(res: ScaffoldResult) {
@@ -2723,6 +2786,10 @@ async function settleUnsavedWork(closing: OpenTab[]): Promise<boolean> {
   const files = unsaved.filter((t) => !isScratch(t));
   const scratch = unsaved.filter(isScratch);
 
+  if (scratch.length && (files.length || scratch.length > 1)) {
+    for (const tab of scratch) if (!(await settleUnsavedWork([tab]))) return false;
+    return settleUnsavedWork(files);
+  }
   if (!files.length) {
     const one = scratch.length === 1;
     const canSaveAs = one && isTauriRuntime();
@@ -2763,7 +2830,7 @@ async function settleUnsavedWork(closing: OpenTab[]): Promise<boolean> {
   if (answer === 'discard') return true;
   if (answer !== 'save') return false;
   for (const tab of files) {
-    if (!(await saveTab(tab, { quiet: true }))) return false;
+    if (!(await saveTab(tab, { quiet: true })) || isUnsaved(tab)) return false;
   }
   return true;
 }
@@ -2813,7 +2880,12 @@ async function saveScratchAs(tab: OpenTab): Promise<boolean> {
   if (!target) return false;
   const text = tab.content;
   try {
-    await backend.saveFile(target, text);
+    const other = tabs.value.find(t => t !== tab && t.kind === 'code' && samePath(t.path, target!));
+    if (other && isUnsaved(other)) {
+      showToast('This file already has unsaved changes in another tab. Save those changes first.', 'error');
+      return false;
+    }
+    await backend.saveFile(target, text, await backend.readOptional(target));
   } catch (err) {
     showToast(`Could not save to ${target}. ${friendlyError(err)}`);
     return false;
@@ -2842,6 +2914,10 @@ async function saveScratchAs(tab: OpenTab): Promise<boolean> {
 async function saveTab(tab: OpenTab | null | undefined, opts: { quiet?: boolean } = {}): Promise<boolean> {
   if (!tab || tab.kind !== 'code') return false;
   if (isScratch(tab)) return saveScratchAs(tab);
+  if (liveStatus.value?.path===tab.path) {
+    showToast('Detach the live debugger before saving the attached script.', 'error');
+    return false;
+  }
 
   let text = tab.content;
   if (prefs.formatOnSave) {
@@ -2857,11 +2933,18 @@ async function saveTab(tab: OpenTab | null | undefined, opts: { quiet?: boolean 
     }
   }
 
+  let expected: string | null = null;
   // Has something else changed the file since it was opened? (Git, another editor, server tools.)
   // Only the desktop app can read the disk; in a browser there is nothing to compare with.
   if (isTauriRuntime()) {
     try {
-      const disk = splitEol(await backend.readFile(tab.path)).text;
+      expected = await backend.readOptional(tab.path);
+      if (expected === null) {
+        const answer = await askUser({ title: 'File removed', message: `${tab.name} is missing. Recreate it?`,
+          buttons: [{id:'cancel',label:'Cancel'}, {id:'create',label:'Recreate',kind:'primary'}] });
+        if (answer !== 'create') return false;
+      }
+      const disk = expected === null ? tab.savedContent : splitEol(expected).text;
       if (disk !== tab.savedContent && disk !== text) {
         const answer = await askUser({
           title: `${tab.name} changed on disk`,
@@ -2880,24 +2963,27 @@ async function saveTab(tab: OpenTab | null | undefined, opts: { quiet?: boolean 
         }
         if (answer !== 'mine') return false;
       }
-    } catch {
-      // New, deleted or unreadable on disk: nothing to compare with.
+    } catch (error) {
+      showToast(friendlyError(error), 'error');
+      return false;
     }
   }
 
   try {
-    await backend.saveFile(tab.path, withEol(tab, text));
+    await backend.saveFile(tab.path, withEol(tab, text), expected);
     tab.savedContent = text;
+    plugins.saved({ ...tab, content: text });
     nuiReloadNonce.value++;
     // Live 2-way sync: keep Studio's Map & Interface synced when hand-editing files in the bound resource
     if (resourcePath.value) {
       const rPrefix = resourcePath.value.replace(/\\/g, '/').toLowerCase() + '/';
       const tNorm = tab.path.replace(/\\/g, '/').toLowerCase();
       if (tNorm.startsWith(rPrefix)) {
+        if (isGeneratedFile(tab.path)) studioDiskRevision.value++;
         if (tNorm.endsWith('.html')) {
           boundResourceHtml.value = text;
           boundResourceHtmlPath.value = tab.path;
-        } else if (tNorm.endsWith('.lua') && !studioHasUnsavedChanges.value) {
+        } else if (tNorm.endsWith('.lua') && !isGeneratedFile(tab.path) && !studioHasUnsavedChanges.value) {
           const kept = mapFeatures.value.filter(
             (f) => f.source?.filePath.replace(/\\/g, '/').toLowerCase() !== tNorm
           );
@@ -2955,31 +3041,14 @@ async function saveActiveTab() {
 }
 
 // ---------- Tier 4 Lua 5.4 Simulator & FXServer Controls ----------
-async function runSimulator() {
-  const tab = activeTab.value;
-  if (!tab || tab.kind !== 'code' || !tab.path.toLowerCase().endsWith('.lua')) {
-    showToast('Open a Lua file to run it in the simulator.');
-    return;
-  }
-  simulating.value = true;
-  bottomTab.value = 'simulator';
-  bottomPanelOpen.value = true;
-  try {
-    simResult.value = await backend.simulateLua(tab.path, tab.content);
-    showToast(
-      simResult.value.ok
-        ? `${tab.name} ran with no errors.`
-        : `${tab.name} stopped on a Lua error. See the Simulator panel.`
-    );
-  } catch (err) {
-    showToast(`Could not run ${tab.name} in the simulator. ${friendlyError(err)}`);
-  } finally {
-    simulating.value = false;
-  }
-}
-
 // Which page of Git & Release is showing. Lives here so Settings can deep-link straight to "Connect GitHub".
 const gitView = ref<GitView>('git');
+const releaseTarget = ref<string|null>(null)
+const releaseChanges = shallowRef<string[]>([])
+const releaseDirty = computed(()=>[
+  ...tabs.value.filter(isUnsaved).map(t=>t.path),
+  ...(resourcePath.value && studioHasUnsavedChanges.value ? [resourcePath.value] : [])
+])
 function openGitSetup(view: GitView = 'setup') {
   gitView.value = view === 'scripts' ? 'scripts' : 'setup';
   openGitReleaseTab();
@@ -2991,7 +3060,19 @@ async function openScriptAsGitWorkspace(path: string) {
   if (workspaceRoot.value === path) openGitSetup('setup');
 }
 
+async function openShip() {
+  if (activeTab.value?.kind === 'studio' && !resourcePath.value) {
+    // A draft has no package path. Review its first save before choosing a target.
+    if (!await saveStudioResource() || !resourcePath.value) return
+  }
+  gitView.value = 'release'
+  openGitReleaseTab()
+}
+
 function openGitReleaseTab() {
+  if(activeTab.value?.kind!=='git'){
+    releaseTarget.value=activeTab.value?.kind==='studio'?resourcePath.value:activeFileResource.value?.path??null
+  }
   const existing = tabs.value.find((t) => t.kind === 'git');
   if (existing) {
     activeTabId.value = existing.id;
@@ -3109,6 +3190,11 @@ async function handleGoToDefinition(payload: { token: string; lineText: string }
       return;
     }
 
+    const indexed=analysis.value?.symbols?.find(s=>s.kind==='function' && (s.name===token || s.name.split(/[.:]/).pop()===cleanIdent));
+    if (indexed) {
+      await openFileByPath(indexed.file_path,indexed.line);
+      return;
+    }
     // 4. Cross-workspace Lua function / export definition search
     if (workspaceRoot.value) {
       try {
@@ -3224,6 +3310,7 @@ async function pollHmrState() {
   }
   if (logs.length) lastSeenHmrLine = key(logs[logs.length - 1]);
   hmrLogs.value = logs;
+  recordTraces(logs,effectiveServerRoot.value||workspaceRoot.value||'')
 }
 
 async function installScoutHmr() {
@@ -3419,10 +3506,11 @@ async function undoLastReplace() {
   const last = lastReplace.value;
   if (!last) return;
   try {
-    const restored = await backend.revertCheckpoints(last.ids);
-    lastReplace.value = null;
+    const { restored, failed } = await backend.revertCheckpoints(last.ids);
+    lastReplace.value = failed.length ? { ...last, ids: failed.map(([id]) => id), files: failed.length } : null;
     await reloadTabsFromDisk(restored, 'Undoing the replace');
-    showToast(`Put ${restored.length} ${restored.length === 1 ? 'file' : 'files'} back the way ${restored.length === 1 ? 'it was' : 'they were'}.`);
+    if (failed.length) showToast(`Restored ${restored.length} files. ${failed.length} still pending. ${failed[0][1]}`, 'error');
+    else showToast(`Restored ${restored.length} files.`);
     await runGlobalSearch();
   } catch (err) {
     showToast(`Could not undo the replace. ${friendlyError(err)}`);
@@ -3543,9 +3631,9 @@ function startResize(pane: 'left' | 'right' | 'bottom', ev: PointerEvent) {
 
   function onMove(e: PointerEvent) {
     if (pane === 'left') {
-      sidebarWidth.value = Math.min(480, Math.max(200, origLeft + (e.clientX - startX)));
+      sidebarWidth.value = Math.min(480, Math.max(200, origLeft + (mirrorLayout.value ? -1 : 1) * (e.clientX - startX)));
     } else if (pane === 'right') {
-      rightDockWidth.value = Math.min(520, Math.max(240, origRight - (e.clientX - startX)));
+      rightDockWidth.value = Math.min(520, Math.max(240, origRight - (mirrorLayout.value ? -1 : 1) * (e.clientX - startX)));
     } else if (pane === 'bottom') {
       bottomHeight.value = Math.min(440, Math.max(110, origBottom - (e.clientY - startY)));
     }
@@ -3578,7 +3666,6 @@ function handleSelectSymbol(entry: RedLookupEntry) {
 
 const cmdPaletteOpen = ref(false);
 const cmdPaletteMode = ref<'commands' | 'files'>('commands');
-const indexedQuickFiles = ref<QuickFileItem[]>([]);
 
 function flattenFileTree(nodes: FileNode[], root: string | null, out: QuickFileItem[] = []): QuickFileItem[] {
   const normRoot = root ? root.replace(/\\/g, '/').replace(/\/$/, '') + '/' : '';
@@ -3605,7 +3692,75 @@ const quickFiles = computed<QuickFileItem[]>(() =>
     : flattenFileTree(fileTree.value, workspaceRoot.value)
 );
 
+const { pendingReview, finishReview, commitReview, review } = useReview(
+  workspaceRoot,
+  tabs,
+  async paths => {
+    await reloadTabsFromDisk(paths, 'Review');
+    for (const path of paths) {
+      const tab = tabs.value.find(t => t.kind === 'code' && samePath(t.path, path));
+      if (tab) plugins.saved({ ...tab, content: tab.savedContent });
+    }
+    await refreshWorkspace();
+  },
+  text => showToast(text, 'error')
+);
+useWorkspaceWatch(workspaceRoot, async paths => {
+  await reloadTabsFromDisk(paths, 'An external change');
+  studioDiskRevision.value++;
+  await refreshWorkspace();
+}, e => showToast('File watcher · ' + friendlyError(e), 'error'));
+function showTools(name = 'Symbols') {
+  bottomPanelOpen.value = true;
+  bottomHeight.value = Math.max(bottomHeight.value, name === 'Plugins' || name === 'Live Debug' ? 320 : 260);
+  bottomTab.value = 'tools';
+  toolAction.value = { name };
+}
+const { status: liveStatus, currentLine: liveLine, shortcut: liveShortcut } = useLiveDebugger(
+  workspaceRoot, activeTab, breakpoints, tabs, (path, line) => {
+    codeViewMode.value = 'editor';
+    showTools('Live Debug');
+    if (line) void openFileByPath(path, line);
+  }
+);
+const plugins = usePlugins(
+  workspaceRoot, activeTab, cursorPos, liveStatus, pluginDiagnostics, review, () => showTools('Plugins'), showToast
+);
+function toggleBreakpoint(line=cursorPos.value.line) {
+  const tab=activeTab.value;
+  if (!tab || !tab.path.toLowerCase().endsWith('.lua')) return showToast('Open a Lua file first.');
+  const lines=new Set(breakpoints.value[tab.path]);
+  if (!lines.delete(line)) {
+    if (lines.size >= MAX_BREAKPOINTS) return showToast('A file supports up to 128 breakpoints.');
+    lines.add(line);
+  }
+  breakpoints.value[tab.path]=[...lines].sort((a,b)=>a-b);
+  if (liveStatus.value?.id) showTools('Live Debug');
+  else if (bottomTab.value!=='tools' || !bottomPanelOpen.value) showTools('Debug');
+}
+const layoutColumns=computed(()=>{
+  const explorer=leftSidebarOpen.value ? sidebarWidth.value+railWidth.value-44 : railWidth.value;
+  const side=`${explorer}px`;
+  const dock=`${rightDockOpen.value ? rightDockWidth.value : 0}px`;
+  const left=leftSidebarOpen.value?'4px':'0px';
+  const right=rightDockOpen.value?'4px':'0px';
+  return (mirrorLayout.value ? [dock,right,'minmax(0,1fr)',left,side] : [side,left,'minmax(0,1fr)',right,dock]).join(' ');
+});
+function preset(mode:string) {
+  leftSidebarOpen.value=mode!=='Compact';
+  rightDockOpen.value=mode==='Scout';
+  bottomPanelOpen.value=mode==='Debug';
+  if (mode==='Debug') showTools('Debug');
+  if (mode==='Scout') rightTab.value='agent';
+}
 const ideCommands = computed<IdeCommand[]>(() => [
+  ...plugins.commands.value,
+  ...['Symbols','History','Activity','Debug','Live Debug','References','Rename','Terminal','Plugins'].map(name=>({
+    id:'tools-'+name,category:'Workspace',label:name==='References'?'Find Lua References':name==='Rename'?'Rename Lua Symbol':name==='Terminal'?'Open or Restart Terminal':'Show '+name,run:()=>showTools(name),
+  })),
+  ...['Compact','Code','Debug','Scout'].map(name=>({id:'layout-'+name,category:'View',label:name+' Layout',run:()=>preset(name)})),
+  {id:'mirror',category:'View',label:'Swap Side Panels',run:()=>{mirrorLayout.value=!mirrorLayout.value;}},
+  {id:'breakpoint',category:'Editor',label:'Toggle Lua Breakpoint',shortcut:'F9',run:toggleBreakpoint},
   { id: 'format', category: 'Editor', label: 'Tidy Code', shortcut: getShortcutKeys('format'), run: () => formatActiveTab() },
   {
     id: 'toggle-format-save',
@@ -3720,7 +3875,7 @@ const ideCommands = computed<IdeCommand[]>(() => [
   { id: 'split', category: 'Editor', label: splitTabId.value ? 'Close Split Editor' : 'Split Editor', shortcut: getShortcutKeys('splitEditor'), run: () => toggleSplitEditor() },
   { id: 'nui-split', category: 'RedM', label: 'Preview This Interface Side by Side', run: () => openNuiSplitSideBySide() },
   { id: 'zen', category: 'View', label: isZenMode.value ? 'Exit Focus Mode' : 'Enter Focus Mode', shortcut: getShortcutKeys('zenMode'), run: () => toggleZenMode() },
-  { id: 'toggle-left', category: 'View', label: 'Show or Hide the Side Panel', shortcut: getShortcutKeys('toggleSidebar'), run: () => (leftSidebarOpen.value = !leftSidebarOpen.value) },
+  { id: 'toggle-left', category: 'View', label: 'Show or Hide the Side Panel', shortcut: getShortcutKeys('toggleSidebar'), run: toggleSidePanel },
   { id: 'toggle-bottom', category: 'View', label: 'Show or Hide the Bottom Panel', shortcut: getShortcutKeys('toggleConsole'), run: () => (bottomPanelOpen.value = !bottomPanelOpen.value) },
   { id: 'settings-ai', category: 'Settings', label: 'Open Settings', shortcut: getShortcutKeys('openSettings'), run: () => openSettingsTab() },
   { id: 'settings-models', category: 'Settings', label: 'Set Up Models for Scout', run: () => openSettingsTab('ai') },
@@ -3729,6 +3884,13 @@ const ideCommands = computed<IdeCommand[]>(() => [
 ]);
 
 function onGlobalKeydown(ev: KeyboardEvent) {
+  if (pendingReview.value || studioPreview.value || confirmState.open) return;
+  if (liveShortcut(ev)) return;
+  if (ev.key === 'F9' && !ev.repeat && !ev.altKey && !ev.ctrlKey && !ev.shiftKey && !ev.metaKey && !cmdPaletteOpen.value && !paletteOpen.value) {
+    ev.preventDefault();
+    toggleBreakpoint();
+    return;
+  }
   if (matchesShortcut(ev, 'openFolder')) {
     ev.preventDefault();
     pickWorkspace();
@@ -3760,14 +3922,7 @@ function onGlobalKeydown(ev: KeyboardEvent) {
     }
   } else if (matchesShortcut(ev, 'toggleSidebar')) {
     ev.preventDefault();
-    if (inVisualStudio.value) {
-      // Visual has no side panel: open the project beside the code instead.
-      studioView.value = 'split';
-      leftView.value = 'explorer';
-      leftSidebarOpen.value = true;
-      return;
-    }
-    leftSidebarOpen.value = !leftSidebarOpen.value;
+    toggleSidePanel();
   } else if (matchesShortcut(ev, 'toggleConsole')) {
     ev.preventDefault();
     bottomPanelOpen.value = !bottomPanelOpen.value;
@@ -3961,7 +4116,17 @@ let unlistenOpenFolder: UnlistenFn | null = null;
 let unlistenDragDrop: UnlistenFn | null = null;
 let unlistenCloseRequested: UnlistenFn | null = null;
 const osDragHover = ref(false);
+const recovery = useRecovery(tabs, activeTabId, splitTabId, workspaceRoot, breakpoints, text => showToast(text, text.startsWith('Recovered') ? 'info' : 'error'));
 const LAYOUT_STORAGE_KEY = 'scout_ide_layout_v1';
+useScriptLayout(() => activeFileResource.value?.path, {
+  sidebarWidth, rightDockWidth, bottomHeight, mirror: mirrorLayout,
+  left:leftSidebarOpen, right:rightDockOpen, bottom:codePanel, rightTab, bottomTab,
+});
+const agentOpened = ref(false);
+watch(() => rightDockOpen.value && rightTab.value === 'agent', visible => {
+  if (visible) agentOpened.value = true
+}, { flush: 'post' });
+
 
 function saveLayoutState() {
   try {
@@ -3972,6 +4137,10 @@ function saveLayoutState() {
         rightDockWidth: rightDockWidth.value,
         bottomHeight: bottomHeight.value,
         lastWorkspace: workspaceRoot.value,
+        mirror: mirrorLayout.value,
+        panels:savedPanelsBeforeStudio
+          ? [savedPanelsBeforeStudio.left,savedPanelsBeforeStudio.right,savedPanelsBeforeStudio.bottom]
+          : [leftSidebarOpen.value,rightDockOpen.value,codePanel.value],
       })
     );
   } catch {
@@ -3979,7 +4148,7 @@ function saveLayoutState() {
   }
 }
 
-watch([sidebarWidth, rightDockWidth, bottomHeight, workspaceRoot], () => {
+watch([sidebarWidth, rightDockWidth, bottomHeight, workspaceRoot,mirrorLayout,leftSidebarOpen,rightDockOpen,bottomPanelOpen], () => {
   saveLayoutState();
 });
 
@@ -4004,10 +4173,15 @@ onMounted(async () => {
 
   window.addEventListener('keydown', onGlobalKeydown);
   window.addEventListener('click', onGlobalClick);
+  if (window.innerWidth<1120) rightDockOpen.value=false;
   // Restore persisted panel geometry
   try {
     const saved = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY) || 'null');
     if (saved) {
+      mirrorLayout.value=saved.mirror===true;
+      if (Array.isArray(saved.panels) && saved.panels.length===3 && saved.panels.every((p:unknown)=>typeof p==='boolean')) {
+        [leftSidebarOpen.value,rightDockOpen.value,codePanel.value]=saved.panels;
+      }
       if (typeof saved.sidebarWidth === 'number') sidebarWidth.value = Math.min(460, Math.max(190, saved.sidebarWidth));
       if (typeof saved.rightDockWidth === 'number') rightDockWidth.value = Math.min(540, Math.max(240, saved.rightDockWidth));
       if (typeof saved.bottomHeight === 'number') bottomHeight.value = Math.min(440, Math.max(120, saved.bottomHeight));
@@ -4071,6 +4245,7 @@ onMounted(async () => {
   bootMessage.value = st ? `RedLookup data is ready (${st.total.toLocaleString()} entries)` : 'Ready';
   const elapsed = performance.now() - bootStart;
   window.setTimeout(() => (booting.value = false), Math.max(0, 650 - elapsed));
+  await recovery.restore(prefs.reopenLastWorkspace).catch(err => showToast(friendlyError(err), 'error'));
   await pollHmrState().catch(() => undefined);
   hmrPollInterval = window.setInterval(() => pollHmrState().catch(() => undefined), 2500);
 });
@@ -4091,6 +4266,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="workbench">
+    <ChangeReview v-if="studioPreview" preview-only :root="studioPreview.root" source="Studio" :edits="studioPreview.edits" :commit="commitReview" @accept="finishStudioPreview(true)" @done="finishStudioPreview(false)" />
+    <ChangeReview v-if="pendingReview" :proof="pendingReview.guard?.proof" :recheck="pendingReview.guard?.recheck" :root="pendingReview.root" :source="pendingReview.source" :edits="pendingReview.edits" :commit="commitReview" @done="finishReview" />
     <!-- Native OS Drag-and-Drop Overlay -->
     <div v-if="osDragHover" class="os-drop-overlay">
       <div class="os-drop-card">
@@ -4342,7 +4519,7 @@ onBeforeUnmount(() => {
             v-for="fw in analysis.frameworks.slice(0, 2)"
             :key="fw.id"
             class="fw-pill"
-            :title="fw.resources.join(', ')"
+            :title="[fw.version_hint,...fw.resources].filter(Boolean).join(', ')"
           >
             {{ fw.label }} <span class="fw-count">{{ fw.resources.length }}</span>
           </span>
@@ -4357,7 +4534,6 @@ onBeforeUnmount(() => {
       <button
         class="command-center"
         :title="`Search natives and assets${keyHint('redlookup')}. Go to a file${keyHint('quickOpen')}. Run a command${keyHint('commandPalette')}.`"
-        aria-label="Search natives, assets and files"
         @click="paletteOpen = true"
       >
         <Search :size="13" />
@@ -4370,19 +4546,19 @@ onBeforeUnmount(() => {
         <button
           class="run-btn"
           :class="{ busy: simulating }"
-          :disabled="simulating || !canSimulateActive"
-          :aria-busy="simulating"
-          aria-label="Run in Simulator"
-          :title="
+          :disabled="simulating || (canTestActivity ? testingActivity : !canSimulateActive)"
+          :aria-busy="simulating || testingActivity"
+          :aria-label="simulating || testingActivity ? 'Running' : canTestActivity?'Run activity test':'Run in Simulator'"
+          :title="canTestActivity ? 'Run the selected local play test.'+keyHint('simulate') :
             canSimulateActive
-              ? `Run this Lua file in the simulator. No game needed.${keyHint('simulate')}`
+              ? `Run the selected simulation scope locally.${keyHint('simulate')}`
               : 'Open a Lua file to run it in the simulator.'
           "
-          @click="runSimulator"
+          @click="runSimulator()"
         >
           <RefreshCw v-if="simulating" :size="12" class="spin" />
           <Play v-else :size="12" />
-          <span class="run-label">{{ simulating ? 'Running' : 'Run in Simulator' }}</span>
+          <span class="run-label">{{ simulating || testingActivity ? 'Running' : canTestActivity?'Run activity test':'Run in Simulator' }}</span>
         </button>
 
         <!-- Shown once the helper resource is on the server: before that there is nothing to switch on or off. -->
@@ -4416,7 +4592,7 @@ onBeforeUnmount(() => {
             aria-label="Side panel"
             :aria-pressed="leftSidebarOpen"
             :title="`Side panel${keyHint('toggleSidebar')}`"
-            @click="leftSidebarOpen = !leftSidebarOpen"
+            @click="toggleSidePanel"
           >
             <PanelLeft :size="14" />
           </button>
@@ -4457,10 +4633,10 @@ onBeforeUnmount(() => {
     <!-- Main Resizable 3-Pane IDE Body (the labelled rail stays put even when the side panel is closed) -->
     <div
       class="main-grid"
-      :class="{ resizing: draggingPane !== null }"
+      :class="{ resizing: draggingPane !== null, mirror:mirrorLayout }"
       :style="{
         '--rail-w': `${railWidth}px`,
-        gridTemplateColumns: `${leftSidebarOpen ? sidebarWidth + railWidth - 44 : railWidth}px ${leftSidebarOpen ? 4 : 0}px minmax(0, 1fr) ${rightDockOpen ? 4 : 0}px ${rightDockOpen ? rightDockWidth : 0}px`,
+        gridTemplateColumns: layoutColumns,
       }"
     >
       <!-- Left Activity Rail + Independently Collapsible Explorer/Side Drawer -->
@@ -4503,7 +4679,7 @@ onBeforeUnmount(() => {
             aria-label="Ship"
             :aria-current="activeTab?.kind === 'git' ? 'page' : undefined"
             title="Ship: Git, escrow check, and release zip packager"
-            @click="openGitReleaseTab"
+            @click="openShip"
           >
             <GitBranch :size="18" />
             <span class="rail-label">Ship</span>
@@ -4522,7 +4698,7 @@ onBeforeUnmount(() => {
         </nav>
 
         <!-- Fixed min-width: while the panel animates open, content is clipped instead of re-wrapping word by word -->
-        <div v-if="leftSidebarOpen && !inVisualStudio" class="side-panel" :style="{ minWidth: `${sidebarWidth - 45}px` }">
+        <div v-if="leftSidebarOpen && (!inVisualStudio || leftView !== 'explorer')" class="side-panel" :style="{ minWidth: `${sidebarWidth - 45}px` }">
           <!-- Unified Project View (Resources + Files) -->
           <template v-if="leftView === 'explorer'">
             <div class="side-head">
@@ -4610,7 +4786,7 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-if="!workspaceRoot" class="side-welcome">
-              <Scout v-if="prefs.scoutVisibility === 'lively'" :size="40" mood="idle" />
+              <Scout v-if="prefs.scoutVisibility === 'lively' && activeTab?.kind!=='launcher'" :size="40" mood="idle" />
               <p class="side-hint">Open your server folder to see your files here, or start a new resource.</p>
               <button class="btn-primary full" @click="pickWorkspace">
                 <FolderOpen :size="14" /> Open Folder
@@ -4622,6 +4798,8 @@ onBeforeUnmount(() => {
                 <Blocks :size="14" /> Open Resource Studio
               </button>
 
+              <button class="btn-ghost full" @click="showTools('Debug')">Try Lua debugger playback</button>
+              <p class="side-hint">Select a Lua line and press F9 to add a breakpoint. Open Tools for history, symbols, and the terminal.</p>
               <div v-if="recentWorkspaces.length" class="detected-list">
                 <div class="sub-head">Recent</div>
                 <button
@@ -5037,23 +5215,7 @@ onBeforeUnmount(() => {
             <div class="side-head">
               <span>Snippets</span>
             </div>
-            <div class="snippet-scroll">
-              <div v-for="fw in frameworkPacks.frameworks" :key="fw.id" class="fw-group">
-                <div class="fw-group-title">{{ fw.name }}</div>
-                <button
-                  v-for="snip in fw.snippets"
-                  :key="snip.title"
-                  class="snip-card"
-                  @click="insertSnippet(snip.code)"
-                >
-                  <div class="snip-top">
-                    <span>{{ snip.title }}</span>
-                    <span class="ctx-badge" :class="`ctx-${snip.context}`" :title="ctxTitle(snip.context)">{{ ctxShort(snip.context) }}</span>
-                  </div>
-                  <span class="muted">Click to insert it at your cursor</span>
-                </button>
-              </div>
-            </div>
+            <FrameworkSnippets :frameworks="analysis?.frameworks??[]" @insert="insertSnippet" />
           </template>
         </div>
       </aside>
@@ -5084,6 +5246,8 @@ onBeforeUnmount(() => {
                 :key="tab.id"
                 class="tab"
                 role="tab"
+                aria-keyshortcuts="Delete Control+w"
+                aria-description="Press Delete to close this tab."
                 :aria-selected="tab.id === activeTabId"
                 :aria-label="tabA11yName(tab)"
                 :tabindex="tab.id === activeTabId ? 0 : -1"
@@ -5122,16 +5286,12 @@ onBeforeUnmount(() => {
                   aria-label="unsaved changes"
                   title="Unsaved changes"
                 ></span>
-                <!-- Not a separate Tab stop: from the keyboard a tab is closed with Delete or Ctrl+W. -->
-                <button
-                  class="tab-close"
-                  tabindex="-1"
-                  title="Close"
-                  :aria-label="`Close ${tab.name}`"
-                  @click.stop="requestCloseTabs([tab.id])"
-                >
+                <!-- One accessible control per tab. The pointer shortcut and
+                     the tab's Delete command perform the same close action. -->
+                <span class="tab-close" aria-hidden="true" title="Close (Delete)"
+                  @click.stop="requestCloseTabs([tab.id])">
                   <X :size="12" />
-                </button>
+                </span>
               </div>
             </div>
             <button class="new-tab-btn" title="New tab" aria-label="New tab" @click="openNewTabLauncher">
@@ -5310,6 +5470,8 @@ onBeforeUnmount(() => {
               <button
                 class="crumb-pill"
                 :class="{ active: codeViewMode === 'diff', dirty: activeTab.content !== activeTab.savedContent }"
+                aria-label="Changes"
+                :aria-pressed="codeViewMode === 'diff'"
                 :title="`${activeTab.content !== activeTab.savedContent ? 'This file has unsaved changes. ' : ''}Compare with the last saved version${keyHint('visualDiff')}`"
                 @click="codeViewMode = codeViewMode === 'diff' ? 'editor' : 'diff'"
               >
@@ -5351,8 +5513,8 @@ onBeforeUnmount(() => {
               :file-name="checkpointDiff.path.split(/[\\/]/).pop() || checkpointDiff.path"
               :original="checkpointDiff.before_content"
               :modified="checkpointDiff.after_content"
-              original-label="Before Scout's edit"
-              modified-label="After Scout's edit"
+              original-label="Before this change"
+              modified-label="Current file on disk"
               @close="checkpointDiff = null"
               @revert="revertActiveCheckpointDiff"
             />
@@ -5381,6 +5543,10 @@ onBeforeUnmount(() => {
               <CodeMirrorEditor
                 v-else
                 :key="activeTab.id"
+                :live-line="liveLine"
+                :breakpoints="breakpoints[activeTab.path] ?? emptyBreakpoints"
+                @breakpoint="toggleBreakpoint"
+                @breakpoints-moved="(path, lines) => breakpoints[path] = lines"
                 ref="editorRef"
                 v-model="activeTab.content"
                 :file-path="activeTab.path"
@@ -5394,7 +5560,7 @@ onBeforeUnmount(() => {
                 @accept-ghost="ghostText = null"
                 @dismiss-ghost="ghostText = null"
                 @select-symbol="handleSelectSymbol"
-                @cursor-change="cursorPos = $event"
+                @cursor-change="cursorPos = $event; recovery.schedule()"
                 @context-menu="openEditorContextMenu"
                 @goto-definition="handleGoToDefinition"
               />
@@ -5513,13 +5679,18 @@ onBeforeUnmount(() => {
             :disk-revision="studioDiskRevision"
             :workspace-root="workspaceRoot"
             :saving="studioSaving"
+            :can-undo="!!lastStudioCheckpoint" @undo="undoStudioSave"
             :confirm-discard="confirmDiscardStudio"
             @ask-scout="askScoutAboutPart"
             @open-files="openStudioFiles"
+            @jump="openTraceSource"
             @open-disk-file="openFileByPath($event)"
-            @save-disk-file="handleSaveStudioDiskFile"
+            :disk-tab="studioDocument" @edit-disk-file="editStudioDocument"
+            @save-disk-file="saveTab(studioDocument($event))"
             @select-symbol="selectedEntry = $event; rightTab = 'inspector'; rightDockOpen = true"
             @select-all-resources="selectAllResourcesInStudio"
+            :has-original="!!practiceOriginal" @practice="copyForPractice" @original="returnFromPractice"
+            @scan="bindStudioResource($event,false,true)"
             @bind="studioAllResources = false; bindStudioResource($event)"
             @save="saveStudioResource"
           >
@@ -5551,6 +5722,7 @@ onBeforeUnmount(() => {
               embedded
               :resource-name="resourceName || 'scout_resource'"
               @open-source="openFlowSource"
+              @debug-step="inspectLogicStep"
               @open-generated-file="openGeneratedFileTab"
               @wire-manifest="wireManifestAutomatically({ dbDriver: $event.dbDriver, includeNui: $event.includeNui, includeFlow: true })"
               @toast="showToast"
@@ -5610,6 +5782,9 @@ onBeforeUnmount(() => {
           <GitReleaseTab
             v-else-if="activeTab?.kind === 'git'"
             v-model:view="gitView"
+            :preferred-target="releaseTarget"
+            :changed-paths="releaseChanges"
+            :dirty-paths="releaseDirty"
             :workspace-root="workspaceRoot"
             :resources="analysis?.resources ?? []"
             @open-file="openFileByPath"
@@ -5621,6 +5796,7 @@ onBeforeUnmount(() => {
           <SettingsTab
             v-else-if="activeTab?.kind === 'settings'"
             :initial-section="activeTab.settingsSection ?? 'setup'"
+            :resources="analysis?.resources"
             :stats="stats"
             :workspace-root="workspaceRoot"
             :auto-hmr-on-save="autoHmrOnSave"
@@ -5634,59 +5810,11 @@ onBeforeUnmount(() => {
             @toast="showToast"
           />
 
-          <!-- New Tab: two plain questions — where do you want to start, and what do you want to build?
-               The build cards ARE the Studio parts (same names, hints and icons), so nothing has two names. -->
-          <div v-else class="launcher">
-            <div class="launcher-inner">
-              <Scout :size="48" mood="idle" />
-              <h2 class="empty-heading">What do you want to build?</h2>
-
-              <section class="launch-group">
-                <h3 class="launch-label">Start</h3>
-                <div class="launcher-grid">
-                  <button class="launch-card" @click="pickWorkspace">
-                    <FolderOpen :size="18" class="acc-icon" />
-                    <strong>Open Folder</strong>
-                    <span>A RedM server or a single resource</span>
-                  </button>
-                  <button class="launch-card" @click="wizardOpen = true">
-                    <FolderPlus :size="18" class="acc-icon" />
-                    <strong>New Resource</strong>
-                    <span>Guided setup for Feather, VORP, BCC, RSG and more</span>
-                  </button>
-                  <button class="launch-card" @click="openUntitledLuaTab">
-                    <FileCode2 :size="18" class="acc-icon" />
-                    <strong>Scratch File</strong>
-                    <span>
-                      Try out Lua and natives. Press {{ getShortcutKeys('simulate') }} to run it, {{ getShortcutKeys('save') }} to keep it.
-                    </span>
-                  </button>
-                </div>
-              </section>
-
-              <section class="launch-group">
-                <h3 class="launch-label">Build in Resource Studio</h3>
-                <div class="launcher-grid">
-                  <button
-                    v-for="p in launcherParts"
-                    :key="p.id"
-                    class="launch-card"
-                    @click="openStudio(p.id)"
-                  >
-                    <component :is="STUDIO_PART_ICONS[p.id]" :size="18" class="acc-icon" />
-                    <strong>{{ p.label }}</strong>
-                    <span>{{ p.hint }}</span>
-                  </button>
-                </div>
-              </section>
-
-              <div class="launch-links">
-                <button @click="paletteOpen = true"><BookOpenText :size="13" /> Search RedLookup <span class="kbd">{{ getShortcutKeys('redlookup').split('+').join(' ') }}</span></button>
-                <button @click="openStarterManifestTab"><FileCog :size="13" /> New fxmanifest.lua</button>
-                <button @click="openSettingsTab()"><SettingsIcon :size="13" /> Settings</button>
-              </div>
-            </div>
-          </div>
+          <ScriptHome v-else :workspace="workspaceRoot" :resources="analysis?.resources||[]" :selected="resourcePath"
+            :frameworks="analysis?.frameworks.map(f=>f.label)??[]" :recent="recentWorkspaces" :draft="studioHasUnsavedChanges?resourceName:null"
+            @open="pickWorkspace" @change="homeChange" @fix="homeFix" @create="wizardOpen=true"
+            @recent="openWorkspace($event)" @example="openPracticeExample" @lookup="paletteOpen=true"
+            @studio="openStudio" @scratch="openUntitledLuaTab" @manifest="openStarterManifestTab" />
         </div>
 
         <!-- Bottom Resize Handle -->
@@ -5739,6 +5867,8 @@ onBeforeUnmount(() => {
                   title="Server connected"
                 ></span>
               </button>
+              <button role="tab" :aria-selected="bottomTab==='tools'" :tabindex="bottomTab==='tools'?0:-1"
+                :class="{active:bottomTab==='tools'}" @click="toolAction ? bottomTab='tools' : showTools()">Tools</button>
             </div>
 
             <div class="spacer"></div>
@@ -5762,11 +5892,16 @@ onBeforeUnmount(() => {
             </template>
 
             <template v-else-if="bottomTab === 'simulator'">
+              <select v-model="simMode" aria-label="Simulator scope" class="mini-action" :disabled="simulating">
+                <option value="resource">{{ activeFileResource ? 'Whole resource' : 'Current Lua file' }}</option>
+                <option v-if="activeFileResource" value="file">Only this file</option>
+                <option value="selection">Selection</option>
+              </select>
               <span v-if="simResult" class="mono muted sim-status">
-                <Check v-if="simResult.ok" :size="12" aria-hidden="true" />
+                <Check v-if="simResult.ok && !simResult.scope?.stale && simResult.scope?.mode!=='sample'" :size="12" aria-hidden="true" />
                 <AlertCircle v-else :size="12" aria-hidden="true" />
                 <span>
-                  {{ simResult.ok ? 'No errors' : 'Stopped on an error' }} · {{ simResult.duration_ms }} ms ·
+                  {{ runHeadline(simResult) }} · {{ simResult.duration_ms }} ms ·
                   {{ simResult.natives.length }} {{ simResult.natives.length === 1 ? 'native' : 'natives' }} ·
                   {{ simResult.events.length }} {{ simResult.events.length === 1 ? 'event' : 'events' }}
                 </span>
@@ -5774,8 +5909,8 @@ onBeforeUnmount(() => {
               <button
                 class="mini-action"
                 :disabled="simulating || !canSimulateActive"
-                :title="canSimulateActive ? 'Run this file in the simulator' : 'Open a Lua file to run it in the simulator.'"
-                @click="runSimulator"
+                :title="canSimulateActive ? 'Run the selected scope in the simulator' : 'Open a Lua file to run it in the simulator.'"
+                @click="runSimulator()"
               >
                 <Play :size="11" /> Run{{ keyHint('simulate') }}
               </button>
@@ -5814,6 +5949,16 @@ onBeforeUnmount(() => {
                 <MonitorPlay :size="11" /> Launch RedM
               </button>
             </template>
+
+            <!-- Always at the right edge, even when the header scrolls on a narrow window -->
+            <button
+              type="button"
+              class="panel-hide"
+              :title="`Hide the bottom panel${keyHint('toggleConsole')}`"
+              @click="bottomPanelOpen = false"
+            >
+              <ChevronDown :size="13" aria-hidden="true" /> Hide
+            </button>
           </div>
 
           <!-- Diagnostics Tab -->
@@ -5855,10 +6000,10 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Lua 5.4 Simulator + Resmon & Event Timeline Profiler Tab -->
-          <SimProfilerPanel v-else-if="bottomTab === 'simulator'" :result="simResult" />
+          <SimProfilerPanel v-else-if="bottomTab === 'simulator'" :result="simResult" @ask="askAboutRun" @run="runSimulator" />
 
           <!-- FXServer & HMR Console Tab -->
-          <div v-else class="hmr-console">
+          <div v-else-if="bottomTab==='hmr'" class="hmr-console">
             <div class="hmr-logs">
               <div v-if="hmrLogs.length === 0" class="diag-clean muted">
                 Nothing here yet. Start your server to see its output.
@@ -5867,6 +6012,7 @@ onBeforeUnmount(() => {
                 v-for="(line, idx) in hmrLogs"
                 :key="idx"
                 class="sim-line mono"
+                :data-source="line.source"
                 :class="`sim-${line.level}`"
               >
                 <span class="muted">{{ line.timestamp }}</span>
@@ -5899,6 +6045,12 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
+          <ToolsPanel v-if="toolAction" v-show="bottomTab==='tools'" :visible="bottomTab==='tools' && bottomPanelOpen"
+            :action="toolAction" :root="workspaceRoot" :analysis="analysis" :server-running="!!hmrStatus?.fxserver_running" @setup="installScoutHmr" :position="cursorPos"
+            :file="activeTab?.kind==='code' ? activeTab : null" :activity="activity"
+            :dirty="tabs.some(t=>t.kind==='code' && !isScratch(t) && t.savedContent!==t.content)"
+            :breaks="breakpoints[activeTab?.path??'']??[]" @toggle="toggleBreakpoint" @jump="editorRef?.jumpToLine($event)"
+            @inspect="handleInspectCheckpointDiff" @open="openFileByPath" @refresh="refreshWorkspace" />
         </section>
       </main>
 
@@ -5943,13 +6095,22 @@ onBeforeUnmount(() => {
         />
 
         <ScoutAgentPanel
+          v-if="agentOpened || (rightDockOpen && rightTab === 'agent')"
+          @vue:mounted="agentOpened=true"
           v-show="rightTab === 'agent'"
-          :workspace-root="workspaceRoot"
+          :workspace-root="agentScope?.path ?? (agentDraft ? null : workspaceRoot)"
+          :review-root="workspaceRoot"
+          :resource="agentScope" :resources="analysis?.resources"
+          :target-name="agentTarget?.name || agentDraft" :draft="agentDraft"
+          :visible="rightDockOpen && rightTab==='agent'"
+          :full-scope="agentAllScripts" @scope="agentAllScripts=$event"
+          :buffers="agentBuffers" :run="simResult" :disk="studioDiskRevision"
+          :visual="agentVisual" :live="liveEvidence"
           :server-root="effectiveServerRoot"
           :active-file-path="activeTab?.kind === 'code' ? activeTab.path : null"
           :active-file-content="activeTab?.kind === 'code' ? activeTab.content : null"
-          :selected-text="cursorPos.selectedText"
-          :active-diagnostics="activeDiagnostics"
+          :selected-text="activeTab?.kind==='code'?cursorPos.selectedText:''"
+          :active-diagnostics="activeTab?.kind==='code'?activeDiagnostics:[]"
           :pending-prompt="pendingAgentPrompt"
           @insert-code="insertSnippet"
           @open-file="openFileByPath"
@@ -5972,13 +6133,15 @@ onBeforeUnmount(() => {
           class="status-btn"
           :class="{ err: errorCount > 0, warn: errorCount === 0 && warnCount > 0 }"
           title="Show the problems in this file"
-          :aria-label="`${errorCount} ${errorCount === 1 ? 'error' : 'errors'}, ${warnCount} ${warnCount === 1 ? 'warning' : 'warnings'}. Show the problems in this file.`"
           @click="bottomPanelOpen = true; bottomTab = 'diagnostics'"
         >
-          <AlertCircle :size="11" /> {{ errorCount }}
-          <AlertTriangle :size="11" class="status-gap" /> {{ warnCount }}
+          <AlertCircle :size="11" /> {{ errorCount }} <span class="status-word">{{ errorCount===1?'error':'errors' }}</span>
+          <AlertTriangle :size="11" class="status-gap" /> {{ warnCount }} <span class="status-word">{{ warnCount===1?'warning':'warnings' }}</span>
         </button>
         <span v-if="activeFileTypeLabel" class="muted">{{ activeFileTypeLabel }}</span>
+        <button v-if="liveStatus?.id" class="status-btn ok" @click="showTools('Live Debug')">
+          Live · {{ liveStatus.phase }} {{ liveStatus.pause?.line ?? '' }}
+        </button>
         <!-- Persistent Server / RedM / Console controls whenever a server or linked script is open -->
         <template v-if="effectiveServerRoot">
           <button
@@ -6060,8 +6223,11 @@ onBeforeUnmount(() => {
       :open="wizardOpen"
       :workspace-root="workspaceRoot"
       :is-server="workspaceKind === 'server'"
+      :is-resource="workspaceKind === 'resource'"
+      :detected="analysis?.frameworks??[]" :installed="analysis?.resources.map(r=>r.name)??[]"
       @close="wizardOpen = false"
       @created="handleResourceCreated"
+      @recipe="beginActivity"
       @toast="showToast"
     />
 
@@ -6581,7 +6747,7 @@ onBeforeUnmount(() => {
   .cc-count, .run-label, .fw-badges { display: none; }
 }
 @media (max-width: 1080px) {
-  .cc-label { display: none; }
+  .cc-label { position:absolute; width:1px; height:1px; clip-path:inset(50%); }
   .command-center { flex: 0 0 auto; min-width: 0; }
 }
 
@@ -6717,6 +6883,10 @@ onBeforeUnmount(() => {
 }
 .main-grid.resizing,
 .center.resizing { transition: none !important; }
+.main-grid.mirror > .sidebar { grid-column:5; }
+.main-grid.mirror > .col-lhandle { grid-column:4; }
+.main-grid.mirror > .col-rhandle { grid-column:2; }
+.main-grid.mirror > .col-rdock { grid-column:1; }
 .main-grid > .sidebar { grid-column: 1; grid-row: 1; }
 .main-grid > .col-lhandle { grid-column: 2; grid-row: 1; }
 .main-grid > .center { grid-column: 3; grid-row: 1; transition: grid-template-rows 240ms var(--ease); }
@@ -6976,23 +7146,6 @@ onBeforeUnmount(() => {
   color: var(--acc);
 }
 .ev-name { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fw-group { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
-.fw-group-title { font-size: 11px; font-weight: 600; color: var(--acc); padding: 2px 4px; }
-.snip-card {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px;
-  border-radius: 7px;
-  background: var(--subtle);
-  border: 1px solid var(--line);
-  color: var(--text);
-  cursor: pointer;
-  text-align: left;
-  font-size: 12px;
-}
-.snip-card:hover { border-color: var(--acc-border); }
-.snip-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 
 .center {
   display: grid;
@@ -7014,10 +7167,12 @@ onBeforeUnmount(() => {
 /* Drawn inside the tab: the strip scrolls and would clip a ring outside it. */
 .tab:focus-visible { outline-offset: -2px; }
 .tab {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 9px;
+  padding: 5px 33px 5px 9px;
+  min-height: 28px;
   border-radius: 7px 7px 0 0;
   color: var(--muted);
   cursor: pointer;
@@ -7070,7 +7225,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .dirty-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--acc); }
-.tab-close { border: none; background: transparent; color: var(--faint); cursor: pointer; padding: 2px; border-radius: 4px; }
+.tab-close { position:absolute; right:4px; width:24px; height:24px; display:grid; place-items:center; border: none; background: transparent; color: var(--faint); cursor: pointer; padding: 2px; border-radius: 4px; }
 .tab-close:hover { color: var(--text); background: var(--chip); }
 .new-tab-btn {
   display: inline-flex;
@@ -7445,75 +7600,6 @@ onBeforeUnmount(() => {
 }
 
 /* New Tab Launcher */
-.launcher {
-  height: 100%;
-  overflow-y: auto;
-  display: flex;
-  padding: 28px;
-}
-.launcher-inner {
-  margin: auto;
-  width: 100%;
-  max-width: 720px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  text-align: center;
-}
-.empty-heading { margin: 0 0 4px; font-family: var(--slab); font-size: 20px; }
-.launch-group { width: 100%; display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
-.launch-label {
-  margin: 0;
-  text-align: left;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--faint);
-}
-.launcher-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: 10px;
-}
-.launch-links {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 4px 6px;
-  margin-top: 14px;
-}
-.launch-links button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  cursor: pointer;
-}
-.launch-links button:hover { background: var(--subtle); color: var(--text); }
-.launch-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 5px;
-  padding: 13px 14px;
-  border-radius: 10px;
-  background: var(--surface);
-  border: 1px solid var(--line2);
-  color: var(--text);
-  cursor: pointer;
-  text-align: left;
-}
-.launch-card:hover { border-color: var(--acc); background: var(--subtle); }
-.launch-card strong { font-size: 13px; }
-.launch-card span { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
 .acc-icon { color: var(--acc); }
 
 /* Bottom Panel */
@@ -7576,6 +7662,25 @@ onBeforeUnmount(() => {
 .mini-action:hover { border-color: var(--acc-border); }
 .mini-action:disabled { opacity: 0.5; }
 .mini-action.danger { border-color: var(--err-line); color: var(--err); }
+.panel-hide {
+  position: sticky;
+  right: -10px;
+  margin: -4px -10px -4px 2px;
+  align-self: stretch;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px 0 10px;
+  border: none;
+  border-left: 1px solid var(--line);
+  background: var(--bar);
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.panel-hide:hover { color: var(--text); background: var(--subtle); }
+.panel-hide:focus-visible { outline: 2px solid var(--acc-border); outline-offset: -2px; }
 
 .diag-count { display: inline-flex; align-items: center; gap: 4px; font-family: var(--mono); }
 .diag-count.err { color: var(--err); }
@@ -7788,6 +7893,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .status-gap { margin-left: 5px; }
+@media (max-width: 1080px) { .status-word { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) } }
 .status-btn:hover { background: var(--chip); color: var(--text); }
 .status-btn.err { color: var(--err); }
 .status-btn.warn { color: var(--warn); }

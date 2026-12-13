@@ -1,12 +1,15 @@
 pub mod install;
+mod selection;
+pub use selection::LocalProgress;
+use selection::{Runtime, Selection};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[cfg(target_os = "windows")]
@@ -20,6 +23,11 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlmStatus {
     pub running: bool,
+    pub loading: bool,
+    pub custom: bool,
+    pub model_sha256: Option<String>,
+    pub model_bytes: Option<u64>,
+    pub model_alias: String,
     pub port: u16,
     pub endpoint: String,
     pub model_path: Option<String>,
@@ -31,9 +39,7 @@ pub struct SlmStatus {
 }
 
 pub struct SlmManager {
-    proc: Arc<Mutex<Option<Child>>>,
-    mode: Arc<Mutex<String>>,
-    custom_model_path: Arc<Mutex<Option<PathBuf>>>,
+    runtime: Mutex<Runtime>,
     installing: AtomicBool,
     install_cancel: AtomicBool,
 }
@@ -47,9 +53,7 @@ impl Default for SlmManager {
 impl SlmManager {
     pub fn new() -> Self {
         Self {
-            proc: Arc::new(Mutex::new(None)),
-            mode: Arc::new(Mutex::new("standby".into())),
-            custom_model_path: Arc::new(Mutex::new(None)),
+            runtime: Mutex::new(Runtime::default()),
             installing: AtomicBool::new(false),
             install_cancel: AtomicBool::new(false),
         }
@@ -57,11 +61,23 @@ impl SlmManager {
 
     /// Download whichever of the runtime and the model file is missing. One install at a
     /// time; `cancel_install` stops it and keeps the partial download for next time.
-    pub fn install_missing(&self, on_progress: &dyn Fn(install::InstallProgress)) -> Result<SlmStatus> {
-        if self.installing.swap(true, Ordering::SeqCst) {
-            bail!("An install is already running.");
+    pub fn install_missing(
+        &self,
+        on_progress: &dyn Fn(install::InstallProgress),
+    ) -> Result<SlmStatus> {
+        {
+            // Select and start both take this same lock before committing.
+            let mut runtime = self.runtime.lock().unwrap();
+            runtime.stopped()?;
+            if runtime.selection.is_some() {
+                bail!("Choose the installed model before downloading replacements.");
+            }
+            if self.installing.swap(true, Ordering::SeqCst) {
+                bail!("An install is already running.");
+            }
+            runtime.generation = runtime.generation.wrapping_add(1);
+            self.install_cancel.store(false, Ordering::SeqCst);
         }
-        self.install_cancel.store(false, Ordering::SeqCst);
         let result = (|| -> Result<()> {
             if self.find_llama_server().is_none() {
                 install::install_runtime(&self.install_cancel, on_progress)?;
@@ -99,11 +115,14 @@ impl SlmManager {
     }
 
     pub fn find_model_path(&self) -> Option<PathBuf> {
-        if let Some(p) = self.custom_model_path.lock().unwrap().clone() {
-            if p.is_file() {
-                return Some(p);
-            }
+        let runtime = self.runtime.lock().unwrap();
+        if let Some(chosen) = runtime.selection.as_ref() {
+            return chosen.path.is_file().then(|| chosen.path.clone());
         }
+        Self::installed_model_path()
+    }
+
+    fn installed_model_path() -> Option<PathBuf> {
         // Scout built-in model discovery order: Scout 1.0 -> Scout 1.0 Lite -> legacy fallbacks
         let filenames = [
             "scout-1-q4_k_m.gguf",
@@ -148,93 +167,184 @@ impl SlmManager {
         let Some(p) = model else {
             return "Scout 1.0".into();
         };
-        let lower = p.to_string_lossy().to_ascii_lowercase();
-        if lower.contains("lite") || lower.contains("2b") {
+        let name = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if name.contains("lite") || name.contains("2b") {
             "Scout 1.0 Lite".into()
-        } else if lower.contains("scout-1") || lower.contains("4b") {
+        } else if name.contains("scout-1") || name.contains("4b") {
             "Scout 1.0".into()
         } else {
             "Scout Custom".into()
         }
     }
 
-    pub fn status(&self) -> SlmStatus {
-        let rdr2 = Self::detect_rdr2_or_redm_running();
-        let mut guard = self.proc.lock().unwrap();
-        let running = if let Some(ref mut ch) = *guard {
-            match ch.try_wait() {
-                Ok(None) => true,
-                _ => {
-                    *guard = None;
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        drop(guard);
-
-        let model = self.find_model_path();
-        let server_bin = self.find_llama_server();
-        let mode = if !running {
-            "standby".to_string()
-        } else if rdr2 {
-            "cpu_rdr2_guard".to_string()
-        } else {
-            self.mode.lock().unwrap().clone()
-        };
-
-        SlmStatus {
-            running,
-            port: SLM_PORT,
-            endpoint: format!("http://127.0.0.1:{}/v1", SLM_PORT),
-            model_tier: Self::detect_tier(&model),
-            model_path: model.as_ref().map(|p| p.to_string_lossy().to_string()),
-            model_present: model.is_some(),
-            llama_server_present: server_bin.is_some(),
-            rdr2_running: rdr2,
-            execution_mode: mode,
+    /// A file check is a point-in-time measurement. It never switches the
+    /// active model, starts inference or adds a hash to periodic status polls.
+    pub fn inspect_installed_model(&self) -> Result<SlmStatus> {
+        let path = Self::installed_model_path().context("Install a local model first.")?;
+        let checked = self.inspect_installed_at(&path)?;
+        let mut status = self.status();
+        if status.custom || status.model_path.as_deref() != path.to_str() {
+            bail!("The active file changed. Check it again.");
         }
+        status.model_sha256 = Some(checked.sha256);
+        status.model_bytes = Some(checked.bytes);
+        Ok(status)
     }
 
-    pub fn start_local_slm(&self, model_override: Option<String>) -> Result<SlmStatus> {
-        if let Some(m) = model_override {
-            let p = PathBuf::from(m);
-            if p.is_file() {
-                *self.custom_model_path.lock().unwrap() = Some(p);
+    fn inspect_installed_at(&self, path: &std::path::Path) -> Result<Selection> {
+        let generation = {
+            let mut runtime = self.runtime.lock().unwrap();
+            if self.installing.load(Ordering::SeqCst) || runtime.selection.is_some() {
+                bail!("Choose the installed model and finish installation first.");
             }
-        }
-        if self.status().running {
-            return Ok(self.status());
-        }
+            runtime.begin(false)?
+        };
+        let result = std::path::absolute(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|path| Selection::inspect_with(path, |done, total| {
+                self.advance(generation, done, total)
+            }));
+        self.runtime.lock().unwrap().finish_check(generation)?;
+        result
+    }
 
-        let model = self
-            .find_model_path()
-            .context("The built-in model is not installed yet. Open Settings, then Models, and press Install.")?;
-        let bin = self
-            .find_llama_server()
-            .context("The runtime for the built-in model is not installed yet. Open Settings, then Models, and press Install.")?;
+    /// The selection is session-local. An unavailable custom model is never
+    /// replaced by a different file without the user's knowledge.
+    pub fn select_model(&self, path: Option<String>) -> Result<SlmStatus> {
+        let generation = {
+            let mut runtime = self.runtime.lock().unwrap();
+            if self.installing.load(Ordering::SeqCst) {
+                bail!("Wait for the installation to finish first.");
+            }
+            runtime.begin(false)?
+        };
+        let choice = path
+            .map(|p| {
+                Selection::inspect_with(p.into(), |done, total| {
+                    self.advance(generation, done, total)
+                })
+            })
+            .transpose();
+        self.runtime.lock().unwrap().select(generation, choice)?;
+        Ok(self.status())
+    }
+    fn advance(&self, generation: u64, done: u64, total: u64) -> Result<()> {
+        self.runtime
+            .lock()
+            .unwrap()
+            .advance(generation, done, total)
+    }
 
+    pub fn progress(&self) -> Option<LocalProgress> {
+        self.runtime.lock().unwrap().progress
+    }
+
+    pub fn cancel_operation(&self, generation: u64) -> bool {
+        self.runtime.lock().unwrap().cancel(generation)
+    }
+
+    pub fn status(&self) -> SlmStatus {
         let rdr2 = Self::detect_rdr2_or_redm_running();
-        // RDR2.exe / RedM.exe GPU Guard: offload to CPU threads while game is running to prevent VRAM OOM!
-        let ngl = if rdr2 { "0" } else { "99" };
-
-        // Kyber/Hilt-hardened llama-server runtime flags (build 13051+):
-        //   --jinja                      -> Native Qwen3.5 / GBNF-constrained tool-calling grammar
-        //   --reasoning-format deepseek  -> Clean separation of reasoning_content vs content
-        //   --parallel 1                 -> Full single-slot 32K context without KV buffer splitting
-        //   --cache-reuse 256            -> KV prefix cache reuse across multi-turn agent loops
-        //   -fa on / -ctk q8_0 -ctv q8_0 -> Flash Attention + Q8_0 KV cache (2x context in half VRAM)
-        //   --mmproj (auto if present)   -> Preserves native NUI screenshot vision when not in RDR2 CPU Guard
-        let alias = if Self::detect_tier(&Some(model.clone())) == "Scout 1.0 Lite" {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.refresh();
+        let selection = runtime.selection.as_ref();
+        let model = runtime
+            .launched
+            .clone()
+            .or_else(|| selection.map(|v| v.path.clone()))
+            .or_else(Self::installed_model_path);
+        let tier = if selection.is_some() {
+            "Scout Custom".to_owned()
+        } else {
+            Self::detect_tier(&model)
+        };
+        let alias = if tier == "Scout 1.0 Lite" {
             "scout-1-lite"
         } else {
             "scout-1"
         };
+        SlmStatus {
+            running: runtime.child.is_some() && !runtime.loading,
+            loading: runtime.loading,
+            custom: selection.is_some(),
+            model_sha256: selection.map(|v| v.sha256.clone()),
+            model_bytes: selection.map(|v| v.bytes),
+            model_alias: alias.to_string(),
+            port: SLM_PORT,
+            endpoint: format!("http://127.0.0.1:{}/v1", SLM_PORT),
+            model_tier: tier,
+            model_path: model.as_ref().map(|p| p.to_string_lossy().to_string()),
+            model_present: model.is_some_and(|p| p.is_file()),
+            llama_server_present: self.find_llama_server().is_some(),
+            rdr2_running: rdr2,
+            // Report the settings that actually launched this process. Opening
+            // the game later cannot change llama-server's offload flags.
+            execution_mode: runtime.mode.unwrap_or("standby").to_string(),
+        }
+    }
+
+    pub fn start_local_slm(&self, model_override: Option<String>) -> Result<SlmStatus> {
+        if model_override.is_some() {
+            self.select_model(model_override)?;
+        }
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.refresh();
+        if runtime.loading {
+            bail!("The local model is still starting.");
+        }
+        if runtime.child.is_some() {
+            drop(runtime);
+            return Ok(self.status());
+        }
+        if self.installing.load(Ordering::SeqCst) {
+            bail!("Wait for the installation to finish first.");
+        }
+        let generation = runtime.begin(true)?;
+        let chosen = runtime.selection.clone();
+        drop(runtime);
+        let result = self.launch(generation, chosen.as_ref());
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.check_launch(generation)?;
+        if let Err(error) = result {
+            runtime.stop();
+            return Err(error);
+        }
+        runtime.loading = false;
+        runtime.progress = None;
+        drop(runtime);
+        let status = self.status();
+        if !status.running {
+            bail!("The local model stopped while starting.");
+        }
+        Ok(status)
+    }
+
+    fn launch(&self, generation: u64, chosen: Option<&Selection>) -> Result<()> {
+        let model = if let Some(choice) = chosen {
+            choice.recheck(|done, total| self.advance(generation, done, total))?;
+            choice.path.clone()
+        } else {
+            Self::installed_model_path().context("The built-in model is not installed yet. Open Settings, then Models, and press Install.")?
+        };
+        let bin = self.find_llama_server().context("The runtime for the built-in model is not installed yet. Open Settings, then Models, and press Install.")?;
+        let rdr2 = Self::detect_rdr2_or_redm_running();
+        let ngl = if rdr2 { "0" } else { "99" };
+        let alias =
+            if chosen.is_none() && Self::detect_tier(&Some(model.clone())) == "Scout 1.0 Lite" {
+                "scout-1-lite"
+            } else {
+                "scout-1"
+            };
+        // A custom model authorizes exactly the selected file. Do not load a
+        // neighboring projection file as a side effect.
         let mmproj = model
             .parent()
             .map(|dir| dir.join(format!("{}-mmproj-f16.gguf", alias)))
-            .filter(|p| !rdr2 && p.is_file());
+            .filter(|p| chosen.is_none() && !rdr2 && p.is_file());
 
         let mut cmd = Command::new(&bin);
         cmd.args([
@@ -269,6 +379,12 @@ impl SlmManager {
         if let Some(mm) = mmproj {
             cmd.args(["--mmproj", &mm.to_string_lossy()]);
         }
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.check_launch(generation)?;
+        // Check ownership before opening the log. Do not replace another session's evidence.
+        std::net::TcpListener::bind(("127.0.0.1", SLM_PORT)).context(
+            "Scout's local model port is in use. Stop the other local runtime before retrying.",
+        )?;
         // Keep what the runtime says about itself, so a failed start can be explained.
         let log_path = Self::log_path();
         let log_file = log_path.parent().and_then(|dir| {
@@ -284,57 +400,59 @@ impl SlmManager {
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("Could not start the built-in model's runtime at {}", bin.display()))?;
+        let child = cmd.spawn().with_context(|| {
+            format!(
+                "Could not start the built-in model's runtime at {}",
+                bin.display()
+            )
+        })?;
         crate::procguard::tie_to_app_lifetime(&child);
 
-        *self.proc.lock().unwrap() = Some(child);
-        *self.mode.lock().unwrap() = if rdr2 {
-            "cpu_rdr2_guard".into()
-        } else {
-            "gpu".into()
-        };
-        self.wait_until_ready()?;
-        Ok(self.status())
+        runtime.child = Some(child);
+        runtime.launched = Some(model);
+        runtime.mode = Some(if rdr2 { "cpu_rdr2_guard" } else { "gpu" });
+        drop(runtime);
+        self.wait_until_ready(generation, alias)
     }
 
     fn log_path() -> PathBuf {
-        dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("scout-ide")
-            .join("llama-server.log")
+        crate::app_data_root().join("llama-server.log")
     }
 
-    /// Wait for the model to finish loading, so "running" means it can answer. Returns an
-    /// error that says why when the runtime exits instead (not enough memory, port taken).
-    /// Loading a large model on a slow disk can outlast the wait; that is not an error.
-    fn wait_until_ready(&self) -> Result<()> {
+    /// An open port or a live child alone does not mean a model can answer.
+    fn wait_until_ready(&self, generation: u64, alias: &str) -> Result<()> {
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        let health = format!("http://127.0.0.1:{}/health", SLM_PORT);
+        let endpoint = format!("http://127.0.0.1:{SLM_PORT}");
         loop {
             {
-                let mut guard = self.proc.lock().unwrap();
-                match guard.as_mut() {
-                    // Stopped by the user while it was loading.
-                    None => return Ok(()),
-                    Some(child) => {
-                        if let Ok(Some(_)) = child.try_wait() {
-                            *guard = None;
-                            drop(guard);
-                            *self.mode.lock().unwrap() = "standby".into();
-                            bail!("{}", Self::explain_failed_start());
-                        }
-                    }
+                let mut runtime = self.runtime.lock().unwrap();
+                runtime.check_launch(generation)?;
+                let child = runtime.child.as_mut().context("Local model stopped.")?;
+                if child.try_wait()?.is_some() {
+                    bail!("{}", Self::explain_failed_start());
                 }
             }
-            let ready = ureq::get(&health)
+            if ureq::get(&format!("{endpoint}/health"))
                 .timeout(Duration::from_millis(900))
                 .call()
-                .map(|r| r.status() == 200)
-                .unwrap_or(false);
-            if ready || std::time::Instant::now() >= deadline {
-                return Ok(());
+                .is_ok_and(|r| r.status() == 200)
+            {
+                let matches = ureq::get(&format!("{endpoint}/v1/models"))
+                    .timeout(Duration::from_secs(2))
+                    .call()
+                    .ok()
+                    .and_then(|r| r.into_json::<serde_json::Value>().ok())
+                    .is_some_and(|info| {
+                        info["data"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|m| m["id"] == alias))
+                    });
+                if matches {
+                    return Ok(());
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("The local model did not report ready within two minutes. Check the runtime log and available memory.")
             }
             std::thread::sleep(Duration::from_millis(350));
         }
@@ -356,47 +474,54 @@ impl SlmManager {
     fn reason_from_log(log: &str) -> String {
         let lower = log.to_ascii_lowercase();
         let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
-        if has(&["out of memory", "outofdevicememory", "failed to allocate", "unable to allocate", "bad_alloc"]) {
+        if has(&[
+            "out of memory",
+            "outofdevicememory",
+            "failed to allocate",
+            "unable to allocate",
+            "bad_alloc",
+        ]) {
             "There was not enough free memory to load it. Close the game or other heavy programs, or use the smaller model, then try again.".into()
-        } else if has(&["couldn't bind", "could not bind", "address already in use", "bind failed", "failed to bind"]) {
+        } else if has(&[
+            "couldn't bind",
+            "could not bind",
+            "address already in use",
+            "bind failed",
+            "failed to bind",
+        ]) {
             format!(
                 "Port {} is already in use, usually by a copy of the model that is still running. Restart Scout IDE, or end llama-server in Task Manager, then try again.",
                 SLM_PORT
             )
-        } else if has(&["unknown argument", "invalid argument", "unrecognized option", "error: unknown"]) {
+        } else if has(&[
+            "unknown argument",
+            "invalid argument",
+            "unrecognized option",
+            "error: unknown",
+        ]) {
             "The installed runtime does not accept one of the settings Scout IDE uses. Open Settings, then Models, and install it again.".into()
-        } else if has(&["failed to load model", "error loading model", "invalid magic", "failed to read"]) {
+        } else if has(&[
+            "failed to load model",
+            "error loading model",
+            "invalid magic",
+            "failed to read",
+        ]) {
             "The model file could not be read. It may be incomplete. Open Settings, then Models, and install it again.".into()
         } else {
             match log.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
-                Some(last) => format!("It stopped with: {}", last.chars().take(240).collect::<String>()),
+                Some(last) => format!(
+                    "It stopped with: {}",
+                    last.chars().take(240).collect::<String>()
+                ),
                 None => "It stopped right away without saying why.".into(),
             }
         }
     }
 
     pub fn stop_local_slm(&self) -> SlmStatus {
-        if let Some(mut ch) = self.proc.lock().unwrap().take() {
-            let _ = ch.kill();
-            let _ = ch.wait();
-        }
-        *self.mode.lock().unwrap() = "standby".into();
+        self.runtime.lock().unwrap().stop();
         self.status()
     }
-}
-
-impl Drop for SlmManager {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.proc.lock() {
-            if let Some(mut ch) = guard.take() {
-                let _ = ch.kill();
-                let _ = ch.wait();
-            }
-        }
-    }
-}
-
-impl SlmManager {
 
     /// Ultra-fast inline completion / Next-Edit ghost text against Built-in Scout RedM SLM (`enable_thinking: false`).
     pub fn fim_complete(

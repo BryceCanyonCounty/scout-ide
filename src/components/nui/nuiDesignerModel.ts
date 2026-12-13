@@ -36,6 +36,9 @@ export interface NuiWidget {
   opacity: number;
   shadow: 'none' | 'soft' | 'frontier';
   // How the element talks to Lua: the action it sends when clicked, and the value it shows
+  pinX?: 'left'|'center'|'right';
+  pinY?: 'top'|'center'|'bottom';
+  translations?:Record<string,string>;
   callbackName?: string;
   callbackPayload?: string;
   dataBindKey?: string;
@@ -217,7 +220,7 @@ export const NUI_TEMPLATES: NuiTemplate[] = [
   {
     id: 'saloon-shop',
     label: 'Shop Menu',
-    desc: 'A shop window with a cash badge and a button for each item',
+    desc: 'Build a connected product catalog, menu and server action in Studio',
     build: () => [
       {
         ...createDefaultWidget('panel', 40, 44, 1),
@@ -466,12 +469,16 @@ export function compileVisualNuiHtml(widgets: NuiWidget[], resourceName: string)
   const elementsHtml = sorted
     .map((w) => {
       // Colours and sizes come from the design file: escaped so one cannot end the style attribute.
+      const width=Math.max(1,Math.min(800,Math.round(w.w)))
+      const height=Math.max(1,Math.min(460,Math.round(w.h)))
+      const x=Math.max(0,Math.min(800-width,Math.round(w.x)))
+      const y=Math.max(0,Math.min(460-height,Math.round(w.y)))
       const style = escHtml([
         `position:absolute`,
-        `left:${Math.round(w.x)}px`,
-        `top:${Math.round(w.y)}px`,
-        `width:${Math.round(w.w)}px`,
-        `height:${Math.round(w.h)}px`,
+        w.pinX==='right'?`right:${800-x-width}px`:w.pinX==='left'?`left:${x}px`:`left:calc(50% + ${x-400}px)`,
+        w.pinY==='bottom'?`bottom:${460-y-height}px`:w.pinY==='top'?`top:${y}px`:`top:calc(50% + ${y-230}px)`,
+        `width:${width}px`,
+        `height:${height}px`,
         `z-index:${w.z}`,
         `opacity:${w.opacity}`,
         `background:${w.bg}`,
@@ -485,7 +492,9 @@ export function compileVisualNuiHtml(widgets: NuiWidget[], resourceName: string)
         `box-shadow:${shadowCss(w.shadow)}`,
       ].join(';'));
 
-      const bindAttr = w.dataBindKey ? ` data-bind="${escHtml(w.dataBindKey)}"` : '';
+      const translationAttr = w.translations && ['heading','text','badge','button'].includes(w.type)
+        ? ` data-labels="${escHtml(JSON.stringify(w.translations))}" data-original="${escHtml(w.text)}"`:'';
+      const bindAttr = (w.dataBindKey ? ` data-bind="${escHtml(w.dataBindKey)}"` : '') + translationAttr;
 
       if (w.type === 'panel') {
         return `    <div id="${escHtml(w.id)}" class="nui-el nui-panel" style="${style}"></div>`;
@@ -507,7 +516,7 @@ export function compileVisualNuiHtml(widgets: NuiWidget[], resourceName: string)
         return `    <button id="${escHtml(w.id)}" class="nui-el nui-btn" style="${style}" data-cb="${cb}" data-payload="${payload}"${bindAttr}>${escHtml(w.text)}</button>`;
       }
       if (w.type === 'input') {
-        return `    <input id="${escHtml(w.id)}" class="nui-el nui-input" style="${style};padding:0 12px;outline:none;" placeholder="${escHtml(
+        return `    <input id="${escHtml(w.id)}" class="nui-el nui-input" aria-label="${escHtml(w.name||w.placeholder||'Text box')}" style="${style};padding:0 12px;outline:none;" placeholder="${escHtml(
           w.placeholder || ''
         )}" value="${escHtml(w.text)}"${bindAttr} />`;
       }
@@ -538,12 +547,11 @@ export function compileVisualNuiHtml(widgets: NuiWidget[], resourceName: string)
     overflow: hidden;
     user-select: none;
   }
-  #nui-root {
-    position: relative;
-    width: 100%;
-    height: 100%;
-    transition: opacity 160ms ease, transform 160ms ease;
-  }
+  #nui-root { position: absolute; left: 4%; top: 4%; transform-origin: 0 0; }
+  #nui-root[hidden] { display: none }
+  .nui-el { overflow-wrap: anywhere; white-space: normal; line-height:1.2 }
+  .nui-el:focus-visible {outline:3px solid #fff !important; outline-offset:2px;box-shadow:0 0 0 6px #131517 !important}
+  @media (prefers-reduced-motion:reduce) { .nui-el {transition:none !important} }
   .nui-btn {
     cursor: pointer;
     display: flex;
@@ -591,8 +599,8 @@ export function compileVisualNuiHtml(widgets: NuiWidget[], resourceName: string)
 </style>
 </head>
 <body>
-  <div id="nui-toast"></div>
-  <div id="nui-root">
+  <div id="nui-toast" role="status"></div>
+  <div id="nui-root" hidden>
 ${elementsHtml}
   </div>
 
@@ -601,6 +609,40 @@ ${elementsHtml}
     const rootEl = document.getElementById('nui-root');
     const toastEl = document.getElementById('nui-toast');
     let toastTimer = null;
+    let previous = null;
+    let generation = 0;
+    function resize() {
+      const width = Math.max(1, innerWidth * .92);
+      const height = Math.max(1, innerHeight * .92);
+      const scale = Math.min(width/800, height/460, 2);
+      rootEl.style.width = width / scale + 'px';
+      rootEl.style.height = height / scale + 'px';
+      rootEl.style.transform = 'scale(' + scale + ')';
+    }
+    function controls() {
+      return Array.from(rootEl.querySelectorAll('input:enabled,button:enabled'));
+    }
+    function reveal(focus) {
+      if (rootEl.hidden) previous = document.activeElement;
+      rootEl.hidden = false;
+      if (focus) controls()[0]?.focus();
+    }
+    function hide() {
+      generation += 1;
+      rootEl.hidden = true;
+      clearTimeout(toastTimer);
+      toastEl.style.display='none';
+      if (previous?.isConnected) previous.focus();
+    }
+    function localize(locale) {
+      rootEl.querySelectorAll('[data-labels]').forEach(el => {
+        const labels = JSON.parse(el.dataset.labels);
+        el.textContent = Object.prototype.hasOwnProperty.call(labels,locale) && labels[locale] || el.dataset.original;
+      });
+    }
+    resize();
+    window.addEventListener('resize',resize);
+    if (typeof GetParentResourceName !== 'function' || window.__scoutPreview) reveal(false);
 
     function showToast(msg) {
       if (!msg) return;
@@ -611,7 +653,7 @@ ${elementsHtml}
     }
 
     function collectInputs() {
-      const values = {};
+      const values = Object.create(null);
       document.querySelectorAll('.nui-input[data-bind]').forEach((el) => {
         values[el.dataset.bind] = el.value;
       });
@@ -643,43 +685,65 @@ ${elementsHtml}
       });
     }
 
-    document.querySelectorAll('.nui-btn[data-cb]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const cb = btn.dataset.cb || 'action';
-        let payload = {};
-        try { payload = JSON.parse(btn.dataset.payload || '{}'); } catch {}
-        Object.assign(payload, collectInputs());
-        const res = await fetch('https://' + resourceName + '/' + cb, {
-          method: 'POST',
+    let closing = false;
+    async function post(cb,payload) {
+      const controller = new AbortController();
+      const timeout = setTimeout(()=>controller.abort(),8000);
+      try {
+        const response = await fetch('https://' + resourceName + '/' + cb, {
+          method: 'POST', signal:controller.signal,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        const resp = await res.json().catch(() => ({}));
-        applyDataBindings(resp);
+        if (response.ok === false) throw Error();
+        return await response.json();
+      } finally { clearTimeout(timeout) }
+    }
+    async function closeMenu(payload) {
+      if (rootEl.hidden || closing) return;
+      closing = true;
+      const current = generation;
+      try {
+        await post('close',payload);
+        if(generation === current)hide();
+      } catch { if(generation===current)showToast('Close failed. Press Escape to retry.') }
+      finally { closing = false }
+    }
+    document.querySelectorAll('.nui-btn[data-cb]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if(btn.disabled || rootEl.hidden) return;
+        const cb = btn.dataset.cb || 'action';
+        const current = generation;
+        let payload;
+        try { payload = {...JSON.parse(btn.dataset.payload || '{}'), ...collectInputs()} }
+        catch { showToast('Check this button’s request.'); return }
+        if(cb==='close'){await closeMenu(payload);return}
+        btn.disabled=true;
+        try{
+          const resp = await post(cb,payload);
+          if(generation===current && !rootEl.hidden && resp && typeof resp==='object')applyDataBindings(resp);
+        }catch{ if(generation===current)showToast('No reply received. Check the result before retrying.') }
+        finally{ btn.disabled=false; if(!rootEl.hidden&&generation===current&&document.activeElement===document.body)btn.focus() }
       });
     });
-
     window.addEventListener('message', (ev) => {
       const data = ev.data || {};
-      if (data.action === 'close') {
-        rootEl.style.opacity = '0.18';
-        rootEl.style.transform = 'scale(0.98)';
-        return;
-      }
-      rootEl.style.opacity = '1';
-      rootEl.style.transform = 'scale(1)';
+      if (data.action === 'close') { hide(); return }
+      if (data.action === 'open') { generation++; reveal(true); localize(data.locale||'') }
+      else if(data.action==='hud:update')reveal(false);
+      else if(data.locale)localize(data.locale);
       applyDataBindings(data);
     });
-
     window.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') {
-        fetch('https://' + resourceName + '/close', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reason: 'escape' }),
-        });
-        rootEl.style.opacity = '0.18';
-      }
+      if(rootEl.hidden)return;
+      if(ev.key==='Escape'){ev.preventDefault();closeMenu({reason:'escape'});return}
+      if(ev.key!=='Tab' && (!['ArrowUp','ArrowDown'].includes(ev.key)||document.activeElement?.tagName==='INPUT'))return;
+      const items=controls();
+      if(!items.length)return;
+      ev.preventDefault();
+      const idx=items.indexOf(document.activeElement);
+      const delta=ev.shiftKey||ev.key==='ArrowUp'?-1:1;
+      items[idx===-1?0:(idx+delta+items.length)%items.length].focus();
     });
   </script>
 </body>
@@ -692,7 +756,7 @@ ${elementsHtml}
  * with every named value, and cleanup when the resource stops.
  * Text inside the returned string ends up in the user's file: do not change what the code does.
  */
-export function compileVisualNuiLuaBridge(widgets: NuiWidget[], resourceName: string): string {
+export function compileVisualNuiLuaBridge(widgets: NuiWidget[], resourceName: string, owned: ReadonlySet<string> = new Set()): string {
   const safeRes = resourceName.replace(/[^a-zA-Z0-9_-]/g, '') || 'scout_nui';
   const callbacks = Array.from(
     new Set(
@@ -730,11 +794,13 @@ export function compileVisualNuiLuaBridge(widgets: NuiWidget[], resourceName: st
     : `        title = '${safeRes}',`;
 
   const cbBlocks = callbacks
+    .filter(cb=>!owned.has(cb))
     .map((cb) => {
       if (cb === 'close') {
         return `RegisterNUICallback('close', function(data, cb)
     SetNuiFocus(false, false)
     isUiOpen = false
+    SendNUIMessage({ action = 'close' })
     cb({ ok = true })
 end)`;
       }
@@ -742,7 +808,7 @@ end)`;
       return `RegisterNUICallback('${name}', function(data, cb)
     -- Runs when a button with the action "${name}" is clicked in the interface
     TriggerServerEvent('${safeRes}:${name}', data)
-    cb({ ok = true, message = 'Action ${name} received!' })
+    cb({ status = 'sent', message = 'Sent to server. Result unknown.' })
 end)`;
     })
     .join('\n\n');
@@ -753,10 +819,12 @@ local isUiOpen = false
 function OpenScoutNui(payload)
     isUiOpen = true
     SetNuiFocus(true, true)
-    SendNUIMessage(payload or {
+    local message = payload or {
         action = 'open',
 ${sampleFields}
-    })
+    }
+    if not message.action then message.action = 'open' end
+    SendNUIMessage(message)
 end
 
 function CloseScoutNui()
@@ -812,7 +880,7 @@ export const nuiStudioState = reactive({
   designDirty: true,
 });
 
-export const nuiDesignWidgets = ref<NuiWidget[]>(NUI_TEMPLATES[0].build());
+export const nuiDesignWidgets = ref<NuiWidget[]>([]);
 export const nuiUndoStack = ref<NuiWidget[][]>([]);
 export const nuiRedoStack = ref<NuiWidget[][]>([]);
 export const nuiClipboard = ref<NuiWidget[]>([]);
@@ -842,17 +910,17 @@ export function redoNuiDesign(): boolean {
 }
 
 export const nuiNetworkLog = ref<NuiNetworkEntry[]>([]);
-export const nuiMockRules = ref<MockRule[]>([
+const defaultRules:MockRule[]=[
   {
     id: 'm1',
     endpoint: 'selectItem',
-    responseJson: JSON.stringify({ ok: true, message: 'Item added to your satchel.', cash: 205.5 }, null, 2),
+    responseJson: JSON.stringify({ sample:true, message:'Sample only. No purchase was made.' }, null, 2),
     delayMs: 80,
   },
   {
     id: 'm2',
     endpoint: 'acceptBounty',
-    responseJson: JSON.stringify({ ok: true, message: 'Bounty accepted.' }, null, 2),
+    responseJson: JSON.stringify({ sample:true, message:'Sample only. No job was started.' }, null, 2),
     delayMs: 60,
   },
   {
@@ -861,5 +929,13 @@ export const nuiMockRules = ref<MockRule[]>([
     responseJson: JSON.stringify({ ok: true, focusCleared: true }, null, 2),
     delayMs: 20,
   },
-]);
+];
+export const nuiMockRules=ref(defaultRules.map(row=>({...row})))
+export function resetMenuSession(){
+  nuiNetworkLog.value=[]
+  nuiUndoStack.value=[]
+  nuiRedoStack.value=[]
+  nuiMockRules.value=defaultRules.map(row=>({...row}))
+  nuiStudioState.designDirty=true
+}
 

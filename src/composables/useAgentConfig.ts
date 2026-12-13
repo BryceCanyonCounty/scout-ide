@@ -1,3 +1,4 @@
+import { localName } from '@/core/agent/modelIdentity';
 import { computed, reactive, ref, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
@@ -6,8 +7,8 @@ import {
   isTauriRuntime,
   type CloudModel,
   type MemoryEntry,
+  type LocalModelProgress,
   type ProviderHealth,
-  type SessionSummary,
   type SkillSummary,
   type SlmInstallPlan,
   type SlmInstallProgress,
@@ -293,7 +294,6 @@ watch(
 export const slmStatus = ref<SlmStatus | null>(null);
 export const providerHealth = ref<ProviderHealth | null>(null);
 export const memories = ref<MemoryEntry[]>([]);
-export const sessions = ref<SessionSummary[]>([]);
 export const skills = ref<SkillSummary[]>([]);
 export const scoutMdText = ref<string>('');
 
@@ -302,7 +302,7 @@ export const activeProviderId = computed(() =>
 );
 
 export const activeModelId = computed(() =>
-  agentConfig.mode === 'slm' ? agentConfig.slmModel : agentConfig.byokModel
+  agentConfig.mode === 'slm' ? slmStatus.value?.model_alias || agentConfig.slmModel : agentConfig.byokModel
 );
 
 /** The built-in model file AND its runtime are really on this machine (or already running). */
@@ -314,7 +314,7 @@ export const localModelInstalled = computed(() =>
 );
 
 /** Name of the local model that is actually installed (the backend detects the tier from the file). */
-export const localModelName = computed(() => slmStatus.value?.model_tier || 'Scout 1.0');
+export const localModelName = computed(() => localName(slmStatus.value));
 
 /** The selected cloud provider has what it needs to answer: a key typed in, a saved key, or a custom endpoint. */
 export const cloudConfigured = computed(
@@ -335,7 +335,7 @@ export const activeModelConfigured = computed(() =>
 
 export const activeModelDisplayName = computed(() => {
   if (agentConfig.mode === 'slm') {
-    if (localModelInstalled.value) return localModelName.value;
+    if (localModelInstalled.value || slmStatus.value?.custom) return localModelName.value;
     return agentConfig.slmModel === 'scout-1-lite' ? 'Scout 1.0 Lite' : 'Scout 1.0';
   }
   const m = agentConfig.byokModel.trim();
@@ -479,13 +479,119 @@ export function toggleSkillEnabled(name: string) {
   }
 }
 
+let healthRequest = 0;
 export async function refreshAgentHealth() {
-  const [h, s] = await Promise.all([
-    backend.checkAiProviders(agentConfig.mcpUrl),
-    backend.getSlmStatus(),
+  const request = ++healthRequest;
+  const previous = slmStatus.value;
+  await Promise.all([
+    backend.checkAiProviders(agentConfig.mcpUrl).then(health => {
+      if (request === healthRequest) providerHealth.value = health;
+    }),
+    backend.getSlmStatus().then(status => {
+      if (request === healthRequest && slmStatus.value === previous) slmStatus.value = status;
+    }),
   ]);
-  providerHealth.value = h;
-  slmStatus.value = s;
+}
+
+export const choosingLocalModel = ref(false);
+export const localModelChange = ref<'starting' | 'stopping' | ''>('');
+export const localModelStarting = computed(() =>
+  localModelChange.value === 'starting' || Boolean(slmStatus.value?.loading)
+);
+export const localModelBusy = computed(() =>
+  choosingLocalModel.value || Boolean(localModelChange.value) || Boolean(slmStatus.value?.loading)
+);
+
+export const localModelProgress = ref<LocalModelProgress | null>(null);
+export const modelProgressLabel = computed(() => {
+  const p = localModelProgress.value;
+  if (!p) return '';
+  if (p.total > 0 && p.done < p.total)
+    return `Checking model file · ${Math.floor((100 * p.done) / p.total)}%`;
+  return p.launching ? 'Waiting for the local runtime…' : 'Checking the local file…';
+});
+
+async function trackLocalOperation<T>(operation: Promise<T>): Promise<T> {
+  let open = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const poll = async () => {
+    const progress = await backend.localModelProgress().catch(() => null);
+    if (!open) return;
+    localModelProgress.value = progress;
+    timer = setTimeout(poll, 300);
+  };
+  timer = setTimeout(poll, 150);
+  try {
+    return await operation;
+  } finally {
+    open = false;
+    clearTimeout(timer);
+    localModelProgress.value = null;
+  }
+}
+
+/** A late cancel belongs only to its own operation. It cannot stop a ready model. */
+export function cancelModelOperation() {
+  const operation = localModelProgress.value;
+  return operation ? backend.cancelLocalOperation(operation.generation) : Promise.resolve(false);
+}
+
+/** The digest belongs to the returned snapshot only. Do not cache it as
+ * part of the active model status or change the current inference target. */
+export async function inspectInstalledModel() {
+  if (slmInstall.running || localModelBusy.value || slmStatus.value?.running || slmStatus.value?.custom)
+    return null;
+  choosingLocalModel.value = true;
+  try {
+    return await trackLocalOperation(backend.inspectInstalledModel());
+  } finally {
+    choosingLocalModel.value = false;
+  }
+}
+
+/** Serialise model changes across Settings, the panel and auto-start. */
+export async function chooseLocalModel(reset = false): Promise<boolean> {
+  if (slmInstall.running || localModelBusy.value || slmStatus.value?.running) return false;
+  choosingLocalModel.value = true;
+  try {
+    const file = reset ? null : await backend.pickLocalModel();
+    if (!file && !reset) return false;
+    slmStatus.value = await trackLocalOperation(backend.selectLocalModel(file));
+    slmInstall.error = '';
+    return true;
+  } finally {
+    choosingLocalModel.value = false;
+  }
+}
+
+let startPromise: Promise<SlmStatus> | undefined;
+export function startLocalModel(): Promise<SlmStatus> {
+  if (startPromise) return startPromise;
+  if (localModelBusy.value || slmInstall.running)
+    return Promise.reject(new Error('Wait for the current model operation to finish.'));
+  localModelChange.value = 'starting';
+  startPromise = trackLocalOperation(backend.startSlm()).then(status => {
+    slmStatus.value = status;
+    if (!status.running) throw new Error('The local model did not start.');
+    return status;
+  }).catch(error => {
+    void refreshAgentHealth().catch(() => {});
+    throw error;
+  }).finally(() => {
+    startPromise = undefined;
+    localModelChange.value = '';
+  });
+  return startPromise;
+}
+
+export async function stopLocalModel() {
+  if (localModelBusy.value) return;
+  localModelChange.value = 'stopping';
+  try {
+    slmStatus.value = await backend.stopSlm();
+  } finally {
+    localModelChange.value = '';
+  }
 }
 
 // ── One-click install of the built-in model ─────────────────────────────────
@@ -510,7 +616,7 @@ export async function loadSlmInstallPlan() {
 
 /** Returns true when everything the install could fetch is now in place. */
 export async function installLocalModel(): Promise<boolean> {
-  if (slmInstall.running) return false;
+  if (slmInstall.running || localModelBusy.value || slmStatus.value?.custom) return false;
   slmInstall.running = true;
   slmInstall.error = '';
   slmInstall.progress = null;
@@ -540,16 +646,26 @@ export function cancelLocalModelInstall() {
   backend.slmInstallCancel().catch(() => {});
 }
 
+let memoryGeneration = 0
+let memoryRoot: string | null | undefined
 export async function refreshMemoryAndSkills(workspaceRoot: string | null) {
-  const [mems, sess, sks] = await Promise.all([
+  const id = ++memoryGeneration
+  if (memoryRoot !== workspaceRoot) {
+    memories.value = []
+    skills.value = []
+    scoutMdText.value = ''
+    memoryRoot = workspaceRoot
+  }
+  const previous = scoutMdText.value
+  const [mems, sks, rules] = await Promise.all([
     backend.listMemories(workspaceRoot),
-    backend.listEpisodicSessions(workspaceRoot),
     backend.listSkills(workspaceRoot),
-  ]);
-  memories.value = mems;
-  sessions.value = sess;
-  skills.value = sks;
-  if (workspaceRoot) {
-    scoutMdText.value = (await backend.readScoutMd(workspaceRoot)) ?? '';
+    workspaceRoot ? backend.readScoutMd(workspaceRoot) : Promise.resolve(''),
+  ])
+  if (memoryGeneration !== id) return
+  memories.value = mems
+  skills.value = sks
+  if (scoutMdText.value === previous) {
+    scoutMdText.value = rules ?? ''
   }
 }

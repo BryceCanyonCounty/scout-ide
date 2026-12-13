@@ -33,6 +33,42 @@ local function postTelemetry(payload)
     PerformHttpRequest(BRIDGE_URL .. '/telemetry', function() end, 'POST', json.encode(payload), bridgeHeaders())
 end
 
+-- Local development only. Forward bounded observations without player identifiers or account data.
+local rates={}
+local function allowed(player)
+    if GetConvar('scout_live_debug','0')~='1' then return false end
+    local now=GetGameTimer()
+    local item=rates[player]
+    if not item or now<item.time or now-item.time>1000 then item={time=now,count=0} rates[player]=item end
+    item.count=item.count+1
+    return item.count<=24
+end
+AddEventHandler('playerDropped',function() rates[source]=nil end)
+local function field(s)
+    return type(s)=='string' and #s<=80 and s:match('^[%w_.%-]+$')
+end
+local function relay(side,row)
+    if type(row)~='table' or not field(row.resource) or not field(row.stage) or not field(row.revision)
+        or not field(row.code) or not field(row.requestId) then return end
+    local data={resource=row.resource,revision=row.revision,stage=row.stage,code=row.code,requestId=row.requestId,at=GetGameTimer()}
+    postTelemetry({source=side,level='info',message='scout-activity:'..json.encode(data)})
+end
+AddEventHandler('scout-hmr:activity',function(row)
+    if GetConvar('scout_live_debug','0')=='1' and type(row)=='table' and row.resource==GetInvokingResource() then
+        relay('server',row)
+    end
+end)
+RegisterNetEvent('scout-hmr:activity:client',function(row)
+    if allowed(source) then relay('client',row) end
+end)
+RegisterNetEvent('scout-hmr:mark',function(x,y,z,heading)
+    if not allowed(source) then return end
+    local function valid(n) return type(n)=='number' and n==n and math.abs(n)<50000 end
+    if valid(x) and valid(y) and valid(z) and valid(heading) then
+        postTelemetry({source='client',level='info',message='scout-mark:'..json.encode({x=x,y=y,z=z,heading=heading})})
+    end
+end)
+
 local function startAndCheck(name)
     StartResource(name)
     local waited = 0

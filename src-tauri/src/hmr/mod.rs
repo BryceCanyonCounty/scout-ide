@@ -1,5 +1,10 @@
+#[cfg(all(test, windows))]
+pub(crate) mod e2e;
 pub mod game_log;
+pub mod live;
 pub mod simulator;
+pub mod scenario;
+pub mod trace;
 
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -21,6 +26,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const SCOUT_HMR_MANIFEST: &str = include_str!("../../../packages/scout-hmr/fxmanifest.lua");
 const SCOUT_HMR_SERVER: &str = include_str!("../../../packages/scout-hmr/server/main.lua");
+const SCOUT_HMR_DEBUG: &str = include_str!("../../../packages/scout-hmr/server/debug.lua");
 const SCOUT_HMR_CLIENT: &str = include_str!("../../../packages/scout-hmr/client/main.lua");
 
 pub const HMR_BRIDGE_PORT: u16 = 47321;
@@ -114,7 +120,31 @@ struct FxProcess {
     server_cfg: Option<PathBuf>,
 }
 
+impl FxProcess {
+    /// Give the server a chance to disconnect the test player and finish resource cleanup.
+    /// An unresponsive child must not keep the desktop app alive indefinitely.
+    fn stop(&mut self) -> Result<bool> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        if let Some(stdin) = self.stdin.as_mut() {
+            if write_console_lines(stdin, &["quit \"Scout stopped the local test server.\""]).is_ok() {
+                for _ in 0..60 {
+                    if self.child.try_wait()?.is_some() {
+                        return Ok(true);
+                    }
+                    thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        self.child.kill().context("Could not stop the local FXServer")?;
+        self.child.wait()?;
+        Ok(false)
+    }
+}
+
 pub struct HmrManager {
+    pub live: Arc<live::LiveDebug>,
     jobs: Arc<Mutex<VecDeque<HmrJob>>>,
     logs: Arc<Mutex<VecDeque<HmrLogLine>>>,
     next_job_id: Arc<Mutex<u64>>,
@@ -135,11 +165,27 @@ impl Default for HmrManager {
 
 impl HmrManager {
     pub fn new() -> Self {
-        let data_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("scout-ide");
+        let data_dir = crate::app_data_root();
         let token = load_or_create_token(&data_dir);
-        let mgr = Self {
+        Self::with_token(token, data_dir.join("debug-recovery.bin"))
+    }
+
+    fn with_token(token: String, journal: PathBuf) -> Self {
+        let mgr=Self::offline(token,journal);
+        mgr.start_bridge_server();
+        mgr
+    }
+
+    // Model evaluation and tool tests never need a real connection to a game.
+    // They must not claim the desktop bridge port or load a user's debug journal.
+    #[cfg(test)]
+    pub(crate) fn for_harness() -> Self {
+        Self::offline(generate_token(),std::env::temp_dir().join(format!("scout-harness-{}.bin",generate_token())))
+    }
+
+    fn offline(token:String,journal:PathBuf) -> Self {
+        Self {
+            live: Arc::new(live::LiveDebug::new(journal)),
             jobs: Arc::new(Mutex::new(VecDeque::new())),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
             next_job_id: Arc::new(Mutex::new(1)),
@@ -148,9 +194,7 @@ impl HmrManager {
             fx_proc: Arc::new(Mutex::new(None)),
             token: Arc::new(token),
             last_unauthorized_epoch: Arc::new(Mutex::new(None)),
-        };
-        mgr.start_bridge_server();
-        mgr
+        }
     }
 
     pub fn push_log(&self, source: &str, level: &str, message: impl Into<String>) {
@@ -159,6 +203,7 @@ impl HmrManager {
 
     fn bridge_shared(&self) -> BridgeShared {
         BridgeShared {
+            live: self.live.clone(),
             jobs: self.jobs.clone(),
             logs: self.logs.clone(),
             last_poll: self.last_poll_epoch.clone(),
@@ -172,30 +217,31 @@ impl HmrManager {
         let logs = self.logs.clone();
         let running = self.bridge_running.clone();
 
+        let addr = format!("127.0.0.1:{HMR_BRIDGE_PORT}");
+        let server = match tiny_http::Server::http(&addr) {
+            Ok(server) => server,
+            Err(err) => {
+                self.push_log("ide", "warn", format!("HMR bridge could not bind {addr}: {err}"));
+                return;
+            }
+        };
+        shared.live.start();
+        *running.lock().unwrap() = true;
+        self.push_log("ide", "info", format!("Scout HMR Bridge listening on http://{addr}"));
+
         thread::spawn(move || {
-            let addr = format!("127.0.0.1:{}", HMR_BRIDGE_PORT);
-            let server = match tiny_http::Server::http(&addr) {
-                Ok(s) => s,
-                Err(err) => {
-                    push_log_shared(
-                        &logs,
-                        "ide",
-                        "warn",
-                        format!("HMR bridge could not bind {}: {}", addr, err),
-                    );
-                    return;
-                }
-            };
-
-            *running.lock().unwrap() = true;
-            push_log_shared(
-                &logs,
-                "ide",
-                "info",
-                format!("Scout HMR Bridge listening on http://{}", addr),
-            );
-
-            for mut req in server.incoming_requests() {
+            // A manager can be closed and reopened in the same process. Release the
+            // listener and live-debug state even when no more requests arrive.
+            while *running.lock().unwrap() {
+                let mut req = match server.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(Some(request)) => request,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        *running.lock().unwrap() = false;
+                        push_log_shared(&logs, "ide", "error", format!("HMR bridge stopped: {error}"));
+                        break;
+                    }
+                };
                 let url = req.url().to_string();
                 let method = req.method().as_str().to_string();
                 let headers: Vec<(String, String)> = req
@@ -297,6 +343,9 @@ impl HmrManager {
                 file,
                 "Restart your server to load changes to Live Reload itself.".into(),
             );
+        }
+        if self.live.busy(&resource) || dependents.iter().any(|name| self.live.busy(name)) {
+            return self.reject_job(resource,file,"Detach the live debugger before reloading the resource.".into());
         }
         let (dependents, skipped): (Vec<String>, Vec<String>) = dependents.into_iter().partition(|d| {
             is_valid_resource_name(d) && !d.eq_ignore_ascii_case(COMPANION_RESOURCE)
@@ -502,12 +551,16 @@ impl HmrManager {
     }
 
     pub fn stop_fxserver(&self) -> Result<String> {
+        self.live.shutdown();
         let mut guard = self.fx_proc.lock().unwrap();
-        if let Some(mut proc_state) = guard.take() {
-            let _ = proc_state.child.kill();
-            let _ = proc_state.child.wait();
-            self.push_log("ide", "info", "Stopped local FXServer.");
-            Ok("Stopped local FXServer.".into())
+        if let Some(proc_state) = guard.as_mut() {
+            let graceful = proc_state.stop()?;
+            *guard = None;
+            let message = if graceful { "Stopped local FXServer." } else {
+                "FXServer did not respond to quit. Stopped the local process."
+            };
+            self.push_log("ide", if graceful { "info" } else { "warn" }, message);
+            Ok(message.into())
         } else {
             Ok("FXServer is not running.".into())
         }
@@ -535,6 +588,13 @@ impl HmrManager {
         // With the server running here, RedM joins it as soon as the game has loaded.
         let address = self.running_server_address();
         let mut cmd = Command::new(&bin);
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SCOUT_TEST_HOME").is_some() {
+            // The automated desktop's test browser profile belongs only to Scout.
+            cmd.env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+                .env_remove("WEBVIEW2_USER_DATA_FOLDER")
+                .env_remove("SCOUT_TEST_HOME");
+        }
         if let Some(addr) = &address {
             cmd.args(["+connect", addr]);
         }
@@ -573,10 +633,13 @@ impl HmrManager {
 
 impl Drop for HmrManager {
     fn drop(&mut self) {
+        if let Ok(mut running) = self.bridge_running.lock() {
+            *running = false;
+        }
+        self.live.shutdown();
         if let Ok(mut guard) = self.fx_proc.lock() {
             if let Some(mut proc_state) = guard.take() {
-                let _ = proc_state.child.kill();
-                let _ = proc_state.child.wait();
+                let _ = proc_state.stop();
             }
         }
     }
@@ -640,6 +703,7 @@ impl HmrManager {
 
         fs::write(target.join("fxmanifest.lua"), SCOUT_HMR_MANIFEST)?;
         fs::write(target.join("server").join("main.lua"), SCOUT_HMR_SERVER)?;
+        fs::write(target.join("server").join("debug.lua"), SCOUT_HMR_DEBUG)?;
         fs::write(target.join("client").join("main.lua"), SCOUT_HMR_CLIENT)?;
 
         let msg = if let Some(cfg_path) = cfg_path {
@@ -1128,6 +1192,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// State the bridge thread shares with `HmrManager`.
 struct BridgeShared {
+    live: Arc<live::LiveDebug>,
     jobs: Arc<Mutex<VecDeque<HmrJob>>>,
     logs: Arc<Mutex<VecDeque<HmrLogLine>>>,
     last_poll: Arc<Mutex<Option<u64>>>,
@@ -1179,6 +1244,9 @@ impl BridgeShared {
                 );
             }
             return (200, serde_json::json!({ "jobs": fresh }).to_string());
+        }
+        if method == "POST" && url == "/debug" {
+            return self.live.poll(body);
         }
         if method == "POST" && url.starts_with("/telemetry") {
             *self.last_poll.lock().unwrap() = Some(now_epoch());
@@ -1715,6 +1783,7 @@ mod tests {
     /// A manager without the HTTP bridge thread, so tests never touch the real bridge port.
     fn test_manager() -> HmrManager {
         HmrManager {
+            live:Arc::new(live::LiveDebug::new(PathBuf::new())),
             jobs: Arc::new(Mutex::new(VecDeque::new())),
             logs: Arc::new(Mutex::new(VecDeque::new())),
             next_job_id: Arc::new(Mutex::new(1)),
@@ -2193,6 +2262,23 @@ mod tests {
         // Health needs no token but still checks the host.
         assert_eq!(shared.handle("GET", "/health", &[host_header()], "").0, 200);
         assert_eq!(shared.handle("GET", "/health", &rebinding, "").0, 403);
+    }
+
+    #[test]
+    fn debug_status_only_accepts_authenticated_companion_posts() {
+        let mgr = test_manager();
+        let bridge = mgr.bridge_shared();
+        let body = r#"{"safe":true,"player":42}"#;
+        assert_eq!(bridge.handle("POST", "/debug", &[host_header()], body).0, 401);
+        let mut headers = vec![host_header(), token_header(TEST_TOKEN)];
+        headers.push(("Origin".into(), "http://localhost".into()));
+        assert_eq!(bridge.handle("POST", "/debug", &headers, body).0, 403);
+        headers.pop();
+        assert_eq!(bridge.handle("POST", "/debug", &headers, "malformed").0, 400);
+        assert!(!mgr.live.status().connected);
+        assert_eq!(bridge.handle("POST", "/debug", &headers, body).0, 200);
+        assert!(mgr.live.status().client);
+        assert!(mgr.live.status().private);
     }
 
     // ---------- job expiry ----------

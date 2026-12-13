@@ -81,7 +81,7 @@ pub fn key_for(provider: &str, sent: Option<String>) -> Option<String> {
 }
 
 #[cfg(windows)]
-mod store {
+pub(crate) mod store {
     use anyhow::{bail, Context, Result};
     use std::path::PathBuf;
     use std::ptr;
@@ -252,7 +252,7 @@ mod store {
     }
 
     /// DPAPI-encrypts `plain` for this Windows account on this computer.
-    pub(super) fn seal(plain: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn seal(plain: &[u8]) -> Result<Vec<u8>> {
         let (input, entropy) = (blob(plain), blob(ENTROPY));
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: ptr::null_mut() };
         // SAFETY: the input blobs point at live slices; Windows only reads them.
@@ -265,7 +265,7 @@ mod store {
         Ok(take(out, false))
     }
 
-    pub(super) fn unseal(sealed: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn unseal(sealed: &[u8]) -> Option<Vec<u8>> {
         let (input, entropy) = (blob(sealed), blob(ENTROPY));
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: ptr::null_mut() };
         // SAFETY: as in `seal`.

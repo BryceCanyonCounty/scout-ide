@@ -1,6 +1,6 @@
 use crate::redlookup::{normalize_hex, RedLookupEngine};
 use mlua::{
-    ffi, ChunkMode, Function, Lua, LuaOptions, MultiValue, Result as LuaResult, StdLib, Table, Value,
+    ffi, ChunkMode, Function, Lua, LuaSerdeExt, LuaOptions, MultiValue, Result as LuaResult, StdLib, Table, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -128,6 +128,7 @@ impl Drop for SimBudgetGuard {
 /// string: mlua's traceback handler calls `__tostring` on error values, and a script can install
 /// a `__tostring` on the shared string metatable.
 unsafe extern "C-unwind" fn sim_budget_hook(state: *mut ffi::lua_State, _ar: *mut ffi::lua_Debug) {
+    if (*_ar).event == ffi::LUA_HOOKLINE { super::trace::record(state, _ar); }
     let mut budget = SIM_BUDGET.get();
     if !budget.time_exceeded {
         match budget.deadline {
@@ -150,7 +151,7 @@ unsafe extern "C-unwind" fn sim_budget_hook(state: *mut ffi::lua_State, _ar: *mu
 /// Accounts for one log / trace entry of `text_bytes` bytes that a script is about to make the
 /// simulator record. Fails (and keeps failing for the rest of the run) once the output cap is hit,
 /// so a script cannot grow host memory without bound by flooding `print`, events, natives, etc.
-fn charge_sim_output(text_bytes: usize) -> LuaResult<()> {
+pub(super) fn charge_sim_output(text_bytes: usize) -> LuaResult<()> {
     let mut budget = SIM_BUDGET.get();
     let cost = text_bytes.saturating_add(SIM_OUTPUT_ENTRY_OVERHEAD);
     if budget.output_exceeded || cost > budget.output_left {
@@ -273,7 +274,7 @@ fn create_sandboxed_vm(limits: &SimLimits) -> LuaResult<Lua> {
             ffi::lua_sethook(
                 state,
                 Some(sim_budget_hook),
-                ffi::LUA_MASKCOUNT,
+                ffi::LUA_MASKCOUNT | super::trace::mask(),
                 SIM_HOOK_INSTRUCTION_INTERVAL,
             );
         })?;
@@ -347,6 +348,10 @@ pub struct SimResmonProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<super::scenario::Evidence>,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub frames: Vec<super::trace::Frame>,
     pub ok: bool,
     pub duration_ms: u64,
     pub logs: Vec<SimLog>,
@@ -374,55 +379,66 @@ pub fn joaat(input: &str) -> u32 {
 
 /// Convert Cfx.re compile-time backtick literals (`` `a_c_horse_arabian_white` ``) into `joaat("...")`
 /// so standard Lua 5.4 executes RedM LuaGLM scripts seamlessly.
-fn preprocess_cfx_backticks(src: &str) -> String {
-    let mut out = String::with_capacity(src.len() + 64);
+pub(super) fn preprocess_cfx_backticks(src: &str) -> String {
     let bytes = src.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_comment = false;
-
+    if !bytes.contains(&b'`') {
+        return src.to_owned();
+    }
+    let mut out = String::with_capacity(src.len() + 64);
+    let (mut start, mut i) = (0, 0);
     while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if in_comment {
-            out.push(ch);
-            if ch == '\n' {
-                in_comment = false;
-            }
+        let ch = bytes[i];
+        if ch == b'\'' || ch == b'"' {
             i += 1;
-            continue;
-        }
-        if !in_single && !in_double && ch == '-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            in_comment = true;
-            out.push_str("--");
-            i += 2;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '`' && !in_single && !in_double {
-            if let Some(rel_end) = src[i + 1..].find('`') {
-                let lit = &src[i + 1..i + 1 + rel_end];
-                if !lit.contains('\n') {
-                    out.push_str(&format!("joaat({:?})", lit));
-                    i = i + 2 + rel_end;
-                    continue;
+            while i < bytes.len() {
+                let c = bytes[i];
+                i += 1;
+                if c == b'\\' {
+                    i += 1;
+                } else if c == ch {
+                    break;
                 }
             }
+            continue;
         }
-        out.push(ch);
-        i += 1;
+        let comment = bytes[i..].starts_with(b"--");
+        if comment {
+            i += 2;
+        }
+        if bytes.get(i) == Some(&b'[') {
+            let mut j = i + 1;
+            while bytes.get(j) == Some(&b'=') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'[') {
+                let end = format!("]{}]", &src[i + 1..j]);
+                if let Some(n) = src[j + 1..].find(&end) {
+                    i = j + 1 + n + end.len();
+                    continue;
+                }
+                break;
+            }
+        }
+        if comment {
+            while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+                i += 1;
+            }
+        } else if ch == b'`' {
+            let Some(n) = src[i + 1..].find('`') else { break };
+            let lit = &src[i + 1..i + 1 + n];
+            if lit.contains(['\r', '\n']) {
+                break;
+            }
+            // Slice between ASCII delimiters. Casting UTF-8 bytes to chars corrupts menu text.
+            out.push_str(&src[start..i]);
+            out.push_str(&format!("joaat({lit:?})"));
+            i += n + 2;
+            start = i;
+        } else {
+            i += 1;
+        }
     }
+    out.push_str(&src[start..]);
     out
 }
 
@@ -487,6 +503,8 @@ pub fn run_headless_lua(
 /// A result for a run that never produced one of its own.
 fn stopped_result(started: Instant, error: String) -> SimResult {
     SimResult {
+        evidence: None,
+        frames: Vec::new(),
         ok: false,
         duration_ms: started.elapsed().as_millis() as u64,
         logs: vec![SimLog { level: "error".into(), message: error.clone() }],
@@ -530,6 +548,29 @@ fn run_with_hard_stop(
     limits: SimLimits,
     grace: Duration,
 ) -> SimResult {
+    run_worker(resource_name,file_name,source,redlookup,limits,grace,false,None)
+}
+
+pub fn debug_lua(resource_name:&str,file_name:&str,source:&str,redlookup:Option<&Arc<RedLookupEngine>>) -> SimResult {
+    run_worker(resource_name,file_name,source,redlookup,SimLimits::DEFAULT,SIM_HARD_STOP_GRACE,true,None)
+}
+
+#[test]
+fn debugger_records_real_loop_values_without_affecting_normal_execution() {
+    let code="local a=0\nfor i=1,3 do\n a=a+i\nend\nprint(a)";
+    let result=debug_lua("test","client.lua",code,None);
+    assert!(result.ok);
+    let hits:Vec<_>=result.frames.iter().filter(|f|f.line==3).collect();
+    assert_eq!(hits.len(),3);
+    assert!(hits[2].locals.contains(&("a".into(),"3".into())));
+    assert!(run_headless_lua("test","client.lua",code,None).frames.is_empty());
+}
+
+pub fn run_scenario(resource_name: &str, task: super::scenario::Scenario, redlookup: Option<&Arc<RedLookupEngine>>) -> SimResult {
+    run_worker(resource_name, "resource", "", redlookup, SimLimits::DEFAULT, SIM_HARD_STOP_GRACE, false, Some(task))
+}
+
+fn run_worker(resource_name:&str,file_name:&str,source:&str,redlookup:Option<&Arc<RedLookupEngine>>,limits:SimLimits,grace:Duration,debug:bool,task:Option<super::scenario::Scenario>) -> SimResult {
     let started = Instant::now();
     if SIM_STUCK_RUNS.load(Ordering::SeqCst) >= SIM_MAX_STUCK_RUNS {
         return stopped_result(
@@ -549,7 +590,9 @@ fn run_with_hard_stop(
         .name("scout-simulator".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let result = run_headless_lua_with_limits(&resource, &file, &code, engine.as_ref(), limits);
+            if debug { super::trace::start(&file); }
+            let mut result = run_headless_lua_with_limits(&resource, &file, &code, engine.as_ref(), limits, task.as_ref());
+            if debug { result.frames = super::trace::take(); }
             let _ = tx.send(result);
             let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
             if *st == RunState::Abandoned {
@@ -596,6 +639,7 @@ fn run_headless_lua_with_limits(
     source: &str,
     redlookup: Option<&Arc<RedLookupEngine>>,
     limits: SimLimits,
+    task: Option<&super::scenario::Scenario>,
 ) -> SimResult {
     let started = Instant::now();
     // Declared before the VM so it is dropped after it: the budget stays armed for the VM's whole life.
@@ -614,6 +658,21 @@ fn run_headless_lua_with_limits(
     let setup_result: LuaResult<()> = (|| {
         let lua = vm.as_ref().map_err(Clone::clone)?;
         let g = lua.globals();
+
+        // JSON and KVP are VM-local fixtures. No access to the player's real storage.
+        let json = lua.create_table()?;
+        json.set("encode",lua.create_function(|_, value:Value| {
+            let encoded=super::scenario::snapshot(value,0,&mut 2048)?.to_string();
+            charge_sim_output(encoded.len())?;
+            Ok(encoded)
+        })?)?;
+        json.set("decode",lua.create_function(|lua, value:String|{
+            if value.len()>262144 {return Err(mlua::Error::RuntimeError("JSON exceeds 256 KB".into()));}
+            charge_sim_output(value.len())?;
+            let v:serde_json::Value=serde_json::from_str(&value).map_err(mlua::Error::external)?;
+            lua.to_value(&v)
+        })?)?;
+        g.set("json",json)?;
 
         // 1. Capture print()
         {
@@ -899,7 +958,15 @@ fn run_headless_lua_with_limits(
             await_tbl.set("await", sql_fn.clone())?;
             for m in ["query", "prepare", "scalar", "single", "insert", "update", "execute"] {
                 let sub = lua.create_table()?;
-                sub.set("await", sql_fn.clone())?;
+                if matches!(m, "insert" | "update") {
+                    let record = sql_fn.clone();
+                    sub.set("await", lua.create_function(move |_, (q, p): (String, Option<Value>)| {
+                        record.call::<Table>((q, p))?;
+                        Ok(1) // synthetic insert id / affected row count
+                    })?)?;
+                } else {
+                    sub.set("await", sql_fn.clone())?;
+                }
                 let mt = lua.create_table()?;
                 let f = sql_fn.clone();
                 mt.set(
@@ -916,6 +983,17 @@ fn run_headless_lua_with_limits(
 
         lua.load(
             r#"
+            local kv = {}
+            function SetResourceKvp(k,v) kv[k]=v end
+            function GetResourceKvpString(k) return kv[k] end
+            function DeleteResourceKvp(k) kv[k]=nil end
+            function SetModelAsNoLongerNeeded(hash) end
+            function GetHashKey(name) return 10 end
+            function SetEntityAsMissionEntity(...) end
+            function SetEntityHeading(...) end
+            function FreezeEntityPosition(...) end
+            function SetEntityInvincible(...) end
+            function SetBlockingOfNonTemporaryEvents(...) end
             function PlayerPedId() return 101 end
             function PlayerId() return 1 end
             function GetEntityCoords(ent) return vector3(-365.4, 791.2, 116.1) end
@@ -935,10 +1013,33 @@ fn run_headless_lua_with_limits(
             function UiPromptSetText(...) end
             function UiPromptSetHoldMode(...) end
             function UiPromptRegisterEnd(...) end
+            function UiPromptHasHoldModeCompleted(...) return false end
+            function UiPromptHasStandardModeCompleted(...) return false end
+            function UiPromptSetStandardMode(...) end
+            function UiPromptSetEnabled(...) end
+            function UiPromptSetVisible(...) end
+            function UiPromptSetGroup(...) end
+            function UiPromptSetActiveGroupThisFrame(...) end
+            function SetTimeout(ms, cb) end
+            function GetClockHours() return 12 end
+            function GetPlayerPed(src) return 101 end
+            function GetPlayerName(src) return "Scout" end
+            function GetResourceState(name) return 'missing' end
+            function IsDuplicityVersion() return false end
             function UiPromptDelete(...) end
-            function SetNuiFocus(...) end
+            -- A single simulated menu. State belongs to this sandbox only.
+            do
+                local focused, keepInput = false, false
+                function SetNuiFocus(value, cursor) focused = value and value ~= 0 or false end
+                function SetNuiFocusKeepInput(value) keepInput = value and value ~= 0 or false end
+                function IsNuiFocused() return focused end
+                function IsNuiFocusKeepingInput() return keepInput end
+            end
             function SendNUIMessage(payload) print("[NUI] SendNUIMessage dispatched") end
             function RegisterNUICallback(name, cb) end
+            function RegisterCommand(name, cb, restricted) end
+            function GetPlayerIdentifierByType(id, kind) return kind .. ':scout-' .. tostring(id) end
+            function GetGameTimer() return 100 end
             function CreateVarString(p0, p1, str) return str end
 
             GlobalState = {}
@@ -947,6 +1048,32 @@ fn run_headless_lua_with_limits(
             function Entity(ent) return { state = { set = function(self, k, v) self[k] = v end } } end
 
             -- Mock RedM Frameworks (Feather, VORP, BCC-Utils, RSG-Core, RedEM:RP)
+            -- Per-player state belongs to this one sandbox. A fresh getUser
+            -- returns a snapshot so callers can check a transfer by reading again.
+            local mockAccounts = {}
+            local function mockAccount(src)
+                local id = tostring(src)
+                if not mockAccounts[id] then
+                    mockAccounts[id] = { money=250.0, gold=5.0, items={} }
+                end
+                return mockAccounts[id]
+            end
+            local function mockCurrency(account,unit,amount,sign)
+                local field = ({[0]='money',[1]='gold'})[unit]
+                if not field or type(amount)~='number' or amount<0 or amount~=amount or amount==math.huge then return false end
+                local nextAmount = account[field] + amount * sign
+                if nextAmount<0 then return false end
+                account[field] = nextAmount
+                return true
+            end
+            local function mockInventory(src,item,qty,sign)
+                if type(item)~='string' or item=='' or type(qty)~='number' or qty<=0 or qty%1~=0 then return false end
+                local items = mockAccount(src).items
+                local nextCount = (items[item] or 0) + qty * sign
+                if nextCount<0 or nextCount>1000 then return false end
+                items[item]=nextCount
+                return true
+            end
             local mockExports = {
                 ['feather-sql'] = {
                     query = function(_, q, p) return MySQL.query.await(q, p) end,
@@ -960,6 +1087,24 @@ fn run_headless_lua_with_limits(
                     AwaitReady = function() return { ok = true, value = true } end,
                     RequireSession = function(_, src) return { ok = true, value = { source = src or 1, characterId = 'char-scout-01' } } end,
                     GetAccountContext = function(_, src) return { ok = true, value = { accountId = 'acc-scout-01', source = src or 1 } } end,
+                },
+                ['feather-inventory'] = {
+                    initiate = function() return {Items={
+                        GrantItem=function() return {ok=true} end,
+                        RemoveItemByName=function() return {ok=true} end
+                    }} end
+                },
+                ['feather-economy'] = {
+                    FindAccountsByOwner=function() return {ok=true,value={
+                        {accountType='wallet',currency='dollars',status='open',accountId='mock-cash'},
+                        {accountType='wallet',currency='gold',status='open',accountId='mock-gold'}
+                    }} end,
+                    GetSystemAccount=function() return {ok=true,value={accountId='mock-sink'}} end,
+                    Transfer=function(_,req) return {ok=req.amount>0} end,
+                    Issue=function(_,req) return {ok=req.amount>0} end,
+                },
+                ['rsg-inventory'] = {
+                    AddItem=function() return true end, RemoveItem=function() return true end,
                 },
                 ['feather-menu'] = {
                     initiate = function()
@@ -980,6 +1125,7 @@ fn run_headless_lua_with_limits(
                     GetCore = function()
                         return {
                             getUser = function(src)
+                                local account=mockAccount(src)
                                 return {
                                     getUsedCharacter = {
                                         charIdentifier = 42,
@@ -988,10 +1134,16 @@ fn run_headless_lua_with_limits(
                                         lastname = 'Scout',
                                         job = 'sheriff',
                                         jobGrade = 2,
-                                        money = 250.0,
-                                        gold = 5.0,
-                                        addCurrency = function(curr, amt) print(string.format("[VORP] addCurrency(%d, %.2f)", curr, amt)) end,
-                                        removeCurrency = function(curr, amt) print(string.format("[VORP] removeCurrency(%d, %.2f)", curr, amt)) end,
+                                        money = account.money,
+                                        gold = account.gold,
+                                        addCurrency = function(curr, amt)
+                                            print(string.format("[VORP] addCurrency(%d, %.2f)", curr, amt))
+                                            return mockCurrency(account,curr,amt,1)
+                                        end,
+                                        removeCurrency = function(curr, amt)
+                                            print(string.format("[VORP] removeCurrency(%d, %.2f)", curr, amt))
+                                            return mockCurrency(account,curr,amt,-1)
+                                        end,
                                     }
                                 }
                             end,
@@ -1002,28 +1154,55 @@ fn run_headless_lua_with_limits(
                     end
                 },
                 ['vorp_inventory'] = {
-                    addItem = function(_, src, item, qty) print("[VORP Inv] addItem " .. tostring(item) .. " x" .. tostring(qty)) return true end,
-                    subItem = function(_, src, item, qty) print("[VORP Inv] subItem " .. tostring(item) .. " x" .. tostring(qty)) return true end,
-                    canCarryItem = function(_, src, item, qty, cb) if cb then cb(true) end return true end,
+                    addItem = function(_, src, item, qty)
+                        print("[VORP Inv] addItem " .. tostring(item) .. " x" .. tostring(qty))
+                        return mockInventory(src,item,qty,1)
+                    end,
+                    subItem = function(_, src, item, qty)
+                        print("[VORP Inv] subItem " .. tostring(item) .. " x" .. tostring(qty))
+                        return mockInventory(src,item,qty,-1)
+                    end,
+                    getItemCount = function(_,src,cb,item)
+                        local count=mockAccount(src).items[item] or 0
+                        if cb then cb(count) end
+                        return count
+                    end,
+                    canCarryItem = function(_, src, item, qty, cb)
+                        local ok=type(qty)=='number' and qty>0 and qty%1==0 and (mockAccount(src).items[item] or 0)+qty<=1000
+                        if cb then cb(ok) end
+                        return ok
+                    end,
                     registerUsableItem = function(_, item, cb) print("[VORP Inv] registered usable item: " .. tostring(item)) end,
                 },
                 ['bcc-utils'] = {
                     initiate = function()
+                        local prompts = {
+                            SetupPromptGroup = function(_, group)
+                                return {
+                                    RegisterPrompt = function(_, text, key, enabled, visible, pulse, mode, options)
+                                        local h = UiPromptRegisterBegin()
+                                        UiPromptSetText(h,text)
+                                        UiPromptSetControlAction(h,key)
+                                        if mode=='click' then UiPromptSetStandardMode(h,true)
+                                        else UiPromptSetHoldMode(h,(options and options.holdtime) or 1000) end
+                                        UiPromptRegisterEnd(h)
+                                        return {
+                                            Prompt = h,
+                                            HasCompleted = function()
+                                                if mode=='click' then return UiPromptHasStandardModeCompleted(h,0) end
+                                                return UiPromptHasHoldModeCompleted(h)
+                                            end,
+                                            DeletePrompt = function() UiPromptDelete(h) end,
+                                            TogglePrompt = function(_,v) UiPromptSetVisible(h,v) end,
+                                        }
+                                    end,
+                                    ShowGroup = function() end,
+                                }
+                            end
+                        }
                         return {
-                            Prompt = {
-                                SetupPromptGroup = function()
-                                    return {
-                                        RegisterPrompt = function(_, text)
-                                            return {
-                                                HasCompleted = function() return false end,
-                                                DeletePrompt = function() end,
-                                                TogglePrompt = function() end,
-                                            }
-                                        end,
-                                        ShowGroup = function() end,
-                                    }
-                                end
-                            },
+                            Prompt = prompts,
+                            Prompts = prompts,
                             Blips = {
                                 SetBlip = function(_, name) return { Remove = function() end, AddRadius = function() end, Get = function() return 501 end } end,
                             },
@@ -1042,6 +1221,7 @@ fn run_headless_lua_with_limits(
                             Functions = {
                                 GetPlayer = function(src)
                                     return {
+                                        Functions = {RemoveMoney=function() return true end, AddMoney=function() return true end},
                                         PlayerData = {
                                             citizenid = 'SCOUT001',
                                             charinfo = { firstname = 'Arthur', lastname = 'Scout' },
@@ -1172,6 +1352,8 @@ fn run_headless_lua_with_limits(
             let s_vec = sql_queries.lock().unwrap().clone();
             let resmon = build_resmon(n_vec.len(), e_vec.len(), s_vec.len());
             return SimResult {
+                evidence: None,
+                frames: Vec::new(),
                 ok: false,
                 duration_ms: started.elapsed().as_millis() as u64,
                 logs: logs.lock().unwrap().clone(),
@@ -1186,12 +1368,15 @@ fn run_headless_lua_with_limits(
     };
 
     // Text mode only: a precompiled (binary) chunk is never accepted as a script.
-    let preprocessed = preprocess_cfx_backticks(source);
-    let exec_res = lua
-        .load(&preprocessed)
-        .set_name(file_name)
-        .set_mode(ChunkMode::Text)
-        .exec();
+    let mut evidence = None;
+    let exec_res = if let Some(task) = task {
+        let mut report = super::scenario::Evidence::default();
+        let result = super::scenario::execute(&lua, task, &mut report);
+        evidence = Some(report);
+        result
+    } else {
+        lua.load(preprocess_cfx_backticks(source)).set_name(file_name).set_mode(ChunkMode::Text).exec()
+    };
 
     // A blown budget wins over whatever the script itself reported: the hook and the output cap
     // raise ordinary Lua errors, which a script may have caught, replaced or swallowed entirely.
@@ -1227,7 +1412,7 @@ fn run_headless_lua_with_limits(
         (None, Ok(())) => (true, None),
         (None, Err(e)) => {
             let msg = e.to_string();
-            if msg.contains("__SCOUT_SIM_LOOP_STOP__") {
+            if task.is_none() && msg.contains("__SCOUT_SIM_LOOP_STOP__") {
                 (true, None)
             } else {
                 logs.lock().unwrap().push(SimLog {
@@ -1247,6 +1432,8 @@ fn run_headless_lua_with_limits(
     let resmon = build_resmon(n_vec.len(), e_vec.len(), s_vec.len());
 
     let result = SimResult {
+        evidence,
+        frames: Vec::new(),
         ok,
         duration_ms: started.elapsed().as_millis() as u64,
         logs: logs.lock().unwrap().clone(),
@@ -1276,6 +1463,20 @@ fn format_lua_val(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_unicode_and_lua_strings_around_hash_expressions() {
+        let source = r#"--[==[ `keep`
+`this` ]==]
+local note = [=[café `text`]=]
+local msg = 'L\'épicerie `unchanged` 🐴'
+print(`blip_store`, "Niñez") -- `skip`"#;
+        assert_eq!(
+            preprocess_cfx_backticks(source),
+            source.replace("`blip_store`", "joaat(\"blip_store\")")
+        );
+        assert_eq!(preprocess_cfx_backticks("print('冰')"), "print('冰')");
+    }
 
     #[test]
     fn simulates_redm_lua_with_backticks_frameworks_and_natives() {
@@ -1553,7 +1754,7 @@ assert(closed == 2, "closed " .. closed .. " time(s)")
         let (tx, rx) = std::sync::mpsc::channel();
         let source = code.to_string();
         std::thread::spawn(move || {
-            let _ = tx.send(run_headless_lua_with_limits("scout_test", "test.lua", &source, None, limits));
+            let _ = tx.send(run_headless_lua_with_limits("scout_test", "test.lua", &source, None, limits, None));
         });
         match rx.recv_timeout(patience) {
             Ok(res) => res,
