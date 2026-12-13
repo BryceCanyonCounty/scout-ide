@@ -58,6 +58,10 @@ foreach ($cycle in 1,2) {
     if (((Get-Item $app).VersionInfo.FileVersion -split '\.' | Select-Object -First 3) -join '.' -ne $version) {
         throw 'Unexpected installed version.'
     }
+    # WebView2 starts before the editor is interactive. Wait for this launch's
+    # encrypted session write, even on reinstall where the profile already exists.
+    $session = "$profileDir\drafts.bin"
+    $previous = if (Test-Path $session) { (Get-Item $session).LastWriteTimeUtc } else { [datetime]::MinValue }
     $p = Start-Process -FilePath $app -ArgumentList ('"' + $manifest.DirectoryName + '"') -PassThru
     try {
         for ($i=0; $i -lt 60; $i++) {
@@ -65,6 +69,7 @@ foreach ($cycle in 1,2) {
             $p.Refresh()
             if ($p.HasExited) { throw "Scout exited during launch ($($p.ExitCode))." }
             if ($p.MainWindowHandle -and (Test-Path "$profileDir\memory.db") -and
+                (Test-Path $session) -and (Get-Item $session).LastWriteTimeUtc -gt $previous -and
                 (Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=$($p.Id)")) { break }
         }
         if ($i -ge 60 -or !$p.Responding) { throw 'Scout or WebView2 failed to start.' }
