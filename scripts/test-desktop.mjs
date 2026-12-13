@@ -498,7 +498,7 @@ async function askModel() {
   await label('Message to Scout').fill(
     'Edit the open client.lua file in this resource now with edit_file. Replace the one exact line "    local tax = 2" with "    local tax = 3". Keep its indentation. No other changes or game commands. Stop after preparing that edit for review.'
   );
-  await button('Send').click();
+  await button('Send').and(page.locator('.send-circle')).click();
   await until(
     'a real model edit proposal',
     async () => {

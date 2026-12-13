@@ -49,6 +49,7 @@ npm.cmd run build
 npm.cmd run test:templates
 npm.cmd run test:interactions
 npm.cmd run test:ui -- --workers=2
+npm run reference:prepare
 cargo test --locked --manifest-path src-tauri/Cargo.toml --features verifier --lib
 cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol,verifier --bins
 $env:SCOUT_PLUGIN_EXE = (Resolve-Path src-tauri/target/debug/scout-ide.exe).Path
@@ -96,4 +97,4 @@ For custom Logic steps, server-side approval is required before a grant or charg
 
 The isolated checkout began with $50 and two available orders. After the missing reply the test found $45, one loaf and one pending receipt. Replaying the request synchronized the receipt and left the effects unchanged. After restart, a separate purchase left $40, two loaves and two receipts. A replay and a sold-out attempt preserved those totals. This exercises known interruption points. External framework calls and SQL writes do not form a single atomic transaction. A crash with ambiguous effects still requires review.
 
-The post-change RedM player session, actual in-game menu and physical disconnect and reconnect remain unverified. Run the supervised private-server scenario before distributing a resource to players. Human study targets also remain unmeasured. Keep local evidence outside source control and inspect it for private paths and identifiers before sharing.
+The 0.2.0 beta test used a real RedM client on a private FXServer with Market Kit, oxmysql and MariaDB. The automated menu selected Bread twice and produced one $5 charge, one loaf and one sale. After receipt recovery, a resource restart, a server-confirmed disconnect and a fresh client launch, replaying the same purchase preserved the balance, inventory, stock and SQL record. Stopping the open shop released focus. This covered one account with automated inputs. Repeat with two real players and physical controls before claiming multiplayer or controller coverage. Human study targets also remain unmeasured. Keep local evidence outside source control and inspect it for private paths and identifiers before sharing.
