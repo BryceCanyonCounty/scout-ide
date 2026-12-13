@@ -45,6 +45,7 @@ fn local_panel_fixture() {
     );
     req.workspace_root = Some(path.clone());
     req.base_url = Some(endpoint);
+    req.api_key = Some(env::var("SCOUT_PANEL_KEY").unwrap());
     req.redlookup_mcp_url = None;
     req.server_root = None;
     req.seed = Some(115);

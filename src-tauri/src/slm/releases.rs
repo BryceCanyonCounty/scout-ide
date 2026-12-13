@@ -312,7 +312,19 @@ mod tests {
         ensure!(manager
             .install_local(InstallAction::Previous, &|_| {})
             .is_err());
+        let old_key = manager.session_key()?;
+        ensure!(!serde_json::to_string(&active)?.contains(&old_key));
         manager.stop_local_slm();
+        ensure!(manager.session_key().is_err());
+        manager.start_local_slm(None)?;
+        ensure!(manager.session_key()? != old_key);
+        let stale = ureq::AgentBuilder::new().redirects(0).build()
+            .get(&format!("{}/models", super::super::local_api()))
+            .set("Authorization", &format!("Bearer {old_key}"))
+            .timeout(std::time::Duration::from_secs(3))
+            .call();
+        manager.stop_local_slm();
+        ensure!(matches!(stale, Err(ureq::Error::Status(401, _))));
         drop(manager);
         let reopened = SlmManager::new();
         ensure!(reopened.status().release.studio_active);

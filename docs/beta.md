@@ -42,6 +42,7 @@ A **sample** shows an example reply. A **local simulation** runs generated Lua w
 | VORP, RSG, BCC and Feather Shops | Simulated contracts. Verify your own framework, inventory and versions on a private server before deployment. |
 
 - **Reference missing** — Press Ctrl+K and choose **Download reference**. The first load needs redlookup.com or a local data folder in Settings. Searches stay local. Refresh failure preserves the last working index.
+- **Local model access** — Start Scout 1 from Scout. Chat and inline suggestions authenticate automatically. Other apps cannot reuse the built-in model as an open API. If access checks fail, stop the model and reinstall the runtime from Settings → Models.
 - **AI unavailable** — All steps above work without AI. Allow at least 4 GB of free disk for the optional Studio v5 model. Retry an interrupted download in Settings → Models. Stop the local model before switching versions. Close heavy applications if memory is low. Check the proposed diff and run the Lua checks before applying. The model can misunderstand an edit.
 - **Server disconnected** — Check the selected server folder, license, free ports and companion version. Start FXServer, wait for the server connection, then launch RedM. See [live debugging](live-debugging.md). Review the original receipt before making another purchase after a timeout.
 - **Something went wrong** — Stop editing, back up the folder and use Undo save or the relevant checkpoint. If the files changed elsewhere, compare the versions before restoring.

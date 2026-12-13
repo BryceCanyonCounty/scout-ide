@@ -3532,6 +3532,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs 6.0.0",
+ "getrandom 0.3.4",
  "log",
  "mlua",
  "notify",

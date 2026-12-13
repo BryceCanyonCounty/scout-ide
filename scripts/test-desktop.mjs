@@ -128,6 +128,10 @@ function setup() {
   if (model) {
     assert(existsSync(gguf) && lstatSync(gguf).isFile() && lstatSync(gguf).size === release.model.size,
       'Set SCOUT_TEST_GGUF to the pinned Studio v5 GGUF. The normal profile is never modified.');
+    if (process.env.SCOUT_TEST_RUNTIME) {
+      cpSync(process.env.SCOUT_TEST_RUNTIME, join(home, 'profile/bin', release.runtime.name.split('-bin-')[0]),
+        { recursive: true, errorOnExist: true, force: false });
+    }
     const staged = join(home, 'profile/models', release.model.name);
     mkdirSync(dirname(staged), { recursive: true });
     cpSync(gguf, staged, { force: false, errorOnExist: true });
@@ -477,10 +481,27 @@ async function checkModel() {
     response.ok && (await response.json()).status === 'ok',
     'Local inference endpoint is unavailable.'
   );
-  const list = await fetch('http://127.0.0.1:47322/v1/models', { signal: AbortSignal.timeout(3500) });
-  const id = (await list.json()).data[0].id;
-  assert.equal(id, status.model_alias);
-  return id;
+  const api = 'http://127.0.0.1:47322/v1';
+  const request = (path, options) => fetch(api + path, {
+    ...options, redirect: 'error', signal: AbortSignal.timeout(3500),
+  });
+  assert.equal((await request('/models')).status, 401);
+  for (const headers of [{}, { Authorization: 'Bearer invalid' }]) {
+    const denied = await request('/chat/completions', { method: 'POST', headers, body: '{}' });
+    assert.equal(denied.status, 401);
+  }
+  for (const Origin of ['https://example.invalid', 'null', 'http://localhost:8080']) {
+    const preflight = await request('/chat/completions', {
+      method: 'OPTIONS', headers: { Origin, 'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'authorization,content-type' },
+    });
+    assert.equal(preflight.headers.get('access-control-allow-origin'), null);
+    assert.notEqual(preflight.headers.get('access-control-allow-credentials'), 'true');
+    const actual = await request('/chat/completions', { method: 'POST', headers: { Origin }, body: '{}' });
+    assert.equal(actual.status, 403);
+    assert.equal(actual.headers.get('access-control-allow-origin'), null);
+  }
+  return status.model_alias;
 }
 async function startModel() {
   const menu = page.locator('.model-popover');
@@ -516,6 +537,14 @@ async function askModel() {
     400
   );
   const id = await checkModel();
+  if (!cpuGuard) {
+    const suggestion = await page.evaluate((model) => globalThis.__TAURI_INTERNALS__.invoke(
+      'slm_fim_complete_cmd', { model, prefix: 'local answer = 40 + ', suffix: '\nprint(answer)',
+        filePath: 'client.lua', endpointBase: 'http://127.0.0.1:1', apiKey: 'ignored' }), id);
+    assert(suggestion.trim(), 'Expected a real inline suggestion from the managed runtime');
+    passed('Authenticated inline completion ignored caller credentials and endpoint overrides.');
+  }
+  passed('Rejected anonymous and invalid keys and denied cross-origin requests.');
   assert.equal(read(target), original, 'Model must not write changes before review');
   const summary = review.locator('summary');
   await expect(summary).toHaveCount(1);

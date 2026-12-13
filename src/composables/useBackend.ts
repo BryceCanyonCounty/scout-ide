@@ -1604,18 +1604,14 @@ export const backend = {
   },
 
   async fimComplete(
-    endpointBase: string,
     model: string,
     prefix: string,
     suffix: string,
-    filePath: string,
-    apiKey?: string | null
+    filePath: string
   ): Promise<string> {
     if (!isTauriRuntime()) return '';
     return invoke<string>('slm_fim_complete_cmd', {
-      endpointBase,
       model,
-      apiKey: apiKey || null,
       prefix,
       suffix,
       filePath,

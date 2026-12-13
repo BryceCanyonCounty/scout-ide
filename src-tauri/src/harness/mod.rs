@@ -201,6 +201,7 @@ mod proposal;
 pub use proposal::Proposal;
 
 pub struct HarnessServices {
+    pub local_model: Option<Arc<crate::slm::SlmManager>>,
     pub proposal: Option<Proposal>,
     pub redlookup: Arc<RedLookupEngine>,
     pub hmr: Arc<HmrManager>,
@@ -1212,7 +1213,7 @@ fn run_openai_compat_loop(
             .base_url
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "http://127.0.0.1:47322/v1".into()),
+            .unwrap_or_else(crate::slm::local_api),
         "openrouter" => "https://openrouter.ai/api/v1".into(),
         "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai".into(),
         _ => req
@@ -1339,7 +1340,17 @@ fn run_openai_compat_loop(
             // A model on this computer works on one request at a time. Stop must close the
             // connection, or the model keeps writing the stopped reply and the next
             // message waits behind it.
-            let (provider, key) = (req.provider.clone(), req.api_key.clone());
+            let provider = req.provider.clone();
+            // Keep the child credential out of serializable turns and subagent requests.
+            let key = match (&services.local_model, provider.as_str()) {
+                (Some(manager), "slm") => {
+                    if base_url != crate::slm::local_api() {
+                        return Err("Invalid built-in model endpoint.".into());
+                    }
+                    Some(manager.session_key().map_err(|e| e.to_string())?)
+                }
+                _ => req.api_key.clone(),
+            };
             let cancel = services.cancel.clone();
             return run_cancellable(&services.cancel, move || {
                 post_local_cancellable(&target, &provider, key.as_deref(), &payload, &cancel)
@@ -4946,6 +4957,7 @@ mod builtin_model_tests {
             Arc::new(RedLookupEngine::open(":memory:".into()).expect("create isolated in-memory index"))
         };
         HarnessServices {
+            local_model: None,
             proposal: None,
             redlookup,
             hmr: Arc::new(HmrManager::for_harness()),

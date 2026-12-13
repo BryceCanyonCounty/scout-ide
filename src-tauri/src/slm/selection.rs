@@ -115,6 +115,7 @@ pub(super) struct Runtime {
     pub progress: Option<LocalProgress>,
     pub selection: Option<Selection>,
     pub child: Option<Child>,
+    pub key: Option<String>,
     pub loading: bool,
     pub generation: u64,
     pub mode: Option<&'static str>,
@@ -157,6 +158,7 @@ impl Runtime {
         self.progress = None;
         self.mode = None;
         self.launched = None;
+        self.key = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -381,7 +383,8 @@ mod tests {
         ensure!(active.running && !active.loading && active.model_sha256 == chosen.model_sha256);
         ensure!(manager.select_model(None).is_err());
         ensure!(manager.install_local(super::super::InstallAction::Missing, &|_| {}).is_err());
-        let answer: serde_json::Value = ureq::post(&format!("{}/chat/completions", active.endpoint.trim_end_matches('/')))
+        let answer: serde_json::Value = ureq::AgentBuilder::new().redirects(0).build().post(&format!("{}/chat/completions", active.endpoint.trim_end_matches('/')))
+            .set("Authorization", &format!("Bearer {}", manager.session_key()?))
             .timeout(std::time::Duration::from_secs(45))
             .send_json(serde_json::json!({
                 "model": active.model_alias, "temperature": 0, "max_tokens": 48,

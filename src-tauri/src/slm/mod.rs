@@ -20,6 +20,24 @@ use std::os::windows::process::CommandExt;
 
 pub const SLM_PORT: u16 = 47322;
 
+pub(crate) fn local_api() -> String {
+    format!("http://127.0.0.1:{SLM_PORT}/v1")
+}
+
+fn session_key() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("Cannot secure the local model session."))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[test]
+fn credentials_are_per_launch_and_unavailable_when_stopped() {
+    let first = session_key().unwrap();
+    assert!(first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(first != session_key().unwrap());
+    assert!(SlmManager::new().session_key().is_err());
+}
+
 const VC_HELP: &str = "Local AI needs Microsoft Visual C++ v14 (x64). Open Settings → Models, install or repair the x64 Redistributable, then start Scout 1 again. Your model download is saved.";
 
 // Check the pinned x64 server's dependencies without executing or loading DLLs.
@@ -332,7 +350,7 @@ impl SlmManager {
             model_bytes: measured.map(|v| v.bytes),
             model_alias: alias.to_string(),
             port: SLM_PORT,
-            endpoint: format!("http://127.0.0.1:{}/v1", SLM_PORT),
+            endpoint: local_api(),
             model_tier: tier,
             model_path: model.as_ref().map(|p| p.to_string_lossy().to_string()),
             model_present: model.is_some_and(|p| p.is_file()),
@@ -410,7 +428,15 @@ impl SlmManager {
             .map(|dir| dir.join(format!("{}-mmproj-f16.gguf", alias)))
             .filter(|p| chosen.is_none() && !rdr2 && p.is_file());
 
+        let key = session_key()?;
         let mut cmd = Command::new(&bin);
+        // Inherited llama settings can append other keys or enable extra endpoints.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().to_ascii_uppercase().starts_with("LLAMA_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.env("LLAMA_API_KEY", &key);
         cmd.args([
             "-m",
             &model.to_string_lossy(),
@@ -420,6 +446,15 @@ impl SlmManager {
             "127.0.0.1",
             "--port",
             &SLM_PORT.to_string(),
+            "--no-webui",
+            "--no-slots",
+            "--cors-origins",
+            "localhost",
+            "--no-cors-credentials",
+            "--cors-methods",
+            "GET,POST",
+            "--cors-headers",
+            "Authorization,Content-Type",
             "--parallel",
             "1",
             "--jinja",
@@ -473,10 +508,11 @@ impl SlmManager {
         crate::procguard::tie_to_app_lifetime(&child);
 
         runtime.child = Some(child);
+        runtime.key = Some(key.clone());
         runtime.launched = Some(verified);
         runtime.mode = Some(if rdr2 { "cpu_rdr2_guard" } else { "gpu" });
         drop(runtime);
-        self.wait_until_ready(generation, alias)
+        self.wait_until_ready(generation, alias, &key)
     }
 
     fn log_path() -> PathBuf {
@@ -484,7 +520,8 @@ impl SlmManager {
     }
 
     /// An open port or a live child alone does not mean a model can answer.
-    fn wait_until_ready(&self, generation: u64, alias: &str) -> Result<()> {
+    fn wait_until_ready(&self, generation: u64, alias: &str, key: &str) -> Result<()> {
+        let client = ureq::AgentBuilder::new().redirects(0).build();
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
         let endpoint = format!("http://127.0.0.1:{SLM_PORT}");
         loop {
@@ -499,12 +536,27 @@ impl SlmManager {
                     bail!("{}", Self::explain_failed_start());
                 }
             }
-            if ureq::get(&format!("{endpoint}/health"))
+            if client.get(&format!("{endpoint}/health"))
                 .timeout(Duration::from_millis(900))
                 .call()
                 .is_ok_and(|r| r.status() == 200)
             {
-                let matches = ureq::get(&format!("{endpoint}/v1/models"))
+                // Never advertise a legacy or misconfigured server as ready.
+                let models = format!("{endpoint}/v1/models");
+                let denied = client.get(&models).timeout(Duration::from_secs(2)).call();
+                let preflight = client.request("OPTIONS", &format!("{endpoint}/v1/chat/completions"))
+                    .timeout(Duration::from_secs(2))
+                    .set("Origin", "https://example.invalid")
+                    .set("Access-Control-Request-Method", "POST")
+                    .set("Access-Control-Request-Headers", "authorization,content-type")
+                    .call();
+                if !matches!(denied, Err(ureq::Error::Status(401, _)))
+                    || !preflight.is_ok_and(|r| r.header("Access-Control-Allow-Origin").is_none())
+                {
+                    bail!("The local model failed its access checks. Reinstall the runtime in Settings, then Models.");
+                }
+                let matches = client.get(&models)
+                    .set("Authorization", &format!("Bearer {key}"))
                     .timeout(Duration::from_secs(2))
                     .call()
                     .ok()
@@ -590,17 +642,24 @@ impl SlmManager {
         self.status()
     }
 
+    pub(crate) fn session_key(&self) -> Result<String> {
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.refresh();
+        if runtime.loading || runtime.child.is_none() {
+            bail!("Start the built-in model in Settings, then Models.");
+        }
+        runtime.key.clone().context("Local model authentication unavailable.")
+    }
+
     /// Ultra-fast inline completion / Next-Edit ghost text against Built-in Scout RedM SLM (`enable_thinking: false`).
     pub fn fim_complete(
         &self,
-        endpoint_base: &str,
         model: &str,
-        api_key: Option<&str>,
         prefix: &str,
         suffix: &str,
         file_path: &str,
     ) -> Result<String> {
-        let url = format!("{}/chat/completions", endpoint_base.trim_end_matches('/'));
+        let url = format!("{}/chat/completions", local_api());
         let tail_prefix: String = prefix
             .chars()
             .rev()
@@ -628,14 +687,10 @@ impl SlmManager {
             ]
         });
 
-        let mut http_req = ureq::post(&url)
+        let resp = ureq::AgentBuilder::new().redirects(0).build().post(&url)
             .timeout(Duration::from_secs(5))
-            .set("Content-Type", "application/json");
-        if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
-            http_req = http_req.set("Authorization", &format!("Bearer {}", key.trim()));
-        }
-
-        let resp = http_req
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {}", self.session_key()?))
             .send_json(body)
             .with_context(|| format!("FIM request to {} failed", url))?;
 

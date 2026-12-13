@@ -28,6 +28,7 @@ If a credential was posted publicly, revoke or rotate it with the provider immed
 
 ## Trust boundaries
 
+- **Local AI.** Scout starts the built-in server on IPv4 loopback with same-origin CORS, the web UI and slot monitoring disabled, and a fresh bearer key per launch. Native chat and inline completion supply the key. Health checks remain public on loopback. Treat software that can inspect Scout or its child process as trusted. External model servers have their own access controls.
 - **Project changes.** Review AI and plugin proposals before applying them. Scout checks workspace paths and keeps history for supported edits. Use version control and backups for independent recovery. Undo cannot reverse live server effects.
 - **Simulation.** The Lua environment restricts libraries, time, memory and output. A long built-in operation can outlast the timeout. Avoid running untrusted resources on your development machine.
 - **Interface preview.** The installed app [restricts script and network sources](src-tauri/tauri.conf.json). The preview uses a separate origin and sandboxed frame with more permissive rules for game UI. Development builds use Vite and have different protections.

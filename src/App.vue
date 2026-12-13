@@ -2732,7 +2732,6 @@ async function triggerInlineFim() {
   if (!ctx) return;
   try {
     const completion = await backend.fimComplete(
-      'http://127.0.0.1:47322/v1',
       'scout-1',
       ctx.prefix,
       ctx.suffix,

@@ -661,7 +661,10 @@ async fn run_scout_agent_cmd(
     mut request: AgentTurnRequest,
 ) -> Result<serde_json::Value, String> {
     // A cloud model with no key sent uses the key saved in Windows Credential Manager.
-    if request.provider != "slm" {
+    if request.provider == "slm" {
+        request.base_url = Some(slm::local_api());
+        request.api_key = None;
+    } else {
         request.api_key = secrets::key_for(&request.provider, request.api_key.take());
     }
     // Only the chat panel can show Allow / Deny, and only one panel run goes at a time.
@@ -671,6 +674,7 @@ async fn run_scout_agent_cmd(
     let review = request.execution_mode.as_deref() != Some("plan");
     let (run_id, cancel) = state.agent_runs.start(request.run_id.as_deref(), from_panel)?;
     let services = HarnessServices {
+        local_model: Some(state.slm.clone()),
         proposal: review.then(harness::Proposal::default),
         redlookup: state.redlookup.clone(),
         hmr: state.hmr.clone(),
@@ -958,9 +962,7 @@ fn slm_install_cancel_cmd(state: State<'_, AppState>) {
 #[tauri::command]
 async fn slm_fim_complete_cmd(
     state: State<'_, AppState>,
-    endpoint_base: String,
     model: String,
-    api_key: Option<String>,
     prefix: String,
     suffix: String,
     file_path: String,
@@ -968,9 +970,7 @@ async fn slm_fim_complete_cmd(
     let slm = state.slm.clone();
     tokio::task::spawn_blocking(move || {
         slm.fim_complete(
-            &endpoint_base,
             &model,
-            api_key.as_deref(),
             &prefix,
             &suffix,
             &file_path,

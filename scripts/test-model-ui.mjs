@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
@@ -55,6 +55,8 @@ const port = String(listener.address().port)
 listener.close()
 await once(listener, 'close')
 const url = 'http://127.0.0.1:' + port
+const key = randomBytes(32).toString('hex')
+const runtimeEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^LLAMA_/i.test(name)))
 const proc = spawn(
   server,
   [
@@ -62,6 +64,7 @@ const proc = spawn(
     weights,
     '--host',
     '127.0.0.1',
+    '--no-webui', '--no-slots', '--cors-origins', 'localhost', '--no-cors-credentials',
     '--port',
     port,
     '-c',
@@ -76,7 +79,7 @@ const proc = spawn(
     '--alias',
     'scout-1',
   ],
-  { stdio: 'ignore', windowsHide: true }
+  { stdio: 'ignore', windowsHide: true, env: { ...runtimeEnv, LLAMA_API_KEY: key } }
 )
 const closed = once(proc, 'close')
 try {
@@ -86,7 +89,9 @@ try {
     if (status?.ok) break
     await delay(500)
   }
-  const ready = await fetch(url + '/v1/models', { signal: AbortSignal.timeout(5000) })
+  const options = () => ({ redirect: 'error', signal: AbortSignal.timeout(5000) })
+  assert.equal((await fetch(url + '/v1/models', options())).status, 401)
+  const ready = await fetch(url + '/v1/models', { ...options(), headers: { Authorization: 'Bearer ' + key } })
   assert(ready.ok && (await ready.json()).data.some((m) => m.id === 'scout-1'), 'Local model unavailable')
   const suite = spawn(
     process.execPath,
@@ -108,6 +113,7 @@ try {
       env: {
         ...process.env,
         SCOUT_PANEL_HARNESS: testBin,
+        SCOUT_PANEL_KEY: key,
         SCOUT_PANEL_URL: url + '/v1',
         SCOUT_PANEL_DIGEST: digest,
         SCOUT_PANEL_BYTES: String(statSync(weights).size),
