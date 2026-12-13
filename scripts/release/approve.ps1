@@ -22,8 +22,14 @@ try {
     gh release download $Tag --repo $repo --dir $dir
     node scripts/release/check-assets.mjs $dir
     $publisher = gh variable get SIGNING_PUBLISHER --repo $repo
-    & "$PSScriptRoot/check-publisher.ps1" -ReleaseDir $dir -Publisher $publisher -SevenZip $SevenZip
+    # The offline verifier must still extract and rename temporary files in a dry run.
+    & {
+        $WhatIfPreference = $false
+        & "$PSScriptRoot/check-publisher.ps1" -ReleaseDir $dir -Publisher $publisher -SevenZip $SevenZip
+    }
     if (!$PSCmdlet.ShouldProcess("$repo $Tag", 'Publish verified prerelease and propose beta channel PR')) { return }
+    if ((gh api "repos/$repo/commits/$Tag" --jq .sha) -cne $head -or
+        (gh api "repos/$repo/commits/main" --jq .sha) -cne $head) { throw 'Tag or main changed during verification.' }
     if ($release.isDraft) {
         gh release edit $Tag --repo $repo --draft=false --prerelease --latest=false
     }
@@ -55,5 +61,5 @@ try {
         gh pr create --repo $repo --head $branch --base main --title "Offer Scout $version to beta users" --body "Verified the signed installers and public manifest for $Tag. Merge to activate the beta update."
     }
 } finally {
-    Remove-Item -LiteralPath $dir -Recurse -Force
+    Remove-Item -LiteralPath $dir -Recurse -Force -WhatIf:$false
 }

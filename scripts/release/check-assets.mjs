@@ -18,7 +18,9 @@ export function checkAssets(dir, notes, key) {
   for (const [format, name] of Object.entries(assets(version))) {
     binaries[format] = { data: read(name), signature: read(name + '.sig').toString().trim() }
   }
-  assert.deepEqual(feed, manifest(version, notes.trim(), binaries, key, feed.pub_date))
+  // The Windows runner and the approving checkout can use different Git line endings.
+  assert.equal(feed.notes.replaceAll('\r\n', '\n'), notes.trim().replaceAll('\r\n', '\n'))
+  assert.deepEqual(feed, manifest(version, feed.notes, binaries, key, feed.pub_date))
   const sums = [...names, sample].map(name =>
     createHash('sha256').update(read(name)).digest('hex') + '  ' + name + '\n')
   assert.equal(read('SHA256SUMS.txt').toString(), sums.join(''))
