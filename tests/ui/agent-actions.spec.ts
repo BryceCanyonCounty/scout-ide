@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { resolve, join } from 'node:path'
 import { tmpdir } from 'node:os'
 const { models }: typeof import('../../docs/evaluation/training.json') = JSON.parse(
@@ -107,22 +107,25 @@ test.beforeEach(async ({ page }) => {
   }
   await page.exposeFunction(
     'luaTrial',
-    (task: { side: string; scripts: { code: string; path: string }[]; actions?: unknown[] }) => {
+    async (task: { side: string; scripts: { code: string; path: string }[]; actions?: unknown[] }) => {
       const scripts = [...task.scripts]
       const file = scripts.pop()!
-      const run = spawnSync(exe, [], {
-        timeout: 18000,
-        encoding: 'utf8',
-        windowsHide: true,
-        input: JSON.stringify({ code: file.code, file_path: file.path, task: { ...task, scripts } }),
-        env: {
-          ...process.env,
-          SCOUT_VERIFIER_DB: join(tmp, 'lookup.db'),
-          REDLOOKUP_DATA: resolve('.work/reference-v1'),
-        },
+      // Keep Playwright's event loop free to acknowledge the click while Lua runs.
+      const output = await new Promise<string>((done, fail) => {
+        const child = execFile(exe, [], {
+          timeout: 18000,
+          encoding: 'utf8',
+          windowsHide: true,
+          env: {
+            ...process.env,
+            SCOUT_VERIFIER_DB: join(tmp, 'lookup.db'),
+            REDLOOKUP_DATA: resolve('.work/reference-v1'),
+          },
+        }, (error, stdout) => error ? fail(error) : done(stdout))
+        child.stdin!.on('error', fail)
+        child.stdin!.end(JSON.stringify({ code: file.code, file_path: file.path, task: { ...task, scripts } }))
       })
-      expect(run.status, run.stderr).toBe(0)
-      const r = JSON.parse(run.stdout)
+      const r = JSON.parse(output)
       return {
         ok: r.sim_ok,
         error: r.sim_error,
@@ -1286,7 +1289,7 @@ test('A custom account action shows actual transfers, denied requests and partia
     ['Test failed write', '-4.95 cash. Earlier changes still took effect.'],
   ]) {
     await list.getByRole('button', { name }).click()
-    await expect(result).toContainText(expected)
+    await expect(result).toContainText(expected, { timeout: 18000 })
     await expect(result).toContainText('Simulated locally')
     if (name !== 'Test with approval') await expect(result).not.toContainText('+3 baguette')
   }
@@ -1401,7 +1404,7 @@ test('Reconnect a legacy three-button shop without changing the original files',
   await choice.selectOption({ label: 'Lantern Oil · $8' })
   await page.getByRole('combobox', { name: 'Situation', exact: true }).selectOption('exact')
   await page.getByRole('button', { name: 'Run test', exact: true }).click()
-  await expect(page.locator('.play-report .effects')).toContainText('$8 → $0')
+  await expect(page.locator('.play-report .effects')).toContainText('$8 → $0', { timeout: 18000 })
   await expect(page.locator('.play-report')).toContainText('lantern_oil')
   const after = await disk(page)
   expect(after.files).toEqual(before.files)
@@ -1555,7 +1558,7 @@ test('A creator can save a checked draft, reopen it, retest a change and restore
   const effects = page.locator('.play-report .effects')
   await situation.selectOption('exact')
   await button('Run test').click()
-  await expect(effects).toContainText('$5 → $0')
+  await expect(effects).toContainText('$5 → $0', { timeout: 18000 })
   await expect(effects).toContainText('0 → 1')
   await effects.scrollIntoViewIfNeeded()
   const stages = page.locator('.play-report .stages')
