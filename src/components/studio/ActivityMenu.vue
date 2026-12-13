@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RefreshCcw, Monitor, Smartphone } from 'lucide-vue-next'
 import { compiledActivity, interaction, framework, selectedProductId } from '@/composables/useResourceProject'
 import { usePlayTests } from '@/composables/usePlayTests'
@@ -21,12 +21,17 @@ const hint = ref('')
 const desktop = isTauriRuntime()
 const menuUrl = ref('')
 let session = 0
-let ready = false
+let port: MessagePort | undefined
+const initialized = new WeakSet<HTMLIFrameElement>()
+function disconnect() {
+  port?.close()
+  port = undefined
+  session++
+}
 // A language or style edit replaces the document. Retire the old frame before
 // any preview updates or pending simulation results can reach its replacement.
 watch(source, () => {
-  ready = false
-  session++
+  disconnect()
   menuUrl.value = ''
 })
 // A srcdoc would inherit the desktop editor's CSP and block the menu script.
@@ -46,13 +51,22 @@ if (desktop) {
   }, { immediate: true })
 }
 function loaded(event: Event) {
-  if (event.target !== menu.value) return
-  ready = true
+  const frame = menu.value
+  if (!frame?.contentWindow || event.target !== frame) return
+  disconnect()
+  // Never reconnect a frame that navigated away from its generated document.
+  if (initialized.has(frame)) return
+  initialized.add(frame)
+  const channel = new MessageChannel()
+  port = channel.port1
+  port.onmessage = fromMenu
+  // A sandbox without allow-same-origin has an opaque origin. Transfer only
+  // the endpoint here. All menu data travels over the document's own port.
+  frame.contentWindow.postMessage('scout-connect', '*', [channel.port2])
   open()
 }
 function send(data: unknown) {
-  if (!ready) return
-  menu.value?.contentWindow?.postMessage(JSON.parse(JSON.stringify(data)), '*')
+  port?.postMessage(JSON.parse(JSON.stringify(data)))
 }
 function open() {
   session++
@@ -70,7 +84,7 @@ function open() {
 watch([mode, () => compiledActivity.value?.revision], open)
 async function fromMenu(e: MessageEvent) {
   const d = interaction.value
-  if (!ready || !d || !menu.value || e.source !== menu.value.contentWindow || e.data?.type !== 'scout-menu') return
+  if (!port || !d || e.target !== port || e.data?.type !== 'scout-menu') return
   if (e.data.name === 'close') {
     session++
     hint.value = 'Closed. Choose Reopen to try another item.'
@@ -112,11 +126,7 @@ async function fromMenu(e: MessageEvent) {
     })
   }
 }
-onMounted(() => window.addEventListener('message', fromMenu))
-onBeforeUnmount(() => {
-  session++
-  window.removeEventListener('message', fromMenu)
-})
+onBeforeUnmount(disconnect)
 </script>
 <template>
   <section v-if="interaction" class="menu-preview">

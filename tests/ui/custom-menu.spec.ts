@@ -1,3 +1,4 @@
+import { findLinkedFiles } from '../../src/components/nui/linkedFiles'
 import { test, expect } from '@playwright/test'
 import { compileVisualNuiHtml, createDefaultWidget } from '../../src/components/nui/nuiDesignerModel'
 
@@ -63,4 +64,20 @@ test('exported custom menu starts hidden, uses safe areas and recovers focus aft
   await button.click()
   await expect(menu).toBeHidden()
   expect(errors).toEqual([])
+})
+
+test('file hints inspect inert markup without loading linked content', async ({ page }) => {
+  const requests: string[] = []
+  await page.route('**/*', route => {
+    requests.push(route.request().url())
+    return route.abort()
+  })
+  const files = await page.evaluate(findLinkedFiles, `
+    <!-- <img src="ignored.png"> -->
+    <script>const text = '<img src="example.png">'</script >
+    <script src="client.js"></script><link href="theme.css">
+    <img src="https://example.org/never.png"><img src="icon.png"><img src="icon.png">
+    <audio src="nui://music/start.ogg"></audio>`)
+  expect(files).toEqual(['client.js', 'theme.css', 'icon.png', 'nui://music/start.ogg'])
+  expect(requests).toEqual([])
 })
