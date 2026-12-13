@@ -1,4 +1,5 @@
 pub mod data;
+pub mod catalog;
 
 pub mod request;
 
@@ -93,6 +94,9 @@ pub struct RedLookupStats {
     pub vehicles: i64,
     pub db_path: String,
     pub source_dir: Option<String>,
+    pub origin: Option<String>,
+    pub updated: Option<String>,
+    pub retained_controls: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +108,7 @@ pub struct SymbolResolution {
 pub struct RedLookupEngine {
     conn: Mutex<Connection>,
     db_path: PathBuf,
-    source_dir: Mutex<Option<String>>,
+    refresh_lock: Mutex<()>,
 }
 
 impl RedLookupEngine {
@@ -127,7 +131,7 @@ impl RedLookupEngine {
         Ok(Self {
             conn: Mutex::new(conn),
             db_path,
-            source_dir: Mutex::new(None),
+            refresh_lock: Mutex::new(()),
         })
     }
 
@@ -201,6 +205,9 @@ impl RedLookupEngine {
             )
             .ok();
 
+        let meta = |key: &str| -> Option<String> {
+            conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |row| row.get(0)).ok()
+        };
         Ok(RedLookupStats {
             total,
             objects: count_kind("object"),
@@ -210,7 +217,10 @@ impl RedLookupEngine {
             blips: count_kind("blip"),
             vehicles: count_kind("vehicle"),
             db_path: self.db_path.to_string_lossy().to_string(),
-            source_dir: stored_src.or_else(|| self.source_dir.lock().unwrap().clone()),
+            source_dir: stored_src,
+            origin: meta("data_origin"),
+            updated: meta("api_updated"),
+            retained_controls: meta("retained_controls").and_then(|n| n.parse().ok()).unwrap_or(0),
         })
     }
 
@@ -243,6 +253,23 @@ impl RedLookupEngine {
 
     /// Ingest all 6 RedLookup datasets from a `redlookup/public/data` directory in a single fast transaction.
     pub fn ingest_from_data_dir(&self, data_dir: &Path) -> Result<RedLookupStats> {
+        let _guard = self.refresh_lock.try_lock().map_err(|_| anyhow::anyhow!("RedLookup is already updating."))?;
+        self.ingest(data_dir, None)
+    }
+
+    pub(crate) fn restore_download(&self, dir: &Path) -> Result<Option<RedLookupStats>> {
+        let _guard = self.refresh_lock.try_lock().map_err(|_| anyhow::anyhow!("RedLookup is already updating."))?;
+        if self.has_data() {
+            return Ok(None);
+        }
+        self.ingest_with_origin(dir, None, "download").map(Some)
+    }
+
+    fn ingest(&self, data_dir: &Path, snapshot: Option<&catalog::Snapshot>) -> Result<RedLookupStats> {
+        self.ingest_with_origin(data_dir, snapshot, "folder")
+    }
+
+    fn ingest_with_origin(&self, data_dir: &Path, snapshot: Option<&catalog::Snapshot>, local_origin: &str) -> Result<RedLookupStats> {
         // The old index is cleared first, so refuse a folder that would leave it empty.
         if !data::is_complete(data_dir) {
             bail!(
@@ -253,6 +280,15 @@ impl RedLookupEngine {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
+        // Old BCC snapshots include extra bindings. Keep only missing hashes,
+        // never user-supplied folder contents, when switching to the API.
+        if snapshot.is_some() {
+            tx.execute_batch(
+                "CREATE TEMP TABLE saved_controls AS
+                 SELECT * FROM entries WHERE kind='control' AND
+                 (SELECT value FROM meta WHERE key='data_origin') IN ('bundled','download','api-v1');"
+            )?;
+        }
         tx.execute("DELETE FROM entries", [])?;
         tx.execute("DELETE FROM entries_fts", [])?;
 
@@ -457,7 +493,7 @@ impl RedLookupEngine {
                             .and_then(|v| v.as_str())
                             .unwrap_or("shared");
                         let examples_json = item
-                            .get("examples")
+                            .get("examples").filter(|v| !v.is_null())
                             .and_then(|v| serde_json::to_string(v).ok());
                         let extra = serde_json::json!({
                             "source": "cfx",
@@ -489,15 +525,32 @@ impl RedLookupEngine {
             }
         }
 
-        // Rebuild FTS5 index in one pass
+        let total: i64 = tx.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?;
+        let kinds: i64 = tx.query_row("SELECT COUNT(DISTINCT kind) FROM entries", [], |r| r.get(0))?;
+        if total <= 0 || kinds != 6 {
+            bail!("The RedLookup snapshot is incomplete. The current data was kept.");
+        }
+        tx.execute("DELETE FROM meta WHERE key IN ('source_dir','api_updated','retained_controls','data_origin','data_version')", [])?;
+        let put = |key: &str, value: &str| tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)", params![key, value]);
+        if let Some(snapshot) = snapshot {
+            if total != snapshot.expected as i64 { bail!("RedLookup count changed. Retry the refresh."); }
+            let retained = tx.execute(
+                "INSERT INTO entries SELECT old.* FROM saved_controls old
+                 WHERE NOT EXISTS(SELECT 1 FROM entries WHERE kind='control' AND hash_hex=old.hash_hex)",
+                [],
+            )?;
+            tx.execute("DROP TABLE saved_controls", [])?;
+            put("retained_controls", &retained.to_string())?;
+            put("api_updated", &snapshot.updated)?;
+            put("data_origin", "api-v1")?;
+            put("data_version", &snapshot.version)?;
+        } else {
+            put("source_dir", &data_dir.to_string_lossy())?;
+            put("data_origin", local_origin)?;
+            put("data_version", &data::version_of(data_dir).unwrap_or_default())?;
+        }
         tx.execute("INSERT INTO entries_fts(entries_fts) VALUES('rebuild')", [])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES('source_dir', ?1)",
-            params![data_dir.to_string_lossy().to_string()],
-        )?;
         tx.commit()?;
-
-        *self.source_dir.lock().unwrap() = Some(data_dir.to_string_lossy().to_string());
         drop(conn);
         self.stats()
     }
@@ -543,19 +596,20 @@ impl RedLookupEngine {
         // Direct reverse hash lookup (hex 0x... or signed/unsigned decimal integer)
         if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
             let norm = normalize_hex(trimmed);
+            let padded = parse_hex_u64(&norm).filter(|v| *v <= u32::MAX as u64).map(|n| format!("0x{n:08X}"));
             let mut stmt = conn.prepare(
                 "SELECT id, kind, name, camel_name, namespace, hash_hex, hash_signed, hash_unsigned,
                         key_hint, apiset, build, image, description, params_json, return_type,
                         examples_json, extra_json
                  FROM entries
-                 WHERE (hash_hex = ?1 OR hash_hex LIKE ?2)
+                 WHERE (hash_hex IN (?1, ?5) OR hash_hex LIKE ?2)
                    AND (?3 IS NULL OR kind = ?3)
                  ORDER BY CASE WHEN hash_hex = ?1 THEN 0 ELSE 1 END, id ASC
                  LIMIT ?4",
             )?;
             let like = format!("{}%", norm);
             let kind_opt = kind.filter(|s| !s.is_empty() && *s != "all");
-            let rows = stmt.query_map(params![norm, like, kind_opt, cap], map_entry)?;
+            let rows = stmt.query_map(params![norm, like, kind_opt, cap, padded], map_entry)?;
             let found: Vec<RedLookupEntry> = rows.filter_map(|r| r.ok()).collect();
             if !found.is_empty() {
                 return Ok(found);
@@ -727,16 +781,17 @@ impl RedLookupEngine {
 
         if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
             let norm = normalize_hex(trimmed);
+            let padded = parse_hex_u64(&norm).filter(|v| *v <= u32::MAX as u64).map(|n| format!("0x{n:08X}"));
             let mut stmt = conn.prepare(
                 "SELECT id, kind, name, camel_name, namespace, hash_hex, hash_signed, hash_unsigned,
                         key_hint, apiset, build, image, description, params_json, return_type,
                         examples_json, extra_json
                  FROM entries
-                 WHERE hash_hex = ?1
+                 WHERE hash_hex IN (?1, ?2)
                  ORDER BY CASE kind WHEN 'native' THEN 0 WHEN 'control' THEN 1 WHEN 'blip' THEN 2 ELSE 3 END
                  LIMIT 1",
             )?;
-            let mut rows = stmt.query_map(params![norm], map_entry)?;
+            let mut rows = stmt.query_map(params![norm, padded], map_entry)?;
             return Ok(rows.next().and_then(|r| r.ok()));
         }
 
@@ -1094,14 +1149,14 @@ mod tests {
 
     #[test]
     fn ingests_the_supplied_redlookup_data() {
-        let bundled=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/redlookup-data");
-        check_ingestion(&bundled,true);
-        if let Some(dir)=std::env::var_os("SCOUT_TEST_REDLOOKUP_DATA"){
-            check_ingestion(Path::new(&dir),false);
+        let data = super::catalog::fixture_dir();
+        check_ingestion(&data);
+        if let Some(dir) = std::env::var_os("SCOUT_TEST_REDLOOKUP_DATA") {
+            check_ingestion(Path::new(&dir));
         }
     }
 
-    fn check_ingestion(local_data:&Path,bundled:bool) {
+    fn check_ingestion(local_data: &Path) {
         let fixture=tempfile::tempdir().unwrap();
         let tmp_db = fixture.path().join("index.db");
         let controls:Vec<Value>=serde_json::from_slice(&fs::read(local_data.join("controls/data.json")).unwrap()).unwrap();
@@ -1114,7 +1169,7 @@ mod tests {
         assert!(stats.peds > 1900);
         // Alternate snapshots may consolidate duplicate definitions. The complete input must survive.
         assert_eq!(stats.controls,controls.len() as i64);
-        if bundled { assert!(stats.controls>800); }
+        assert!(stats.controls > 600);
         assert!(stats.blips > 500);
         assert!(stats.vehicles > 100);
 
@@ -1134,10 +1189,7 @@ mod tests {
 
     #[test]
     fn plain_words_find_a_native_in_any_order() {
-        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("redlookup-data");
-        if !data.join("natives").is_dir() {
-            return;
-        }
+        let data = super::catalog::fixture_dir();
         let tmp_db = std::env::temp_dir().join(format!("scout_ide_words_{}.db", std::process::id()));
         let _ = fs::remove_file(&tmp_db);
         let engine = RedLookupEngine::open(tmp_db.clone()).expect("open db");
@@ -1170,10 +1222,7 @@ mod tests {
 
     #[test]
     fn a_request_in_plain_language_finds_its_natives() {
-        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("redlookup-data");
-        if !data.join("natives").is_dir() {
-            return;
-        }
+        let data = super::catalog::fixture_dir();
         let tmp_db = std::env::temp_dir().join(format!("scout_ide_request_{}.db", std::process::id()));
         let _ = fs::remove_file(&tmp_db);
         let engine = RedLookupEngine::open(tmp_db.clone()).expect("open db");
@@ -1223,10 +1272,7 @@ mod tests {
 
     #[test]
     fn every_concept_points_at_words_natives_really_have() {
-        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("redlookup-data");
-        if !data.join("natives").is_dir() {
-            return;
-        }
+        let data = super::catalog::fixture_dir();
         let tmp_db = std::env::temp_dir().join(format!("scout_ide_concepts_{}.db", std::process::id()));
         let _ = fs::remove_file(&tmp_db);
         let engine = RedLookupEngine::open(tmp_db.clone()).expect("open db");

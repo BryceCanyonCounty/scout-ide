@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SupportReport from './SupportReport.vue';
+import { refreshReferenceCatalog, referenceBusy as syncing, referenceError } from '@/composables/useReferenceCatalog';
 import LocalModelChoice from './LocalModelChoice.vue';
 import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue';
 import {
@@ -297,8 +299,6 @@ function memoryKindLabel(value: string) {
 }
 
 const showKey = ref(false);
-/** Which way of loading RedLookup data is running: the download, a folder, or neither. */
-const syncing = ref<'' | 'download' | 'folder'>('');
 const generatingStubs = ref(false);
 const customDataDir = ref(props.stats?.source_dir ?? '');
 // Stats can arrive after this tab opens; fill the folder in once, without overwriting what was typed.
@@ -739,38 +739,16 @@ function sessionMessages(turns: number) {
   return `${n} ${n === 1 ? 'message' : 'messages'}`;
 }
 
-/** Get the newest RedLookup data from redlookup.com (an empty folder means "download it"). */
 async function reloadRedLookupData() {
-  if (syncing.value) return;
-  syncing.value = 'download';
-  try {
-    const next = await backend.syncRedLookupData('');
-    emit('stats-updated', next);
-    emit('toast', `RedLookup data is ready (${next.total.toLocaleString()} entries).`);
-  } catch (err) {
-    emit(
-      'toast',
-      `Could not get the newest RedLookup data. Check your internet connection, then try again. ${friendlyError(err)}`
-    );
-  } finally {
-    syncing.value = '';
-  }
+  const next = await refreshReferenceCatalog();
+  if (next) emit('toast', `RedLookup is ready offline (${next.total.toLocaleString()} entries).`);
 }
 
-/** Advanced: load the data from a folder on this PC instead of downloading it. */
 async function loadRedLookupFromFolder() {
   const dir = customDataDir.value.trim();
-  if (syncing.value || !dir) return;
-  syncing.value = 'folder';
-  try {
-    const next = await backend.syncRedLookupData(dir);
-    emit('stats-updated', next);
-    emit('toast', `RedLookup data is ready (${next.total.toLocaleString()} entries).`);
-  } catch (err) {
-    emit('toast', `Could not load RedLookup data from that folder. ${friendlyError(err)}`);
-  } finally {
-    syncing.value = '';
-  }
+  if (!dir) return;
+  const next = await refreshReferenceCatalog(dir);
+  if (next) emit('toast', `Loaded ${next.total.toLocaleString()} entries from your folder.`);
 }
 
 async function generateStubs() {
@@ -1007,10 +985,10 @@ onMounted(() => {
                     Local model
                     <span v-if="localModelInstalled" class="state-word">{{ localModelStarting ? 'Starting…' : localModelChange === 'stopping' ? 'Stopping…' : slmStatus?.running ? 'Running' : 'Stopped' }}</span>
                   </h3>
-                  <div class="sub">Runs on this PC. Sending a message starts the selected model when needed.</div>
+                  <div class="sub">Optional. You can build and test a resource without AI. Chat starts the selected model on this PC.</div>
                 </div>
               </div>
-              <button v-if="localModelInstalled" type="button" class="btn-primary" :disabled="localModelBusy" @click="toggleLocalScout">
+              <button v-if="localModelInstalled && !slmInstall.running" type="button" class="btn-primary" :disabled="localModelBusy" @click="toggleLocalScout">
                 <Square v-if="slmStatus?.running" :size="12" aria-hidden="true" />
                 <Play v-else :size="12" aria-hidden="true" />
                 {{ localModelStarting ? 'Starting…' : slmStatus?.running ? 'Stop' : 'Start' }}
@@ -1024,7 +1002,7 @@ onMounted(() => {
               <span v-else class="pill">Not installed</span>
             </div>
 
-            <div v-if="!localModelInstalled && !slmStatus?.custom" class="setup-steps">
+            <div v-if="slmInstall.running || slmInstall.error" class="setup-steps">
               <div v-if="slmInstall.running" class="install-progress" role="status">
                 <div class="install-line">
                   <span>{{ installLine }}</span>
@@ -1049,13 +1027,15 @@ onMounted(() => {
                 {{ slmInstall.error }}
               </div>
 
+            </div>
+            <div v-if="!localModelInstalled && !slmStatus?.custom" class="setup-steps">
               <div class="setup-step" :class="{ done: slmStatus?.model_present }">
                 <span class="step-mark"><Check v-if="slmStatus?.model_present" :size="12" role="img" aria-label="Done" /></span>
                 <div>
                   <strong>Model file</strong>
                   <span v-if="slmStatus?.model_present">On this PC.</span>
                   <span v-else-if="modelDownloadable">
-                    {{ slmInstall.plan?.model ? `${formatBytes(slmInstall.plan.model.size)} download. ` : '' }}Install fetches it for you.
+                    {{ slmInstall.plan?.model ? `${formatBytes(slmInstall.plan.model.size)} download. ` : '' }}Scout 1 Studio v5 from Hugging Face. Allow 4 GB of free disk space.
                   </span>
                   <span v-else>
                     Not available to download yet. If you were given the model file, put it in
@@ -1070,13 +1050,13 @@ onMounted(() => {
                   <span v-if="slmStatus?.llama_server_present">On this PC.</span>
                   <span v-else>
                     {{ slmInstall.plan?.runtime ? `${formatBytes(slmInstall.plan.runtime.size)} download. ` : '' }}The
-                    program that runs the model (llama.cpp, from its official releases). Install fetches it for you.
+                    program that runs the model (llama.cpp b13051 from GitHub).
                   </span>
                 </div>
               </div>
               <p class="desc">
                 Everything goes in <code>%LOCALAPPDATA%\scout-ide\</code> and each download is checked before it is
-                used. Prefer not to install anything? Add a cloud API key below instead.
+                used. On a PC with little free memory, close other apps first. You can skip this step.
               </p>
             </div>
 
@@ -1778,7 +1758,7 @@ onMounted(() => {
           <div class="sec-head">
             <div>
               <h1>Updates</h1>
-              <p>Scout IDE keeps itself up to date. You choose when it restarts.</p>
+              <p>Scout checks the beta channel. You choose when to restart.</p>
             </div>
           </div>
 
@@ -1844,10 +1824,11 @@ onMounted(() => {
               <p class="desc update-notes" tabindex="0">{{ appUpdate.notes }}</p>
             </template>
             <p class="desc">
-              Updates come from Scout IDE's official releases and are checked against the publisher's signature before
-              they install. Your files, settings and models are not touched.
+              Scout verifies the updater signature before installation. Save open files before restarting.
+              Model downloads are managed separately.
             </p>
           </section>
+          <SupportReport class="card" :model="slmStatus" :stats="stats" />
         </template>
 
         <template v-else-if="section === 'redlookup'">
@@ -1864,8 +1845,18 @@ onMounted(() => {
           <section class="card">
             <div class="card-head">
               <div>
-                <h3>What's loaded</h3>
-                <div class="sub">Reload Data gets the newest data from redlookup.com. It needs an internet connection.</div>
+                <h3>{{ lookupTotal ? 'Available offline' : 'Download the reference' }}</h3>
+                <div class="sub">
+                  RedLookup sends a copy of its catalog to this PC. Searches and code checks run locally.
+                  This download sends no project files or search text.
+                </div>
+                <div v-if="stats?.origin === 'api-v1' && stats.updated" class="sub">
+                  RedLookup API v1 · Data updated {{ new Date(stats.updated).toLocaleDateString() }}
+                  <span v-if="stats.retained_controls"> · Kept {{ stats.retained_controls }} extra control bindings from your previous copy.</span>
+                </div>
+                <div v-else-if="stats?.origin === 'folder'" class="sub">
+                  Using your local folder. Refreshing replaces this index with the online catalog.
+                </div>
               </div>
               <button
                 type="button"
@@ -1875,18 +1866,20 @@ onMounted(() => {
                 @click="reloadRedLookupData"
               >
                 <RefreshCw :size="13" :class="{ spin: syncing === 'download' }" aria-hidden="true" />
-                {{ syncing === 'download' ? 'Reloading…' : 'Reload Data' }}
+                {{ syncing === 'download' ? 'Updating…' : lookupTotal ? 'Reload Data' : 'Download reference' }}
               </button>
             </div>
-            <div v-if="stats" class="stats-grid">
+            <p v-if="referenceError" role="alert" class="install-error">{{ referenceError }}</p>
+            <div v-if="stats && lookupTotal" class="stats-grid">
               <div class="stat-tile"><span class="mono big">{{ stats.total.toLocaleString() }}</span><span class="muted">Total</span></div>
               <div class="stat-tile"><span class="mono big">{{ stats.natives.toLocaleString() }}</span><span class="muted">Natives</span></div>
               <div class="stat-tile"><span class="mono big">{{ stats.objects.toLocaleString() }}</span><span class="muted">Objects</span></div>
               <div class="stat-tile"><span class="mono big">{{ stats.peds.toLocaleString() }}</span><span class="muted">Peds</span></div>
               <div class="stat-tile"><span class="mono big">{{ stats.controls.toLocaleString() }}</span><span class="muted">Controls</span></div>
               <div class="stat-tile"><span class="mono big">{{ stats.blips.toLocaleString() }}</span><span class="muted">Blips</span></div>
+              <div class="stat-tile"><span class="mono big">{{ stats.vehicles.toLocaleString() }}</span><span class="muted">Vehicles</span></div>
             </div>
-            <div v-else class="empty-note">Nothing loaded yet. Press Reload Data to get it.</div>
+            <div v-else class="empty-note">A connection is needed for the first download. You can also load a folder under Advanced.</div>
 
             <details class="advanced">
               <summary>Advanced</summary>

@@ -14,7 +14,7 @@ If the connection drops, keep the original order. **Try again** asks about that 
 
 ## Check a purchase
 
-Choose **Try a purchase**. **Exact cash** calls the exported Lua with a simulated customer. Check the balance, item and receipt. Then use the case selector and **Run test**.
+Choose **Try a purchase**. **Exact cash** calls the exported Lua with a simulated customer. Check the balance, item and receipt. Choose **Try $1 short** to check a declined sale. Use **See all tests** and **Run test** for additional situations.
 
 | Try | What to look for |
 | --- | --- |

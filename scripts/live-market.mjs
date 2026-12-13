@@ -85,7 +85,7 @@ export async function prepareMarket({
       writeFileSync(server, [probe('buyer.lua'), read(server),logic,probe('exercise.lua'), client].join('\n'))
     } else {
       for (const side of ['client', 'server']) {
-        writeFileSync(join(folder, side + '/fixture.lua'), probe(side + '.lua'))
+        writeFileSync(join(folder, side + '/fixture.lua'), probe(side + '.lua').replace('-- FOCUS_HELPER',probe('focus.lua')))
         appendFileSync(join(folder, 'fxmanifest.lua'), '\n' + side + "_script '" + side + "/fixture.lua'\n")
       }
       appendFileSync(join(folder, 'html/index.html'), '\n<script>' + probe('menu.js') + '</script>\n')
@@ -93,11 +93,7 @@ export async function prepareMarket({
       appendFileSync(join(root, 'resources/scout-live-test/fxmanifest.lua'), "\nclient_script 'observer.lua'\n")
       writeFileSync(
         join(root, 'resources/scout-live-test/observer.lua'),
-        "\nAddEventHandler('onResourceStop',function(r) if r=='" +
-          resource +
-          "' then SetTimeout(850,function() print('[market-" +
-          tag +
-          "] STOP focus='..tostring(IsNuiFocused())) end) end end)\n"
+        probe('observer.lua').replace('-- FOCUS_HELPER',probe('focus.lua')).replace('__RESOURCE__',resource)
       )
     }
     copyResource(source, join(root, 'resources',driver))
@@ -107,8 +103,14 @@ export async function prepareMarket({
       const source =
         "local function GetPlayerIdentifierByType(src) if src==61001 then return 'fixture:" +
         tag +
-        "' end end\n"
-      writeFileSync(wallet, source + read(wallet) + "\nprint('MARKET" + tag + " WALLET')\n")
+        "' elseif src>=61002 and src<=61004 then return 'fixture:" + tag + ":'..src end end\n"
+      const testWallet = read(wallet).replace('wallet.items[item]=count', [
+        'if src==61003 then return false end',
+        'wallet.items[item]=count',
+        'if src==61004 and n>0 then save(id,wallet) return false end',
+      ].join('\n    '))
+      assert(testWallet.includes('src==61004'), 'Test grant instrumentation did not apply')
+      writeFileSync(wallet, source + testWallet + "\nprint('MARKET" + tag + " WALLET')\n")
     }
     passed(
       'Staged Studio checkout ' +
@@ -261,6 +263,14 @@ export async function runMarket(m, { page, openTab, gameCount, until, passed, ou
   await replay()
   passed('After resource restart the same purchase returned its recorded result with no extra debit or grant.')
   if (reconnect) {
+    const departed = await serverCount('TEST PLAYER LEFT')
+    await fixture('disconnect')
+    await until('FXServer playerDropped', async () => (await serverCount('TEST PLAYER LEFT')) > departed, 120000)
+    await until('empty FXServer player list', async () => {
+      await fixture('vacant')
+      return (await serverCount('NO TEST PLAYERS')) > 0
+    }, 45000, 1200)
+    passed('FXServer observed the disconnect and zero remaining players before reconnect.')
     // joinGame sets a fresh log boundary before launching the new client.
     await reconnect()
     await openTab('Server Console')

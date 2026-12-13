@@ -284,7 +284,6 @@ const attachedItems = ref<Attachment[]>([]);
 const menuHighlight = ref(0);
 const mentionSearchEl = ref<HTMLInputElement | null>(null);
 const review = inject(reviewKey, null);
-const reviewFirst = ref(true);
 const composerEl = ref<HTMLTextAreaElement | null>(null);
 const dropActive = ref(false);
 // Project access is local to a provider, model, endpoint and target. Reopening
@@ -1415,7 +1414,8 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
 
   const provider = activeProviderId.value;
   const model = activeModelId.value;
-  const digest = provider === 'slm' ? slmStatus.value?.model_sha256 : null;
+  let digest = provider === 'slm' ? slmStatus.value?.model_sha256 : null;
+  const installedPath = provider === 'slm' ? slmStatus.value?.model_path : null;
   const remote = provider === 'custom' ? agentConfig.customBaseUrl : '';
   const sameDestination = () => contextEnabled.value !== chatOnly && activeProviderId.value === provider && activeModelId.value === model &&
     (provider !== 'slm' || (slmStatus.value?.model_sha256 ?? null) === (digest ?? null)) &&
@@ -1443,7 +1443,7 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
   const sentAttachments = [...manual,...sentParts.value];
   attachedItems.value = [];
   const sentMode = chatOnly ? 'plan' : agentConfig.executionMode;
-  const reviewRoot = reviewFirst.value && sentMode === 'build' && review ? props.reviewRoot??props.workspaceRoot : null;
+  const reviewRoot = sentMode === 'build' && review ? props.reviewRoot : null;
 
   chat.value.push({
     id: `u-${Date.now()}`,
@@ -1478,14 +1478,22 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
       }
       if(!activeModelConfigured.value)throw new Error('This request needs a model. Choose one in Settings.')
     }
-    if (structuredOnly) throw new Error('The checked plan no longer applies. Ask for a new preview.')
+    if (structuredOnly) throw new Error('The checked plan no longer applies. Ask for a new preview.');
+    if (sentMode === 'build' && targetRoot && !reviewRoot)
+      throw new Error('Open a workspace with change review before requesting a file edit.');
     if (!sameDestination()) throw new Error('The selected model changed. Check the destination and send again.');
     if (provider === 'slm' && choosingLocalModel.value) throw new Error('Wait for the model file check to finish.');
     if (provider === 'slm' && isTauriRuntime() && !slmStatus.value?.running) {
       liveStatus.value = 'Starting the local model. This can take a minute…';
       if (!localModelStarting.value) startingForRun = runId;
       try {
-        await startLocalModel();
+        const started = await startLocalModel();
+        if (!digest && !started.custom && installedPath === started.model_path && started.model_sha256) {
+          // The native launcher measures the installed file at start. Accept
+          // that first measurement only for the file this turn selected.
+          digest = started.model_sha256;
+          metrics.model = localModelName.value;
+        }
       } catch (err) {
         if (!stopping.value) throw new Error(`Could not start the local model. ${friendlyError(err)}`);
       } finally {
@@ -2171,7 +2179,8 @@ onBeforeUnmount(() => {
 
         <!-- Integrated Bottom Control Bar Inside Composer -->
         <label v-if="contextEnabled && review && workspaceRoot && agentConfig.executionMode==='build'" class="review-toggle">
-          <input v-model="reviewFirst" type="checkbox" :disabled="sending"> Review before writing
+          <input type="checkbox" aria-label="Review before writing" aria-describedby="review-required" checked disabled>
+          Review before writing <span id="review-required">· Required in beta</span>
         </label>
         <div class="composer-bar">
           <div class="bar-left">

@@ -1,6 +1,7 @@
 name: Checks
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches: [main]
@@ -16,21 +17,25 @@ jobs:
   checks:
     name: Type-check, build and test
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
 
@@ -39,6 +44,14 @@ jobs:
 
       - name: App version is the same everywhere
         run: node scripts/set-version.mjs --check
+
+      - name: Check the beta package, updater and project inventory
+        run: |
+          npm run test:release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run audit:tree
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm audit --audit-level=high
 
       - name: Lint the frontend
         run: npm run lint
@@ -52,8 +65,14 @@ jobs:
       - name: Build the verifier and check generated templates
         run: npm run test:templates
 
+      - name: Check bundled dependency notices
+        run: npm run notices -- --check
+
       - name: Exercise generated actions, rollback and receipt recovery
         run: npm run test:interactions
+
+      - name: Generate and reopen the editable bakery
+        run: npm run sample:bakery
 
       - name: Verify independent practice workspaces
         run: npm run study:prepare
@@ -61,11 +80,12 @@ jobs:
       - name: Test editor workflows
         run: |
           npx playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run test:ui
 
       - name: Rust unit tests
         working-directory: src-tauri
-        run: cargo test --features verifier
+        run: cargo test --locked --features verifier
 
       - name: Build the Windows app with the production web assets
         run: cargo build --locked --manifest-path src-tauri/Cargo.toml --bin scout-ide --features custom-protocol

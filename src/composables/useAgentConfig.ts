@@ -10,6 +10,7 @@ import {
   type LocalModelProgress,
   type ProviderHealth,
   type SkillSummary,
+  type ModelInstallAction,
   type SlmInstallPlan,
   type SlmInstallProgress,
   type SlmStatus,
@@ -615,8 +616,10 @@ export async function loadSlmInstallPlan() {
 }
 
 /** Returns true when everything the install could fetch is now in place. */
-export async function installLocalModel(): Promise<boolean> {
-  if (slmInstall.running || localModelBusy.value || slmStatus.value?.custom) return false;
+export async function installLocalModel(action: ModelInstallAction = 'missing'): Promise<boolean> {
+  const current = slmStatus.value;
+  if (slmInstall.running || localModelBusy.value || current?.custom || current?.running) return false;
+  if (action === 'previous' && !current?.release?.can_revert) return false;
   slmInstall.running = true;
   slmInstall.error = '';
   slmInstall.progress = null;
@@ -628,7 +631,7 @@ export async function installLocalModel(): Promise<boolean> {
         slmInstall.progress = ev.payload;
       });
     }
-    slmStatus.value = await backend.slmInstall();
+    slmStatus.value = await backend.slmInstall(action);
     ok = true;
   } catch (err) {
     const msg = friendlyError(err);

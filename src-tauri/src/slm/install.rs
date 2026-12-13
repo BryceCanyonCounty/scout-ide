@@ -1,13 +1,7 @@
-//! One-click install of the built-in model: the model file and the runtime that runs it.
-//!
-//! Nothing here hard-codes a build number or a checksum. The runtime is whatever build
-//! llama.cpp's current stable release points at, and the model file is whatever the model
-//! repository currently serves; both publish a SHA-256 that every download is checked
-//! against before it is put in place.
-
-use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
-use serde_json::Value;
+//! Optional local inference. The plan is compiled into the app so a plan and
+//! its download use identical bytes, even offline or after a new upstream release.
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -15,20 +9,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Public Hugging Face repository that publishes the built-in model, as "owner/name".
-/// An empty value switches the download off: the app then installs the runtime only and
-/// shows the by-hand instructions for the model file.
-pub const SCOUT_MODEL_REPO: &str = "BCCScripts/scout-1";
-/// File inside that repository (and the name the app looks for on disk).
-pub const SCOUT_MODEL_FILE: &str = "scout-1-q4_k_m.gguf";
+#[derive(Deserialize)]
+pub(super) struct Release {
+    pub model: Download,
+    pub runtime: Download,
+}
 
-const LLAMA_RELEASES_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases";
-/// Vulkan build: one download that uses NVIDIA, AMD and Intel graphics cards alike and
-/// falls back to the processor when there is none.
-const RUNTIME_VARIANT: &str = "bin-win-vulkan-x64.zip";
-const USER_AGENT: &str = "scout-ide";
+pub(super) static RELEASE: once_cell::sync::Lazy<Release> = once_cell::sync::Lazy::new(|| {
+    serde_json::from_str(include_str!("../../local-model.json"))
+        .expect("valid Scout model manifest")
+});
 
-#[derive(Debug, Clone, Serialize)]
+pub(super) const RUNTIME_DIR: &str = "llama-b13051";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Download {
     pub name: String,
     pub url: String,
@@ -56,136 +50,65 @@ pub struct InstallProgress {
     pub total: u64,
 }
 
-pub fn models_dir() -> Result<PathBuf> {
-    Ok(dirs::data_local_dir()
-        .context("Could not find this PC's app data folder.")?
-        .join("scout-ide")
-        .join("models"))
+pub(super) fn models_dir() -> PathBuf {
+    crate::app_data_root().join("models")
 }
 
-pub fn bin_dir() -> Result<PathBuf> {
-    Ok(dirs::data_local_dir()
-        .context("Could not find this PC's app data folder.")?
-        .join("scout-ide")
-        .join("bin"))
+pub(super) fn bin_dir() -> PathBuf {
+    crate::app_data_root().join("bin")
 }
 
 fn agent() -> ureq::Agent {
-    // No overall timeout: the model is several gigabytes. A stalled connection still
-    // ends, because each read has its own limit.
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(60))
-        .user_agent(USER_AGENT)
+        .https_only(true)
+        .user_agent("scout-ide")
         .build()
 }
 
-fn get_json(url: &str) -> Result<Value> {
-    match agent().get(url).set("Accept", "application/json").call() {
-        Ok(resp) => Ok(resp.into_json()?),
-        Err(ureq::Error::Status(code, _)) => Err(anyhow!("The download site answered with an error ({code}).")),
-        Err(_) => Err(anyhow!("Could not reach the download site. Check your internet connection.")),
-    }
-}
-
-fn assets(release: &Value) -> Vec<Value> {
-    release
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn runtime_asset_in(release: &Value) -> Option<Download> {
-    assets(release).into_iter().find_map(|a| {
-        let name = a.get("name")?.as_str()?;
-        if !(name.starts_with("llama-") && name.ends_with(RUNTIME_VARIANT)) {
-            return None;
-        }
-        Some(Download {
-            name: name.to_string(),
-            url: a.get("browser_download_url")?.as_str()?.to_string(),
-            size: a.get("size")?.as_u64()?,
-            sha256: a
-                .get("digest")
-                .and_then(|d| d.as_str())
-                .and_then(|d| d.strip_prefix("sha256:"))
-                .unwrap_or("")
-                .to_ascii_lowercase(),
-        })
-    })
-}
-
-/// llama.cpp's stable release carries a small `nightly-tag.txt` naming the build its
-/// binaries live under. Follow it; if the layout ever changes back, take the binaries
-/// from the stable release itself.
-pub fn resolve_runtime() -> Result<Download> {
-    let latest = get_json(&format!("{LLAMA_RELEASES_API}/latest"))?;
-    if let Some(found) = runtime_asset_in(&latest) {
-        return Ok(found);
-    }
-    let pointer_url = assets(&latest)
-        .into_iter()
-        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("nightly-tag.txt"))
-        .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()).map(str::to_string))
-        .context("The runtime's download page has changed. Install it by hand for now.")?;
-    let tag = agent()
-        .get(&pointer_url)
-        .call()
-        .map_err(|_| anyhow!("Could not reach the download site. Check your internet connection."))?
-        .into_string()?;
-    let tag = tag.trim();
-    if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
-        bail!("The runtime's download page has changed. Install it by hand for now.");
-    }
-    let release = get_json(&format!("{LLAMA_RELEASES_API}/tags/{tag}"))?;
-    runtime_asset_in(&release)
-        .context("This runtime build has no download for Windows. Install it by hand for now.")
-}
-
-/// Ask the model repository for the file's size and checksum.
-pub fn resolve_model() -> Result<Download> {
-    if SCOUT_MODEL_REPO.is_empty() {
-        bail!("The built-in model is not available to download yet.");
-    }
-    let tree = get_json(&format!(
-        "https://huggingface.co/api/models/{SCOUT_MODEL_REPO}/tree/main"
-    ))?;
-    let entry = tree
-        .as_array()
-        .and_then(|files| {
-            files
-                .iter()
-                .find(|f| f.get("path").and_then(|p| p.as_str()) == Some(SCOUT_MODEL_FILE))
-        })
-        .with_context(|| format!("{SCOUT_MODEL_FILE} is not in the model repository."))?;
-    Ok(Download {
-        name: SCOUT_MODEL_FILE.to_string(),
-        url: format!("https://huggingface.co/{SCOUT_MODEL_REPO}/resolve/main/{SCOUT_MODEL_FILE}"),
-        size: entry
-            .pointer("/lfs/size")
-            .or_else(|| entry.get("size"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        sha256: entry
-            .pointer("/lfs/oid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase(),
-    })
-}
-
 pub fn plan(model_present: bool, runtime_present: bool) -> Result<InstallPlan> {
-    let model_downloadable = !SCOUT_MODEL_REPO.is_empty();
     Ok(InstallPlan {
-        runtime: if runtime_present { None } else { Some(resolve_runtime()?) },
-        model: if model_present || !model_downloadable {
-            None
-        } else {
-            Some(resolve_model()?)
-        },
-        model_downloadable,
+        runtime: (!runtime_present).then(|| RELEASE.runtime.clone()),
+        model: (!model_present).then(|| RELEASE.model.clone()),
+        model_downloadable: true,
     })
+}
+
+#[cfg(windows)]
+fn available_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // The directory is NUL terminated and the output pointer is valid for the call.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn available_space(_: &Path) -> Option<u64> {
+    None
+}
+
+fn check_space(free: Option<u64>, size: u64, have: u64, runtime: bool) -> Result<()> {
+    let required = size.saturating_sub(have) + if runtime { 350_000_000 } else { 10_000_000 };
+    if free.is_some_and(|available| available < required) {
+        bail!("Low disk space. Free at least {} MB on the drive with your app data, then try again. Installed files are unchanged.", required.div_ceil(1_000_000));
+    }
+    Ok(())
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Install cancelled.");
+    Ok(())
 }
 
 fn sha256_of(path: &Path, cancel: &AtomicBool) -> Result<String> {
@@ -202,7 +125,11 @@ fn sha256_of(path: &Path, cancel: &AtomicBool) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// Download to `<dest>.part`, resuming a partial file when the host allows it, check the
@@ -215,76 +142,75 @@ fn download_verified(
     cancel: &AtomicBool,
     on_progress: &dyn Fn(InstallProgress),
 ) -> Result<()> {
-    if dl.sha256.len() != 64 {
-        bail!("The download site did not publish a checksum for {}, so it was not downloaded.", dl.name);
-    }
-    if !dl.url.starts_with("https://") {
-        bail!("Refusing to download over an insecure connection.");
-    }
+    ensure!(
+        dl.sha256.len() == 64 && dl.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        "The download has no valid checksum."
+    );
+    ensure!(
+        dl.url.starts_with("https://") && dl.size > 0,
+        "Invalid download source."
+    );
+    check_cancel(cancel)?;
     let parent = dest.parent().context("Bad install folder.")?;
-    fs::create_dir_all(parent).with_context(|| format!("Could not create {}", parent.display()))?;
-    let part_path = dest.with_file_name(format!(
-        "{}.part",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("download")
-    ));
-
-    let mut have = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    if dl.size > 0 && have > dl.size {
-        have = 0; // leftover from a different file
+    fs::create_dir_all(parent)?;
+    if dest.try_exists()? {
+        ensure!(dest.is_file() && !dest.is_symlink() && fs::metadata(dest)?.len() == dl.size
+            && sha256_of(dest, cancel)? == dl.sha256,
+            "A different file already exists in the download folder. Move it to a safe place and try again.");
+        return Ok(());
     }
-
-    if dl.size == 0 || have < dl.size {
-        let mut req = agent().get(&dl.url);
+    let part_path = dest.with_file_name(format!("{}.part", dl.name));
+    ensure!(!part_path.is_symlink(), "Choose a regular download folder.");
+    let mut have = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    if have > dl.size {
+        fs::remove_file(&part_path)?;
+        have = 0;
+    }
+    check_space(available_space(parent), dl.size, have, part == "runtime")?;
+    if have < dl.size {
+        let mut req = agent().get(&dl.url).set("Accept-Encoding", "identity");
         if have > 0 {
             req = req.set("Range", &format!("bytes={have}-"));
         }
         let resp = match req.call() {
             Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) => bail!("The download site answered with an error ({code})."),
+            Err(ureq::Error::Status(code, _)) => {
+                bail!("The download site answered with an error ({code}).")
+            }
             Err(_) => bail!("Could not reach the download site. Check your internet connection."),
         };
-        let resumed = have > 0 && resp.status() == 206;
-        if !resumed {
-            have = 0;
+        let offset = resume_offset(resp.status(), resp.header("Content-Range"), have, dl.size)?;
+        if offset == 0 && have != 0 {
+            check_space(available_space(parent), dl.size, 0, part == "runtime")?;
+            fs::remove_file(&part_path)?;
         }
         let mut out = OpenOptions::new()
-            .create(true)
             .write(true)
-            .append(resumed)
-            .truncate(!resumed)
+            .append(offset != 0)
+            .create_new(offset == 0)
             .open(&part_path)
-            .with_context(|| format!("Could not write to {}", part_path.display()))?;
-
-        let mut reader = resp.into_reader();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut last_tick = Instant::now() - Duration::from_secs(1);
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                // Keep the partial file: the next install picks up where this one stopped.
-                bail!("Install cancelled.");
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|_| anyhow!("The download was interrupted. Press Install again to continue it."))?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])
-                .context("Could not save the download. Is the disk full?")?;
-            have += n as u64;
-            if last_tick.elapsed() >= Duration::from_millis(200) {
-                last_tick = Instant::now();
+            .context("Could not save the download. Check the app data folder.")?;
+        ensure!(
+            out.metadata()?.len() == offset,
+            "Another download is using this file."
+        );
+        have = receive(
+            &mut resp.into_reader(),
+            &mut out,
+            offset,
+            dl.size,
+            cancel,
+            &|received| {
                 on_progress(InstallProgress {
                     part: part.into(),
                     phase: "downloading".into(),
-                    received: have,
+                    received,
                     total: dl.size,
-                });
-            }
-        }
-        out.flush()?;
+                })
+            },
+        )?;
+        out.sync_all()?;
     }
-
     on_progress(InstallProgress {
         part: part.into(),
         phase: "verifying".into(),
@@ -294,13 +220,67 @@ fn download_verified(
     let actual = sha256_of(&part_path, cancel)?;
     if actual != dl.sha256 {
         let _ = fs::remove_file(&part_path);
-        bail!("The download of {} was damaged, so it was thrown away. Press Install to try again.", dl.name);
+        bail!(
+            "The download of {} was damaged, so it was thrown away. Press Install to try again.",
+            dl.name
+        );
     }
-    if dest.exists() {
-        fs::remove_file(dest).ok();
-    }
-    fs::rename(&part_path, dest).with_context(|| format!("Could not move the download to {}", dest.display()))?;
+    check_cancel(cancel)?;
+    // Commit without replacing an existing model, even if another process
+    // finished its own install while this download was in progress.
+    ensure!(
+        !dest.try_exists()?,
+        "A file appeared in the install folder. Try again."
+    );
+    fs::rename(&part_path, dest).context("Could not finish the download.")?;
     Ok(())
+}
+
+fn resume_offset(status: u16, range: Option<&str>, have: u64, size: u64) -> Result<u64> {
+    if status == 200 {
+        return Ok(0);
+    }
+    let expected = format!("bytes {have}-{}/{size}", size - 1);
+    ensure!(
+        status == 206 && range == Some(expected.as_str()),
+        "The download server sent the wrong range. Retry to resume."
+    );
+    Ok(have)
+}
+
+fn receive(
+    reader: &mut dyn Read,
+    out: &mut dyn Write,
+    mut have: u64,
+    size: u64,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64),
+) -> Result<u64> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut last_tick = Instant::now() - Duration::from_secs(1);
+    loop {
+        check_cancel(cancel)?;
+        let n = reader
+            .read(&mut buf)
+            .context("Download interrupted. Retry to resume.")?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            n as u64 <= size - have,
+            "Download exceeds the expected size."
+        );
+        out.write_all(&buf[..n])
+            .context("Could not save the download. Is the disk full?")?;
+        have += n as u64;
+        if last_tick.elapsed() >= Duration::from_millis(200) || have == size {
+            last_tick = Instant::now();
+            progress(have);
+        }
+    }
+    out.flush()?;
+    ensure!(have == size, "Download interrupted. Retry to resume.");
+    Ok(have)
 }
 
 /// Unpack every program file from the runtime zip straight into `dir`. Folders inside
@@ -314,15 +294,22 @@ fn unpack_runtime(zip_path: &Path, dir: &Path) -> Result<usize> {
         if entry.is_dir() {
             continue;
         }
-        let Some(safe) = entry.enclosed_name() else { continue };
-        let Some(file_name) = safe.file_name().map(|n| n.to_owned()) else { continue };
+        let Some(safe) = entry.enclosed_name() else {
+            continue;
+        };
+        let Some(file_name) = safe.file_name().map(|n| n.to_owned()) else {
+            continue;
+        };
         let lower = file_name.to_string_lossy().to_ascii_lowercase();
         if !(lower.ends_with(".exe") || lower.ends_with(".dll")) {
             continue;
         }
         let target = dir.join(&file_name);
         let mut out = File::create(&target).with_context(|| {
-            format!("Could not write {}. If the model is running, stop it first.", target.display())
+            format!(
+                "Could not write {}. If the model is running, stop it first.",
+                target.display()
+            )
         })?;
         std::io::copy(&mut entry, &mut out)?;
         written += 1;
@@ -331,22 +318,28 @@ fn unpack_runtime(zip_path: &Path, dir: &Path) -> Result<usize> {
 }
 
 pub fn install_runtime(cancel: &AtomicBool, on_progress: &dyn Fn(InstallProgress)) -> Result<()> {
-    let dl = resolve_runtime()?;
-    let dir = bin_dir()?;
+    let dl = &RELEASE.runtime;
+    let dir = bin_dir();
     let zip_path = dir.join(&dl.name);
-    download_verified("runtime", &dl, &zip_path, cancel, on_progress)?;
+    download_verified("runtime", dl, &zip_path, cancel, on_progress)?;
     on_progress(InstallProgress {
         part: "runtime".into(),
         phase: "unpacking".into(),
         received: dl.size,
         total: dl.size,
     });
-    let result = unpack_runtime(&zip_path, &dir);
+    let stage = tempfile::Builder::new()
+        .prefix("runtime-")
+        .tempdir_in(&dir)?;
+    unpack_runtime(&zip_path, stage.path())?;
+    ensure!(
+        stage.path().join("llama-server.exe").is_file(),
+        "The runtime download did not contain llama-server.exe."
+    );
+    check_cancel(cancel)?;
+    fs::rename(stage.path(), dir.join(RUNTIME_DIR))
+        .context("Could not activate the runtime. Check the app data folder.")?;
     let _ = fs::remove_file(&zip_path);
-    result?;
-    if !dir.join("llama-server.exe").is_file() {
-        bail!("The runtime download did not contain llama-server.exe.");
-    }
     on_progress(InstallProgress {
         part: "runtime".into(),
         phase: "done".into(),
@@ -356,10 +349,13 @@ pub fn install_runtime(cancel: &AtomicBool, on_progress: &dyn Fn(InstallProgress
     Ok(())
 }
 
-pub fn install_model(cancel: &AtomicBool, on_progress: &dyn Fn(InstallProgress)) -> Result<()> {
-    let dl = resolve_model()?;
-    let dest = models_dir()?.join(SCOUT_MODEL_FILE);
-    download_verified("model", &dl, &dest, cancel, on_progress)?;
+pub(super) fn install_model(
+    dest: &Path,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(InstallProgress),
+) -> Result<()> {
+    let dl = &RELEASE.model;
+    download_verified("model", dl, dest, cancel, on_progress)?;
     on_progress(InstallProgress {
         part: "model".into(),
         phase: "done".into(),
@@ -374,7 +370,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("scout-install-test-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("scout-install-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -422,33 +419,85 @@ mod tests {
 
     #[test]
     fn refuses_a_download_without_a_checksum() {
-        let dl = Download { name: "x.zip".into(), url: "https://example.com/x.zip".into(), size: 1, sha256: String::new() };
+        let dl = Download {
+            name: "x.zip".into(),
+            url: "https://example.com/x.zip".into(),
+            size: 1,
+            sha256: String::new(),
+        };
         let dir = temp_dir("nosum");
-        let err = download_verified("runtime", &dl, &dir.join("x.zip"), &AtomicBool::new(false), &|_| {}).unwrap_err();
+        let err = download_verified(
+            "runtime",
+            &dl,
+            &dir.join("x.zip"),
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .unwrap_err();
         let _ = fs::remove_dir_all(&dir);
         assert!(err.to_string().contains("checksum"));
     }
 
-    /// Hits the network (GitHub's public API, a few kilobytes; nothing is installed).
     #[test]
-    #[ignore]
-    fn finds_the_current_runtime_download() {
-        let dl = resolve_runtime().expect("runtime resolves");
-        assert!(dl.name.ends_with(RUNTIME_VARIANT));
-        assert!(dl.url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
-        assert_eq!(dl.sha256.len(), 64);
-        assert!(dl.size > 5_000_000);
+    fn plan_is_offline_and_immutable() {
+        let full = plan(false, false).unwrap();
+        let model = full.model.unwrap();
+        assert_eq!(model.size, 3_293_300_896);
+        assert!(model
+            .url
+            .contains("/df259e49e60d2917e2be1dfcb0c376dbdf00a5e1/"));
+        assert_eq!(model.sha256.len(), 64);
+        let runtime = full.runtime.unwrap();
+        assert!(runtime.url.ends_with(&format!("/b13051/{}", runtime.name)));
+        assert_eq!(runtime.sha256.len(), 64);
+        assert!(plan(true, true).unwrap().model.is_none());
+        assert!(plan(true, true).unwrap().runtime.is_none());
     }
 
-    /// Hits the network (Hugging Face's public API, a few kilobytes; nothing is installed).
     #[test]
-    #[ignore]
-    fn finds_the_published_model() {
-        let dl = resolve_model().expect("model resolves");
-        assert_eq!(dl.name, SCOUT_MODEL_FILE);
-        assert_eq!(dl.url, format!("https://huggingface.co/{SCOUT_MODEL_REPO}/resolve/main/{SCOUT_MODEL_FILE}"));
-        assert_eq!(dl.sha256.len(), 64, "Hugging Face publishes the file's SHA-256");
-        assert!(dl.size > 1_000_000_000);
+    fn interrupted_stream_keeps_the_partial_and_checks_the_range() {
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        assert!(receive(&mut &b"abc"[..], &mut out, 0, 6, &cancel, &|_| {}).is_err());
+        assert_eq!(out, b"abc");
+        assert_eq!(resume_offset(200, None, 3, 6).unwrap(), 0);
+        assert_eq!(resume_offset(206, Some("bytes 3-5/6"), 3, 6).unwrap(), 3);
+        assert!(resume_offset(206, Some("bytes 1-5/6"), 3, 6).is_err());
+        receive(&mut &b"def"[..], &mut out, 3, 6, &cancel, &|_| {}).unwrap();
+        assert_eq!(out, b"abcdef");
+        assert!(receive(&mut &b"x"[..], &mut out, 6, 6, &cancel, &|_| {}).is_err());
+        assert!(check_space(Some(1), 6, 3, false).is_err());
+        assert!(check_space(Some(10_000_003), 6, 3, false).is_ok());
+    }
+
+    #[test]
+    fn cancel_corruption_retry_and_existing_file_are_safe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("trial.gguf");
+        let partial = dir.path().join("trial.gguf.part");
+        let cancel = AtomicBool::new(false);
+        let dl = Download {
+            name: "trial.gguf".into(),
+            url: "https://example.org/test".into(),
+            size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        };
+        fs::write(&partial, b"abc")?;
+        let result = download_verified("model", &dl, &dest, &cancel, &|_| {
+            cancel.store(true, Ordering::Relaxed)
+        });
+        assert!(result.is_err() && partial.is_file() && !dest.exists());
+        cancel.store(false, Ordering::Relaxed);
+        fs::write(&partial, b"xyz")?;
+        assert!(download_verified("model", &dl, &dest, &cancel, &|_| {}).is_err());
+        assert!(!dest.exists() && !partial.exists());
+        fs::write(&partial, b"abc")?;
+        download_verified("model", &dl, &dest, &cancel, &|_| {})?;
+        assert_eq!(fs::read(&dest)?, b"abc");
+        fs::write(&dest, b"xyz")?;
+        assert!(download_verified("model", &dl, &dest, &cancel, &|_| {}).is_err());
+        assert_eq!(fs::read(&dest)?, b"xyz");
+        Ok(())
     }
 
     /// Downloads the whole model (several gigabytes) into a temporary folder, through the same
@@ -457,12 +506,13 @@ mod tests {
     #[test]
     #[ignore]
     fn downloads_the_published_model() {
-        let dl = resolve_model().expect("model resolves");
+        let dl = RELEASE.model.clone();
         let dir = temp_dir("model");
-        let dest = dir.join(SCOUT_MODEL_FILE);
-        download_verified("model", &dl, &dest, &AtomicBool::new(false), &|_| {}).expect("download verifies");
+        let dest = dir.join(&dl.name);
+        download_verified("model", &dl, &dest, &AtomicBool::new(false), &|_| {})
+            .expect("download verifies");
         assert_eq!(fs::metadata(&dest).unwrap().len(), dl.size);
-        assert!(!dir.join(format!("{SCOUT_MODEL_FILE}.part")).exists());
+        assert!(!dir.join(format!("{}.part", dl.name)).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

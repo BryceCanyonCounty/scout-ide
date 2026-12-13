@@ -80,11 +80,36 @@ local function review(account,args)
         or args[3]~=order.id or tonumber(args[4])~=cash then
         return print('Verify the wallet, bag, stock and progress first. Correct any discrepancy externally, then confirm with reviewed, the request ID and current balance.')
     end
+    local holdKey='stock-hold:'..order.product
+    local hold=readRecord(holdKey)
+    local reserved=hold and hold.id==order.id and hold.owner==account.id
+    if reserved then
+        local decision=args[5]
+        if decision~='delivered' and decision~='returned' then
+            return print('Check the last unit. Append delivered if the customer kept it, or returned if the sale was reversed.')
+        end
+        local stockKey='sold:'..order.product
+        local sold=(readRecord(stockKey) or {}).count or 0
+        if sold~=hold.sold and sold~=hold.sold+1 then
+            return print('Stock changed during review. Reconcile server storage before continuing.')
+        end
+        -- Write the absolute count. A retry after an interrupted review must
+        -- not count the sale again. No wallet or inventory export is called.
+        local count=hold.sold+(decision=='delivered' and 1 or 0)
+        saveRecord(stockKey,{count=count})
+        order.stockDecision=decision
+        local product=C.byId[order.product]
+        if product and product.stock then
+            order.remaining=math.max(0,product.stock-count)
+            publishStock(product,order.remaining)
+        end
+    end
     order.previousState=order.state
     order.state='reviewed'
     order.balance=cash
     order.reviewedAt=os.time()
     commitReceipt(order,false)
+    if reserved then saveRecord(holdKey,{}) end
     saveRecord('active:'..account.id,{})
     trace(order.id,'recovery','reviewed')
     print('Review recorded. No currency or inventory was changed.')

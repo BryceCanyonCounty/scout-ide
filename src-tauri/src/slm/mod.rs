@@ -1,5 +1,8 @@
 pub mod install;
+mod releases;
 mod selection;
+use releases::Library;
+pub use releases::{InstallAction, ReleaseState};
 pub use selection::LocalProgress;
 use selection::{Runtime, Selection};
 
@@ -27,6 +30,8 @@ pub struct SlmStatus {
     pub custom: bool,
     pub model_sha256: Option<String>,
     pub model_bytes: Option<u64>,
+    #[serde(default)]
+    pub release: ReleaseState,
     pub model_alias: String,
     pub port: u16,
     pub endpoint: String,
@@ -61,8 +66,9 @@ impl SlmManager {
 
     /// Download whichever of the runtime and the model file is missing. One install at a
     /// time; `cancel_install` stops it and keeps the partial download for next time.
-    pub fn install_missing(
+    pub fn install_local(
         &self,
+        action: InstallAction,
         on_progress: &dyn Fn(install::InstallProgress),
     ) -> Result<SlmStatus> {
         {
@@ -79,13 +85,10 @@ impl SlmManager {
             self.install_cancel.store(false, Ordering::SeqCst);
         }
         let result = (|| -> Result<()> {
-            if self.find_llama_server().is_none() {
+            if action != InstallAction::Previous && self.find_llama_server().is_none() {
                 install::install_runtime(&self.install_cancel, on_progress)?;
             }
-            if self.find_model_path().is_none() && !install::SCOUT_MODEL_REPO.is_empty() {
-                install::install_model(&self.install_cancel, on_progress)?;
-            }
-            Ok(())
+            Self::library().switch(action, &self.install_cancel, on_progress)
         })();
         self.installing.store(false, Ordering::SeqCst);
         result.map(|_| self.status())
@@ -123,6 +126,14 @@ impl SlmManager {
     }
 
     fn installed_model_path() -> Option<PathBuf> {
+        Self::library()
+            .selected()
+            .ok()
+            .flatten()
+            .filter(|path| path.is_file())
+    }
+
+    fn library() -> Library {
         // Scout built-in model discovery order: Scout 1.0 -> Scout 1.0 Lite -> legacy fallbacks
         let filenames = [
             "scout-1-q4_k_m.gguf",
@@ -139,12 +150,15 @@ impl SlmManager {
                     candidates.push(dir.join("resources").join(fname));
                 }
             }
-            if let Some(data) = dirs::data_local_dir() {
-                candidates.push(data.join("scout-ide").join("models").join(fname));
-            }
-            candidates.push(PathBuf::from("src-tauri/binaries").join(fname));
+            candidates.push(install::models_dir().join(fname));
+            #[cfg(debug_assertions)]
+            candidates.push(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("binaries")
+                    .join(fname),
+            );
         }
-        candidates.into_iter().find(|p| p.is_file())
+        Library::new(candidates.into_iter().find(|p| p.is_file()))
     }
 
     pub fn find_llama_server(&self) -> Option<PathBuf> {
@@ -155,11 +169,20 @@ impl SlmManager {
                 candidates.push(dir.join("llama-server.exe"));
             }
         }
-        if let Some(data) = dirs::data_local_dir() {
-            candidates.push(data.join("scout-ide").join("bin").join("llama-server.exe"));
+        let dir = install::bin_dir();
+        candidates.push(dir.join(install::RUNTIME_DIR).join("llama-server.exe"));
+        candidates.push(dir.join("llama-server.exe"));
+        #[cfg(debug_assertions)]
+        {
+            // A disposable desktop test may use the existing runtime read-only.
+            if let Some(data) = dirs::data_local_dir() {
+                let bin = data.join("scout-ide").join("bin");
+                candidates.push(bin.join(install::RUNTIME_DIR).join("llama-server.exe"));
+                candidates.push(bin.join("llama-server.exe"));
+            }
+            candidates
+                .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries/llama-server.exe"));
         }
-        candidates.push(PathBuf::from("src-tauri/binaries/llama-server.exe"));
-        candidates.push(PathBuf::from("llama-server.exe"));
         candidates.into_iter().find(|p| p.is_file())
     }
 
@@ -205,9 +228,9 @@ impl SlmManager {
         };
         let result = std::path::absolute(path)
             .map_err(anyhow::Error::from)
-            .and_then(|path| Selection::inspect_with(path, |done, total| {
-                self.advance(generation, done, total)
-            }));
+            .and_then(|path| {
+                Selection::inspect_with(path, |done, total| self.advance(generation, done, total))
+            });
         self.runtime.lock().unwrap().finish_check(generation)?;
         result
     }
@@ -252,10 +275,9 @@ impl SlmManager {
         let mut runtime = self.runtime.lock().unwrap();
         runtime.refresh();
         let selection = runtime.selection.as_ref();
-        let model = runtime
-            .launched
-            .clone()
-            .or_else(|| selection.map(|v| v.path.clone()))
+        let measured = runtime.launched.as_ref().or(selection);
+        let model = measured
+            .map(|v| v.path.clone())
             .or_else(Self::installed_model_path);
         let tier = if selection.is_some() {
             "Scout Custom".to_owned()
@@ -271,8 +293,9 @@ impl SlmManager {
             running: runtime.child.is_some() && !runtime.loading,
             loading: runtime.loading,
             custom: selection.is_some(),
-            model_sha256: selection.map(|v| v.sha256.clone()),
-            model_bytes: selection.map(|v| v.bytes),
+            release: Self::library().state(),
+            model_sha256: measured.map(|v| v.sha256.clone()),
+            model_bytes: measured.map(|v| v.bytes),
             model_alias: alias.to_string(),
             port: SLM_PORT,
             endpoint: format!("http://127.0.0.1:{}/v1", SLM_PORT),
@@ -324,12 +347,13 @@ impl SlmManager {
     }
 
     fn launch(&self, generation: u64, chosen: Option<&Selection>) -> Result<()> {
-        let model = if let Some(choice) = chosen {
+        let verified = if let Some(choice) = chosen {
             choice.recheck(|done, total| self.advance(generation, done, total))?;
-            choice.path.clone()
+            choice.clone()
         } else {
-            Self::installed_model_path().context("The built-in model is not installed yet. Open Settings, then Models, and press Install.")?
+            Self::library().for_launch(|done, total| self.advance(generation, done, total))?
         };
+        let model = &verified.path;
         let bin = self.find_llama_server().context("The runtime for the built-in model is not installed yet. Open Settings, then Models, and press Install.")?;
         let rdr2 = Self::detect_rdr2_or_redm_running();
         let ngl = if rdr2 { "0" } else { "99" };
@@ -409,7 +433,7 @@ impl SlmManager {
         crate::procguard::tie_to_app_lifetime(&child);
 
         runtime.child = Some(child);
-        runtime.launched = Some(model);
+        runtime.launched = Some(verified);
         runtime.mode = Some(if rdr2 { "cpu_rdr2_guard" } else { "gpu" });
         drop(runtime);
         self.wait_until_ready(generation, alias)

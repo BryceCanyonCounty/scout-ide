@@ -82,6 +82,7 @@ import {
 import Scout, { type ScoutMood } from '@/components/scout/Scout.vue';
 import WindowControls from '@/components/layout/WindowControls.vue';
 import CodeMirrorEditor from '@/components/editor/CodeMirrorEditor.vue';
+import { referenceStats as stats } from '@/composables/useReferenceCatalog';
 import RedLookupPalette from '@/components/redlookup/RedLookupPalette.vue';
 import RedLookupInspector from '@/components/redlookup/RedLookupInspector.vue';
 import FileTreeNode from '@/components/layout/FileTreeNode.vue';
@@ -209,7 +210,9 @@ print('Ready. Type /whereami in a private test session to see your position.')
 initPreferencesSync();
 
 // Core data state
-const stats = ref<RedLookupStats | null>(null);
+watch(stats, (next) => {
+  if (next?.total) void inspectActiveTab();
+});
 const detectedServers = ref<DetectedServerPath[]>([]);
 const workspaceRoot = ref<string | null>(null);
 const {fileTree,analysis,indexedQuickFiles,scanning,refreshWorkspace,clearIndex}=useWorkspaceIndex(workspaceRoot);
@@ -4192,7 +4195,6 @@ onMounted(async () => {
   if (isTauriRuntime()) {
     unlistenRedlookup = await listen<RedLookupStats>('scout-redlookup-ready', (ev) => {
       stats.value = ev.payload;
-      inspectActiveTab();
       showToast(`RedLookup data is ready (${ev.payload.total.toLocaleString()} entries).`);
     });
     // Scout IDE was started again with a folder (for example from Explorer): open it here.
@@ -4230,7 +4232,7 @@ onMounted(async () => {
     backend.getRedLookupStats().catch(() => null),
     backend.discoverLocalWorkspaces().catch(() => []),
   ]);
-  if (st) stats.value = st;
+  if (st && !stats.value) stats.value = st;
   detectedServers.value = servers;
   // A folder named when Scout IDE was started wins over reopening the last one.
   const launchFolder = await backend.launchFolder().catch(() => null);
@@ -4242,7 +4244,7 @@ onMounted(async () => {
       await openWorkspace(last, { silent: true });
     }
   }
-  bootMessage.value = st ? `RedLookup data is ready (${st.total.toLocaleString()} entries)` : 'Ready';
+  bootMessage.value = st?.total ? `RedLookup data is ready (${st.total.toLocaleString()} entries)` : 'Ready';
   const elapsed = performance.now() - bootStart;
   window.setTimeout(() => (booting.value = false), Math.max(0, 650 - elapsed));
   await recovery.restore(prefs.reopenLastWorkspace).catch(err => showToast(friendlyError(err), 'error'));

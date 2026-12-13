@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import ModelRelease from './ModelRelease.vue'
 import { FileSearch, Undo2 } from 'lucide-vue-next'
 import {
   agentConfig,
@@ -35,7 +36,9 @@ watch(
     recorded.value = ''
   }
 )
-const measured = computed(() => (custom.value ? slmStatus.value : snapshot.value))
+const measured = computed(() =>
+  custom.value || slmStatus.value?.running ? slmStatus.value : snapshot.value
+)
 const results = computed(() => measuredResults(measured.value))
 const releaseName = computed(() => publishedModelName(measured.value))
 const resultName = computed(() => {
@@ -167,6 +170,12 @@ async function choose(reset = false) {
         <p>No live game was involved. A passing edit can still come with an incorrect explanation.</p>
       </details>
     </div>
+    <ModelRelease
+      v-if="slmStatus?.release && !custom && isTauriRuntime()"
+      :status="slmStatus"
+      :measured-release="releaseName"
+      :locked="locked"
+    />
     <details class="advanced" :open="!!custom">
       <summary>{{ custom ? 'Session model' : 'Try another local model' }}</summary>
       <p>

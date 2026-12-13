@@ -55,6 +55,9 @@ export interface RedLookupStats {
   vehicles: number;
   db_path: string;
   source_dir?: string | null;
+  origin?: string | null;
+  updated?: string | null;
+  retained_controls?: number;
 }
 
 export interface Diagnostic {
@@ -614,6 +617,8 @@ export interface SlmDownload {
 }
 
 /** What pressing Install would fetch right now. A part already on this PC is null. */
+export type ModelInstallAction = 'missing' | 'studio_v5' | 'previous';
+
 export interface SlmInstallPlan {
   runtime: SlmDownload | null;
   model: SlmDownload | null;
@@ -649,6 +654,12 @@ export interface SlmStatus {
   running: boolean;
   loading?: boolean;
   custom?: boolean;
+  release?: {
+    studio_active: boolean;
+    studio_cached: boolean;
+    can_revert: boolean;
+    issue: string | null;
+  };
   model_sha256?: string | null;
   model_bytes?: number | null;
   model_alias?: string;
@@ -1583,8 +1594,8 @@ export const backend = {
   },
 
   /** Download and install the missing parts. Progress arrives on the `scout-slm-install` event. */
-  async slmInstall(): Promise<SlmStatus> {
-    return invoke<SlmStatus>('slm_install_cmd');
+  async slmInstall(action: ModelInstallAction = 'missing'): Promise<SlmStatus> {
+    return invoke<SlmStatus>('slm_install_cmd', { action });
   },
 
   async slmInstallCancel(): Promise<void> {

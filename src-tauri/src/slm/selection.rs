@@ -118,7 +118,7 @@ pub(super) struct Runtime {
     pub loading: bool,
     pub generation: u64,
     pub mode: Option<&'static str>,
-    pub launched: Option<PathBuf>,
+    pub launched: Option<Selection>,
 }
 
 impl Runtime {
@@ -380,7 +380,7 @@ mod tests {
         let active = manager.start_local_slm(None)?;
         ensure!(active.running && !active.loading && active.model_sha256 == chosen.model_sha256);
         ensure!(manager.select_model(None).is_err());
-        ensure!(manager.install_missing(&|_| {}).is_err());
+        ensure!(manager.install_local(super::super::InstallAction::Missing, &|_| {}).is_err());
         let answer: serde_json::Value = ureq::post(&format!("{}/chat/completions", active.endpoint.trim_end_matches('/')))
             .timeout(std::time::Duration::from_secs(45))
             .send_json(serde_json::json!({

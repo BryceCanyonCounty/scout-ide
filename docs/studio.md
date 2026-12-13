@@ -1,5 +1,7 @@
 # Resource Studio
 
+For a disputed last unit, the generated shop pauses that product. Check the wallet, bag, stock and journal for the original request, then reconcile any discrepancy externally. In the private server console append `delivered` to the review command if the player kept the item or `returned` if the transaction was reversed. Confirm the corrected stock and balance before reopening sales.
+
 Start with the [bakery walkthrough](first-resource.md) for a first sale. You can design a script without connecting a server or installing an AI model. Use **Guided** for player-facing choices. **Developer** adds source links, field IDs, versions and observed checks to the same design. Use **Visual**, **Split** and **Code** to change the layout. Scout remembers the level of detail for that resource.
 
 For a custom handler, [follow a menu message](workbench.md#follow-a-menu-message). The [moderated study kit](usability/README.md) includes clean practice copies and an offline observation sheet.

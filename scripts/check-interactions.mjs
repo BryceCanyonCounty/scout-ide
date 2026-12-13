@@ -11,7 +11,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'scout-interactions-'))
 const env = {
   ...process.env,
   SCOUT_VERIFIER_DB: join(tmp, 'index.db'),
-  REDLOOKUP_DATA: resolve('src-tauri/resources/redlookup-data'),
+  REDLOOKUP_DATA: resolve('src-tauri/target/reference-v1'),
 }
 const verifier = resolve(
   process.env.CARGO_TARGET_DIR || 'src-tauri/target',

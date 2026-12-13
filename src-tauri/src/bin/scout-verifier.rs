@@ -61,6 +61,13 @@ fn open_redlookup() -> Result<Arc<RedLookupEngine>> {
 }
 
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--prepare-reference") {
+        if let Err(error) = scout_ide_lib::redlookup::catalog::prepare_fixture() {
+            eprintln!("Could not prepare test reference: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut input = String::new();
     if io::stdin().read_to_string(&mut input).is_err() {
         eprintln!("Failed reading stdin");

@@ -275,8 +275,9 @@ mod tests {
 
     #[test]
     fn hides_key_shapes() {
-        let line = "call failed with sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123 and AIzaSyA1234567890abcdefghijklmnopqrstu";
-        let out = redact(line);
+        let body = "abcdefghijklmnop".repeat(3);
+        let line = format!("call failed with sk-{body} and AIzaSy{body}");
+        let out = redact(&line);
         assert!(!out.contains("abcdefghijklmnop"), "{out}");
         assert!(!out.contains("AIzaSy"), "{out}");
         assert!(out.contains("call failed with"));

@@ -22,7 +22,7 @@ Scout is a RedM workbench from [BCC Scripts](https://github.com/BryceCanyonCount
 
 | When you want to… | Use Scout to… |
 | --- | --- |
-| **Find the right native** | Search the bundled RedLookup index offline, inspect signatures and hashes, and jump to local event and export definitions. |
+| **Find the right native** | Download RedLookup once and search the local index offline, inspect signatures and hashes, and jump to local event and export definitions. |
 | **Build with visual tools** | Start with a shop, stable rental, delivery, welcome zone, crafting bench or conversation. Change the same script through its map, catalog, menu, Lua and storage settings. |
 | **Shorten the test loop** | Run Lua in the offline simulator, preview browser-based game UI (NUI), or use Live Reload with the companion resource on a test server. |
 | **Debug live Lua** | [Attach to FXServer or RedM](docs/live-debugging.md) on a private local server. Set breakpoints, step through a resource and inspect locals, watches and the call stack. |
@@ -31,6 +31,8 @@ Scout is a RedM workbench from [BCC Scripts](https://github.com/BryceCanyonCount
 | **Package a resource** | Review changes with the Git tools, inspect the package contents, and export a ZIP for distribution. |
 
 ## Get Scout
+
+Read the [0.2.0 beta guide](docs/beta.md) for setup, supported workflows and reporting a problem.
 
 **Windows 10 or 11, x64.** Check [GitHub Releases](https://github.com/BryceCanyonCounty/scout-ide/releases) for a published installer. Use the setup `.exe` for a normal desktop install or the `.msi` for managed deployment.
 
@@ -66,4 +68,4 @@ A reproducible RedM bug report, a clearer guide, or a small improvement to a res
 
 ## License and credits
 
-Scout's repository includes the [MIT license](LICENSE). The bundled RedLookup data lists its sources and exact upstream revisions in [sources.json](src-tauri/resources/redlookup-data/sources.json).
+Scout's repository includes the [MIT license](LICENSE). See [dependency notices](src-tauri/resources/THIRD-PARTY-NOTICES.txt) and [RedLookup source revisions](https://redlookup.com/api/v1/index.json).

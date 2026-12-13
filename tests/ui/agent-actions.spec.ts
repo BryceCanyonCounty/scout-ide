@@ -118,7 +118,7 @@ test.beforeEach(async ({ page }) => {
         env: {
           ...process.env,
           SCOUT_VERIFIER_DB: join(tmp, 'lookup.db'),
-          REDLOOKUP_DATA: resolve('src-tauri/resources/redlookup-data'),
+          REDLOOKUP_DATA: resolve('src-tauri/target/reference-v1'),
         },
       })
       expect(run.status, run.stderr).toBe(0)

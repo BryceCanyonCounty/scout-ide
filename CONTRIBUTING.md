@@ -51,6 +51,7 @@ From the repository root:
 ```powershell
 npm.cmd run version:check
 npm.cmd run build
+npm run reference:prepare
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 

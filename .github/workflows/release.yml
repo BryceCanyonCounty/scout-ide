@@ -1,76 +1,108 @@
-name: Release Scout IDE (Windows)
+name: Prepare Scout IDE Windows beta
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: windows-beta-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-windows:
+  source:
+    name: Verify the release tag
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($env:GITHUB_REPOSITORY -cne 'BryceCanyonCounty/scout-ide' -or
+              $env:GITHUB_REF -cne "refs/tags/v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'Select the version tag in the Scout IDE repository.'
+          }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to a commit merged into main.' }
+          if (!(Test-Path -LiteralPath "docs/releases/$version.md")) { throw 'Missing release notes.' }
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+  quality:
+    needs: source
+    uses: ./.github/workflows/ci.yml
+
+  draft:
+    name: Sign and create a private draft
+    needs: quality
+    runs-on: windows-latest
+    timeout-minutes: 70
+    environment: windows-beta
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      SIGNING_ENDPOINT: ${{ vars.SIGNING_ENDPOINT }}
+      SIGNING_ACCOUNT: ${{ vars.SIGNING_ACCOUNT }}
+      SIGNING_PROFILE: ${{ vars.SIGNING_PROFILE }}
+      SIGNING_PUBLISHER: ${{ vars.SIGNING_PUBLISHER }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          workspaces: src-tauri
+          toolchain: stable
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: App version is the same everywhere
-        run: node scripts/set-version.mjs --check
-
-      - name: Run Rust unit tests
-        working-directory: src-tauri
-        run: cargo test
-
-      - name: Build Tauri v2 Windows Installers (NSIS + MSI)
-        id: tauri
-        uses: tauri-apps/tauri-action@v1
+      - name: Prepare verified Windows signing tools
+        shell: pwsh
+        run: |
+          ./scripts/release/configure-signing.ps1 -Directory "$env:RUNNER_TEMP/scout-signing"
+      - run: npm ci
+      - name: Sign in for Microsoft Artifact Signing
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Build signed Windows installers
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Signs the installers so the app's built-in updater will accept them.
-          # Repository secrets; the matching public key is in src-tauri/tauri.conf.json.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: v__VERSION__
-          releaseName: 'Scout IDE v__VERSION__'
-          # Shown to users as "What's new" in the update popup. Edit it on the draft
-          # release before publishing.
-          releaseBody: 'Standalone Windows installers (NSIS `.exe` + `.msi`) for Scout IDE by BCC Scripts (RedLookup Family).'
-          # Installed copies only see an update once this draft is published.
-          releaseDraft: true
-          prerelease: false
-          # Uploads latest.json, the file installed copies read to find a new version.
-          uploadUpdaterJson: true
-          updaterJsonPreferNsis: true
-          args: --bundles nsis,msi -- --features custom-protocol
-
-      # The installer has no symbol file, so a crash record from an installed copy lists bare
-      # addresses and the program's load address. This file turns them back into function names
-      # and lines. It goes on the draft release beside the installers.
-      - name: Keep the symbol file with the release
         shell: pwsh
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Updater signing key is missing.' }
+          npm run tauri -- build --config "$env:RUNNER_TEMP/scout-signing/sign.json" --bundles nsis,msi -- --locked --features custom-protocol
+      - name: Verify Authenticode, timestamps, updater signatures and package contents
+        shell: pwsh
+        run: |
+          ./scripts/release/check-publisher.ps1
+          ./scripts/release/check-package.ps1
+          node scripts/release/prepare.mjs "$env:RUNNER_TEMP/scout-assets"
+      - name: Encrypt and verify private crash symbols
+        env:
+          SCOUT_SYMBOLS_KEY: ${{ secrets.SCOUT_SYMBOLS_KEY }}
+        run: node scripts/release/symbols.mjs pack src-tauri/target/release/scout_ide.pdb scout-symbols.bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encrypted-symbols-${{ github.ref_name }}
+          path: scout-symbols.bin
+          if-no-files-found: error
+          retention-days: 14
+      - name: Open a draft prerelease for review
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
         run: |
-          $version = '${{ steps.tauri.outputs.appVersion }}'
-          $zip = "scout-ide-$version-symbols.zip"
-          Compress-Archive -Path src-tauri/target/release/scout_ide.pdb -DestinationPath $zip
-          gh release upload "v$version" $zip --clobber
+          $v = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $assets = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/scout-assets" -File)
+          if ($assets.Count -ne 7) { throw 'Unexpected release assets.' }
+          gh release create "v$v" --repo "$env:GITHUB_REPOSITORY" --verify-tag --draft --prerelease --title "Scout IDE $v beta" --notes-file "docs/releases/$v.md" $assets.FullName

@@ -173,6 +173,16 @@ local function purchase(src,account,p,id,lookup)
     if rental and (progress.expires or 0)>os.time() then
         return {ok=false,code='already_rented',item=progress.model,leaseSeconds=progress.expires-os.time()}
     end
+    local holdKey='stock-hold:'..p.id
+    local hold=readRecord(holdKey)
+    if hold and hold.id then
+        -- A restart can leave the lock behind after saving the final receipt.
+        local prior=readRecord(orderKey(hold.owner,hold.id))
+        if not prior or prior.state=='pending' or prior.state=='recovery' then
+            return failed('stock_review')
+        end
+        saveRecord(holdKey,{})
+    end
     local stockKey='sold:'..p.id
     local sold = (readRecord(stockKey) or {}).count or 0
     if p.stock and sold>=p.stock then return {ok=false,code='sold',productId=p.id,remaining=0} end
@@ -192,11 +202,15 @@ local function purchase(src,account,p,id,lookup)
         order.state=state
         order.balance=account.cash()
         commitReceipt(order,skipSql)
+        if p.stock and state~='recovery' then saveRecord(holdKey,{}) end
         if state~='recovery' then saveRecord('active:'..account.id,{}) end
         trace(id,'receipt',order.receiptPending and 'pending' or state)
         return outcome(order)
     end
     if not writeReceipt(order,true) then return finish('storage',true) end
+    -- A grant can take effect and then report failure. Pause this product
+    -- until the operator reconciles stock, including across a resource restart.
+    if p.stock then saveRecord(holdKey,{id=id,owner=account.id,sold=sold}) end
     trace(id,'journal',C.receipt=='sql' and 'sql' or 'local')
     local function itemDelta(item,n)
         return change(function() return account.count(item) end,

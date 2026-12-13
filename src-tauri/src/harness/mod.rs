@@ -4893,9 +4893,9 @@ mod approval_tests {
 fn fixture_engine() -> Arc<RedLookupEngine> {
     static DB: std::sync::OnceLock<Arc<RedLookupEngine>> = std::sync::OnceLock::new();
     DB.get_or_init(||{
-        let data=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/redlookup-data");
+        let data = crate::redlookup::catalog::fixture_dir();
         let index=RedLookupEngine::open(":memory:".into()).expect("create test RedLookup database");
-        let stats=index.ingest_from_data_dir(&data).expect("load bundled RedLookup data");
+        let stats=index.ingest_from_data_dir(&data).expect("load test reference with npm run reference:prepare");
         assert!(stats.natives>0,"empty native fixture");
         Arc::new(index)
     }).clone()

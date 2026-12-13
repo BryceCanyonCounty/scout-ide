@@ -16,6 +16,76 @@ local function exercise(which)
         local qty=testBox.reports[C.resource..':stock'][2]
         assert(qty[p.id]==p.stock-sold,'stock')
     end
+    local function submit(id,request)
+        source=id
+        testBox[id]=nil
+        testBox.handlers[C.resource..':order']({productId=p.id,requestId=request})
+        source=testBuyer
+        return testBox[id] and testBox[id][1]
+    end
+    local function checkBuyer(id,cash,held)
+        local account=service:ScoutAccount(id)
+        assert(service:ScoutBalance(id,account)==cash,'other_cash')
+        assert(service:ScoutCount(id,account,p.item)==held,'other_items')
+    end
+    if which=='stale' then
+        assert(submit(61002,'s0-0_outdated').code=='changed','stale')
+        checkBuyer(61002,50,0)
+        return
+    end
+    if which=='refused' then
+        for _=1,2 do
+            assert(submit(61003,key..'-refusal').code=='refunded','refund')
+            checkBuyer(61003,50,0)
+            inspect(45,1,1)
+        end
+        return
+    end
+    if which=='uncertain' then
+        for _=1,2 do
+            assert(submit(61004,key..'-unknown').code=='recovery','uncertain')
+            checkBuyer(61004,45,1)
+        end
+        assert(submit(61002,key..'-held').code=='stock_review','held')
+        checkBuyer(61002,50,0)
+        return
+    end
+    if which=='review' then
+        local other=61004
+        assert(submit(61002,key..'-held').code=='stock_review','lost_hold')
+        assert(submit(other,key..'-unknown').code=='recovery','recovery')
+        checkBuyer(other,45,1)
+        testBox.review(0,{tostring(other),'reviewed',key..'-unknown','45'})
+        assert(submit(61002,key..'-held').code=='stock_review','no_stock_decision')
+        local account=service:ScoutAccount(other)
+        -- The operator reverses the test sale through the wallet first.
+        assert(service:ScoutChangeItem(other,account,p.item,-1))
+        assert(service:ScoutChangeBalance(other,account,5))
+        testBox.review(0,{tostring(other),'reviewed',key..'-unknown','50','returned'})
+        assert(submit(other,key..'-unknown').code=='reviewed','closed')
+        checkBuyer(other,50,0)
+        inspect(45,1,1)
+        return
+    end
+    if which=='race' then
+        local completed,started=false,false
+        testBox.reports={}
+        CreateThread(function()
+            started=true
+            testBox.handlers[C.resource..':order']({productId=p.id,requestId=key..'-2'})
+            completed=true
+        end)
+        for _=1,80 do if started then break end Wait(10) end
+        assert(started and not completed,'overlap')
+        local contender=submit(61002,key..'-parallel')
+        assert(contender and contender.code=='busy','race_lock')
+        for _=1,400 do if completed then break end Wait(10) end
+        assert(completed and testBox.reports[C.resource..':result'][1].code=='complete','winner')
+        assert(submit(61002,key..'-parallel').code=='sold','race_remaining')
+        checkBuyer(61002,50,0)
+        inspect(40,2,2)
+        return
+    end
     if which=='logic' or which=='readfail' or which=='writefail' then exerciseLogic(which) return end
     if which=='initial' then inspect(50,0,0) return end
     if which=='one' then inspect(45,1,1) return end
@@ -39,7 +109,7 @@ end
 RegisterCommand('market___TAG__',function(src,args)
     if src~=0 then return end
     local phase=args[1]
-    if not ({logic=true,readfail=true,writefail=true,initial=true,one=true,two=true,first=true,retry=true,reopen=true,second=true,old=true,sold=true})[phase] then return end
+    if not ({stale=true,refused=true,uncertain=true,review=true,race=true,logic=true,readfail=true,writefail=true,initial=true,one=true,two=true,first=true,retry=true,reopen=true,second=true,old=true,sold=true})[phase] then return end
     local ok,reason=pcall(exercise,phase)
     if ok then pulse('PASS '..phase) else
         pulse('FAIL '..phase..' '..(tostring(reason):match(':%d+: ([a-z_]+)$') or 'lua_error'))

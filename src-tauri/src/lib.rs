@@ -106,34 +106,11 @@ fn sync_redlookup_data(
     data_dir: Option<String>,
 ) -> Result<RedLookupStats, String> {
     let custom = data_dir.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let (dir, origin) = match custom {
-        // A folder the user pointed at (people who build the data themselves).
-        Some(dir) => (PathBuf::from(dir), "folder"),
-        // Otherwise fetch the newest published copy.
-        None => {
-            let dir = app_data_root().join("redlookup-data");
-            redlookup::data::download_latest(&dir).map_err(|e| {
-                format!("Could not download the newest RedLookup data, so the current data was kept. {e:#}")
-            })?;
-            (dir, "download")
-        }
-    };
-    let stats = state
-        .redlookup
-        .ingest_from_data_dir(&dir)
-        .map_err(|e| format!("{e:#}"))?;
-    remember_data_origin(&state.redlookup, &dir, origin);
-    Ok(stats)
-}
-
-/// Record which copy of the data is loaded, so a newer copy shipped with an app update is
-/// picked up, and a copy the user downloaded or chose is not replaced by an older one.
-fn remember_data_origin(engine: &RedLookupEngine, dir: &Path, origin: &str) {
-    let _ = engine.set_meta("data_origin", origin);
-    let _ = engine.set_meta(
-        "data_version",
-        &redlookup::data::version_of(dir).unwrap_or_default(),
-    );
+    match custom {
+        Some(dir) => state.redlookup.ingest_from_data_dir(Path::new(&dir)).map_err(|e| format!("{e:#}")),
+        None => redlookup::catalog::refresh(&state.redlookup)
+            .map_err(|e| format!("Could not refresh RedLookup. The last good index is unchanged. {e:#}")),
+    }
 }
 
 #[tauri::command(async)]
@@ -688,8 +665,10 @@ async fn run_scout_agent_cmd(
         request.api_key = secrets::key_for(&request.provider, request.api_key.take());
     }
     // Only the chat panel can show Allow / Deny, and only one panel run goes at a time.
-    let review = request.origin.as_deref() == Some("review-panel");
-    let from_panel = review || request.origin.as_deref() == Some("panel");
+    let from_panel = matches!(request.origin.as_deref(), Some("review-panel" | "panel"));
+    // Desktop edits are proposals even for a stale UI or a missing origin.
+    // The only write path from a turn is the separate reviewed apply command.
+    let review = request.execution_mode.as_deref() != Some("plan");
     let (run_id, cancel) = state.agent_runs.start(request.run_id.as_deref(), from_panel)?;
     let services = HarnessServices {
         proposal: review.then(harness::Proposal::default),
@@ -959,10 +938,10 @@ async fn slm_install_plan_cmd(state: State<'_, AppState>) -> Result<slm::install
 /// Download and install the missing parts of the built-in model, reporting progress on
 /// the `scout-slm-install` event.
 #[tauri::command]
-async fn slm_install_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<SlmStatus, String> {
+async fn slm_install_cmd(app: AppHandle, state: State<'_, AppState>, action: Option<slm::InstallAction>) -> Result<SlmStatus, String> {
     let slm = state.slm.clone();
     tokio::task::spawn_blocking(move || {
-        slm.install_missing(&|progress| {
+        slm.install_local(action.unwrap_or_default(), &|progress| {
             let _ = app.emit("scout-slm-install", progress);
         })
     })
@@ -1125,49 +1104,14 @@ fn app_data_root() -> PathBuf {
         .join("scout-ide")
 }
 
-/// The copy of the RedLookup data that ships inside the app.
-fn bundled_redlookup_data_dir(app: &AppHandle) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(res) = app.path().resource_dir() {
-        candidates.push(res.join("resources").join("redlookup-data"));
-        candidates.push(res.join("redlookup-data"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("resources").join("redlookup-data"));
-            candidates.push(dir.join("redlookup-data"));
-        }
-    }
-    // Running from source (`cargo run`, `tauri dev`).
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("redlookup-data"));
-    candidates.into_iter().find(|dir| redlookup::data::is_complete(dir))
-}
-
-/// Decide whether the index needs (re)building at start-up, and from where.
-///
-/// - Empty index: load the newest copy we have (one downloaded earlier, else the bundled one).
-/// - Index built from an older bundled copy than this build ships: load the bundled one.
-/// - Index built from a download or a folder the user chose: leave it alone.
-fn redlookup_data_to_load(engine: &RedLookupEngine, app: &AppHandle) -> Option<(PathBuf, &'static str)> {
-    let bundled = bundled_redlookup_data_dir(app);
-    if !engine.has_data() {
-        let downloaded = app_data_root().join("redlookup-data");
-        if redlookup::data::is_complete(&downloaded) {
-            return Some((downloaded, "download"));
-        }
-        return bundled.map(|dir| (dir, "bundled"));
-    }
-    let origin = engine.meta("data_origin").unwrap_or_default();
-    if origin == "download" || origin == "folder" {
+/// Only restore a previous local download when an older install lost its
+/// index. A clean profile makes no network requests for the reference.
+fn restore_reference(engine: &RedLookupEngine, root: &Path) -> Option<redlookup::RedLookupStats> {
+    let dir = root.join("redlookup-data");
+    if !redlookup::data::is_complete(&dir) {
         return None;
     }
-    let bundled = bundled?;
-    let shipped = redlookup::data::version_of(&bundled).unwrap_or_default();
-    if engine.meta("data_version").unwrap_or_default() == shipped {
-        None
-    } else {
-        Some((bundled, "bundled"))
-    }
+    engine.restore_download(&dir).ok().flatten()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1244,14 +1188,12 @@ pub fn run() {
             // App updates: signed installers from the project's GitHub releases.
             #[cfg(desktop)]
             app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
-            // Build the RedLookup index in the background so the window opens at once.
+            // Recover legacy downloads in the background. New users opt in.
             {
                 let eng = engine.clone();
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    let Some((data_dir, origin)) = redlookup_data_to_load(&eng, &handle) else { return };
-                    if let Ok(stats) = eng.ingest_from_data_dir(&data_dir) {
-                        remember_data_origin(&eng, &data_dir, origin);
+                    if let Some(stats) = restore_reference(&eng, &app_data_root()) {
                         let _ = handle.emit("scout-redlookup-ready", stats);
                     }
                 });

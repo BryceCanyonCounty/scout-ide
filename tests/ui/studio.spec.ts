@@ -24,6 +24,10 @@ for (const [width, height] of [
       const errors: string[] = []
       page.on('pageerror', (e) => errors.push(e.message))
       await practice(page)
+      const guide = page.getByRole('region', { name: 'First sale' })
+      await expect(guide).toContainText('The web preview shows sample replies')
+      await expect(guide.getByRole('button', { name: 'Try a purchase' })).toBeDisabled()
+      await expect(guide).toContainText('Buyer has $4')
       const frame = page.frameLocator('iframe[title="Generated player menu"]')
       const loaf = frame.getByRole('button', { name: /Buy Bread/ })
       await expect(loaf).toContainText('$5.00')
@@ -112,6 +116,8 @@ test('Live stock updates keep the order, keyboard focus and localized result tog
   await page.getByLabel('Preview result').selectOption('full')
   await frame.getByRole('button', { name: /Acheter Bread/ }).click()
   await expect(frame.locator('#status')).toContainText('Votre sac est plein')
+  await send({ action: 'result', result: { ok: false, code: 'stock_review', productId: id } })
+  await expect(frame.locator('#status')).toContainText('Stock en cours de vérification. Aucun débit.')
 })
 
 test('Feature switching preserves the selected product and what the player is shown', async ({ page }) => {

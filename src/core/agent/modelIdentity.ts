@@ -1,4 +1,5 @@
 import type { SlmStatus } from '@/composables/useBackend'
+import pinned from '../../../src-tauri/local-model.json'
 import scorecards from '../../../docs/evaluation/scorecard.json'
 
 // The file name and the API alias are user-controlled. Neither identifies a build.
@@ -15,11 +16,11 @@ export function measuredResults(status?: SlmStatus | null) {
 
 // The previous Scout 1 release shares the filename. Only use the release name
 // for the published digest and byte count, even for a manually selected file.
-const studioV5Sha256 = '8d24f5fbe08e47b6e1c7a01c62646bffdc594c0d8292bdd711443ab6a4b8453b'
+const studioV5Sha256 = pinned.model.sha256
 
 export function publishedModelName(status?: SlmStatus | null) {
   if (status?.model_sha256?.toLowerCase() === studioV5Sha256 && measuredResults(status)?.label === 'v5')
-    return 'Scout 1 Studio v5'
+    return pinned.release
 }
 
 export function localCandidate(status?: SlmStatus | null) {

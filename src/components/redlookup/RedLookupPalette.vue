@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import { Search, Copy, Check, CornerDownLeft, X } from 'lucide-vue-next';
+import { referenceBusy, referenceError, referenceStats, refreshReferenceCatalog } from '@/composables/useReferenceCatalog';
 import Scout from '@/components/scout/Scout.vue';
 import { backend, formatSnippet, friendlyError, type RedLookupEntry } from '@/composables/useBackend';
 import { prefs, type SnippetLang } from '@/composables/usePreferences';
@@ -91,6 +92,19 @@ async function runSearch() {
     }
   }
 }
+
+function getReference() {
+  // The download control is disabled and then removed. Keep keyboard
+  // navigation and Escape working throughout the request.
+  inputRef.value?.focus();
+  void refreshReferenceCatalog();
+}
+
+watch(referenceStats, (next) => {
+  if (!next || !props.open) return;
+  totalEntries.value = next.total;
+  void runSearch();
+});
 
 async function checkDataLoaded() {
   try {
@@ -271,8 +285,16 @@ async function copyHash(entry: RedLookupEntry) {
             </div>
             <div v-else-if="results.length === 0 && !loading && dataMissing" class="palette-empty" role="status">
               <Scout :size="40" mood="lost" />
-              <p class="fell">RedLookup data is not loaded.</p>
-              <span class="muted">Open Settings, then RedLookup Data, and press Reload Data.</span>
+              <p class="fell">Get RedLookup on this PC</p>
+              <span class="muted">
+                Download the reference from redlookup.com once to search offline.
+                Your code and searches stay here.
+              </span>
+              <button class="get-data" type="button" :disabled="!!referenceBusy" @click="getReference">
+                {{ referenceBusy ? 'Preparing reference…' : referenceError ? 'Retry download' : 'Download reference' }}
+              </button>
+              <span v-if="referenceError" class="empty-error" role="alert">{{ referenceError }}</span>
+              <span class="muted">For a local folder, open Settings and choose RedLookup Data.</span>
             </div>
             <div v-else-if="results.length === 0 && !loading" class="palette-empty" role="status">
               <Scout :size="40" mood="lost" />
@@ -475,6 +497,16 @@ async function copyHash(entry: RedLookupEntry) {
   border-right: 1px solid var(--line);
   padding: 6px;
 }
+.get-data {
+  background: var(--accent);
+  color: var(--on-accent, #171310);
+  padding: 7px 12px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font: inherit;
+}
+.get-data:disabled { opacity: .7; cursor: progress; }
 .palette-empty {
   height: 100%;
   display: flex;

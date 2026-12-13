@@ -38,6 +38,7 @@ import ProductCatalog from './ProductCatalog.vue'
 import ActivityMenu from './ActivityMenu.vue'
 import ActivityTraceViewer from './ActivityTraceViewer.vue'
 import PlayTests from './PlayTests.vue'
+import GuidedPurchase from './GuidedPurchase.vue'
 import { usePlayTests } from '@/composables/usePlayTests'
 import './activity.css'
 
@@ -105,6 +106,9 @@ const narrative = computed(() =>
     : ''
 )
 const full = computed(() => props.part === 'overview')
+const guide = computed(() =>
+  full.value && !props.developer && design.value?.recipe === 'shop' && framework.value !== 'feather'
+)
 const menu = computed(() => design.value && isMenu(design.value.recipe))
 const route = computed(() => design.value && activityPath(design.value, framework.value, activeProduct.value))
 const localOnly = computed(() => ['zone', 'dialogue'].includes(design.value?.recipe ?? ''))
@@ -136,12 +140,13 @@ const missingOffers = computed(
             }}
           </h2>
         </div>
-        <button class="primary" type="button" :disabled="testing" @click="tryIt">
+        <button v-if="!guide" class="primary" type="button" :disabled="testing" @click="tryIt">
           {{ testing ? 'Testing…' : design.recipe === 'shop' ? 'Try a purchase' : 'Try this activity' }}
           <ArrowUpRight :size="14" />
         </button>
       </header>
       <p class="intro">{{ narrative }}</p>
+      <GuidedPurchase v-if="guide" @save="emit('save')" @details="testPanel?.focus()" />
       <nav class="activity-actions" aria-label="Connected activity">
         <button v-if="location" type="button" @click="point(location.id)">
           <MapPin :size="14" />{{ location.label }}

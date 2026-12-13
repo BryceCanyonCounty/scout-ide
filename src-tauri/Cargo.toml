@@ -1,12 +1,12 @@
 [package]
 name = "scout-ide"
 default-run = "scout-ide"
-version = "0.1.0"
+version = "0.2.0"
 description = "Scout IDE (by BCC Scripts · RedLookup Family) — RedM-first AI IDE, HMR Workbench, and Cfx.re Agent Harness"
 authors = ["BCC Scripts / BryceCanyonCounty"]
 homepage = "https://github.com/BryceCanyonCounty/scout-ide"
 repository = "https://github.com/BryceCanyonCounty/scout-ide"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 edition = "2021"
 
 [lib]
@@ -52,6 +52,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
     "Win32_System_JobObjects",

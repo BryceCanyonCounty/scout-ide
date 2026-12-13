@@ -2,9 +2,7 @@
 local C=ScoutActivity
 local prefix='[market-__TAG__] '
 local function report(msg) print(prefix..msg) end
-local function focused()
-    return type(IsNuiFocused)=='function' and IsNuiFocused()
-end
+-- FOCUS_HELPER
 RegisterNUICallback('fixtureObserved',function(data,ack)
     ack({ok=true})
     if data.stage=='button' then
@@ -16,7 +14,7 @@ RegisterNUICallback('fixtureObserved',function(data,ack)
 end)
 RegisterNetEvent(C.resource..':result',function(result)
     if result.replay then
-        report('REPLAY '..tostring(result.code)..' balance='..tostring(result.balance)..' remaining='..tostring(result.remaining)..' request='..tostring(result.requestId))
+        report('REPLAY '..tostring(result.code)..' balance='..string.format('%.10g',result.balance)..' remaining='..string.format('%.10g',result.remaining)..' request='..tostring(result.requestId))
     end
 end)
 RegisterNetEvent(C.resource..':fixture',function(op,id)

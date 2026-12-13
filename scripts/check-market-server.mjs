@@ -194,12 +194,31 @@ await withDatabase(async (db) => {
     await exercise('reopen')
     assert.equal(rows(), sale('complete', 45))
     passed('Restarted the wallet and shop. The same request returned one sale and $45.')
-    for (const name of ['second', 'old', 'sold']) {
+    await exercise('stale')
+    assert.equal(rows(), sale('complete', 45))
+    await exercise('refused')
+    const baseline = sale('complete', 45) + '\n' + sale('refunded', 50, '-refusal')
+    assert.equal(rows(), baseline)
+    await exercise('uncertain')
+    assert.equal(rows(), baseline + '\n' + sale('recovery', 45, '-unknown'))
+    server.stdin.write('restart ' + m.resource + '\n')
+    await wait('STOPPED')
+    await wait('READY', 30000)
+    await exercise('review')
+    const reviewed = baseline + '\n' + sale('reviewed', 50, '-unknown')
+    assert.equal(rows(), reviewed)
+    passed('Rejected a stale request, refunded a failed grant and held uncertain stock across restart until explicit operator review.')
+    db.query('CREATE TRIGGER slow_race BEFORE INSERT ON ' + m.table + ' FOR EACH ROW SET @scout_delay = SLEEP(0.35)')
+    await exercise('race')
+    db.query('DROP TRIGGER slow_race')
+    assert.equal(rows(), reviewed + '\n' + sale('complete', 40, '-2'))
+    passed('Overlapping purchases from two test accounts sold the last loaf once. The other account kept all its cash and received nothing.')
+    for (const name of ['old', 'sold']) {
       await exercise(name)
-      assert.equal(rows(), sale('complete', 45) + '\n' + sale('complete', 40, '-2'))
+      assert.equal(rows(), reviewed + '\n' + sale('complete', 40, '-2'))
     }
     passed(
-      'A separate purchase took the last item. An old request and a sold-out order preserved $40, two loaves and two receipts.'
+      'An old request and a sold-out order preserved all four receipts and both completed purchases.'
     )
     assert.deepEqual([...errors], [])
   } finally {

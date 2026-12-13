@@ -1,7 +1,7 @@
 {
   "name": "scout-ide",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Scout IDE (by BCC Scripts · RedLookup Family) — RedM-first AI IDE, Visual Studios, HMR Workbench, and Cfx.re Agent Harness",
   "homepage": "https://github.com/BryceCanyonCounty/scout-ide",
   "repository": {
@@ -21,22 +21,29 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "version:set": "node scripts/set-version.mjs",
+    "notices": "node scripts/release/notices.mjs",
+    "test:release": "node --test scripts/release/*.test.mjs",
+    "release:verify": "node scripts/release/verify.mjs",
+    "audit:tree": "node scripts/release/audit-tree.mjs",
     "version:check": "node scripts/set-version.mjs --check",
     "lint": "eslint .",
     "test": "vitest run",
     "test:ui": "playwright test",
+    "sample:bakery": "node scripts/release/bakery.mjs",
     "study:prepare": "node scripts/prepare-study.mjs",
     "study:verify": "node scripts/prepare-study.mjs --verify",
     "test:desktop": "node scripts/test-desktop.mjs",
     "test:evaluation": "node --test scripts/compare-evaluations.test.mjs",
     "report:evaluation": "node scripts/compare-evaluations.mjs",
+    "test:model-install": "node scripts/test-installed-model.mjs",
     "test:model-session": "node scripts/test-session-model.mjs",
     "test:model-ui": "node scripts/test-model-ui.mjs",
     "test:market-server": "node scripts/check-market-server.mjs",
     "test:market-ui": "node scripts/check-market-server.mjs --browser",
     "test:database": "node scripts/check-database.mjs",
     "test:interactions": "node scripts/check-interactions.mjs",
-    "test:templates": "cargo build --manifest-path src-tauri/Cargo.toml --features verifier --bin scout-verifier && node scripts/check-templates.mjs",
+    "reference:prepare": "cargo run --locked --manifest-path src-tauri/Cargo.toml --features verifier --bin scout-verifier -- --prepare-reference",
+    "test:templates": "npm run reference:prepare && node scripts/check-templates.mjs",
     "test:watch": "vitest"
   },
   "dependencies": {
@@ -81,12 +88,13 @@
     "@vitejs/plugin-vue": "^5.2.1",
     "eslint": "^9.39.5",
     "eslint-plugin-vue": "^10.13.0",
+    "fflate": "0.8.4",
     "globals": "^16.5.0",
     "happy-dom": "^21.0.4",
     "typescript": "^5.8.0",
     "typescript-eslint": "^8.75.0",
     "vite": "^6.2.0",
-    "vitest": "^3.2.7",
-    "vue-tsc": "^2.2.8"
+    "vitest": "4.1.12",
+    "vue-tsc": "3.4.1"
   }
 }

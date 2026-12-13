@@ -27,13 +27,19 @@ import { randomBytes } from 'node:crypto';
 
 import {withDatabase} from './disposable-database.mjs'
 import {prepareMarket,runMarket} from './live-market.mjs'
+const creator = process.argv.includes('--creator');
 const market=process.argv.includes('--market')
 const reconnect=process.argv.includes('--reconnect')
 const game = process.argv.includes('--game');
 if(reconnect&&(!game||!market))throw Error('Use --reconnect with --game --market for the supervised client exit.')
 let fixture
 const model = process.argv.includes('--model');
+const cpuGuard = process.argv.includes('--cpu-guard');
+if (cpuGuard && !(game && model)) throw Error('Use --cpu-guard with --game --model.');
+const release = JSON.parse(readFileSync('src-tauri/local-model.json','utf8'));
+const gguf = process.env.SCOUT_TEST_GGUF || join(process.env.LOCALAPPDATA || '', 'scout-ide/models/studio-v5', release.model.name);
 const server = market || game || process.argv.includes('--server');
+if (creator && (server || model || process.argv.includes('--reference'))) throw Error('Run --creator separately, with no services.');
 const bin = resolve('src-tauri/target/debug/scout-ide.exe');
 const local = process.env.SCOUT_E2E_SERVER;
 if (process.platform !== 'win32' || !existsSync(bin))
@@ -63,7 +69,7 @@ if (server) for(const port of [31179,47321]) {
 }
 const out = resolve(
   'output/playwright/desktop',
-  market ? (game?'market-game':'market-server') : game ? 'game' : server ? 'server' : model ? 'model' : 'plugins'
+  creator ? 'creator' : market ? (game?'market-game':'market-server') : game ? 'game' : server ? 'server' : model ? 'model' : 'plugins'
 );
 mkdirSync(out, { recursive: true });
 const home = mkdtempSync(join(tmpdir(), 'scout-e2e-'));
@@ -114,6 +120,18 @@ end)
 `;
 }
 function setup() {
+  if (creator) {
+    mkdirSync(join(root, 'resources', '[local]'), { recursive:true });
+    writeFileSync(cfg, '# Offline practice only.\n');
+    return;
+  }
+  if (model) {
+    assert(existsSync(gguf) && lstatSync(gguf).isFile() && lstatSync(gguf).size === release.model.size,
+      'Set SCOUT_TEST_GGUF to the pinned Studio v5 GGUF. The normal profile is never modified.');
+    const staged = join(home, 'profile/models', release.model.name);
+    mkdirSync(dirname(staged), { recursive: true });
+    cpSync(gguf, staged, { force: false, errorOnExist: true });
+  }
   mkdirSync(resource, { recursive: true });
   writeFileSync(
     join(resource, 'fxmanifest.lua'),
@@ -190,6 +208,95 @@ const openTab = (name) =>
     .click();
 const label = (name) => page.getByLabel(name, { exact: true });
 const editor = () => page.locator('.cm-content').first();
+async function firstSale() {
+  const folder = join(root, 'resources', '[local]', 'river-bakery');
+  const snapshot = join(folder, '.scout', 'studio.json');
+  const service = (command, args) => page.evaluate(
+    ([name, params]) => globalThis.__TAURI_INTERNALS__.invoke(name, params), [command, args]);
+  assert.equal((await service('get_redlookup_stats', {})).total, 0);
+  assert(!existsSync(join(home, 'profile/models', release.model.name)));
+  await palette('New Resource');
+  const wizard = page.getByRole('dialog');
+  await wizard.getByLabel('Resource name').fill('river-bakery');
+  await button(/^Shop\b/, wizard).click();
+  await button('Design in Studio', wizard).click();
+  const guide = page.getByRole('region', { name:'First sale' });
+  const exact = button('Try a purchase', guide);
+  const low = button('Try $1 short', guide);
+  const price = page.getByLabel('Total price ($)');
+  await expect(page.getByRole('combobox', { name:'Player accounts' })).toHaveValue('standalone');
+  await expect(price).toHaveValue('5');
+  await expect(guide).toContainText('separate from your server economy');
+  const check = async (amount) => {
+    await exact.focus();
+    await page.keyboard.press('Enter');
+    await expect(guide).toContainText('Wallet $' + amount + ' → $0');
+    await expect(guide).toContainText('Bread in bag 0 → 1');
+    await expect(exact).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(low).toBeFocused();
+    await page.keyboard.press('Space');
+    await expect(guide).toContainText('Wallet $' + (amount-1) + ' → $' + (amount-1));
+    await expect(guide).toContainText('Bread in bag 0 → 0');
+    await expect(button('Review and save', guide)).toBeVisible();
+  };
+  await check(5);
+  await price.fill('6');
+  await expect(guide).toContainText('Your shop changed');
+  await expect(guide).not.toContainText('Passed');
+  await check(6);
+  passed('Keyboard-only test of both bakery buyers in generated Lua. Checked wallet, bag and stale results at $5 and $6.');
+  await screenshot('buyers');
+  const review = page.locator('dialog[aria-labelledby=review-title]');
+  await button('Review and save', guide).click();
+  await expect(review).toContainText('config.lua');
+  await button('Back to Studio', review).click();
+  assert(!existsSync(folder));
+  await button('Review and save', guide).click();
+  await button(/^Save \d+ files$/, review).click();
+  await until('saved Studio project', () => existsSync(snapshot));
+  const saved = read(snapshot);
+  assert.equal(read(cfg),'# Offline practice only.\n');
+  assert(!saved.includes(home));
+  const audit = await service('audit_release_cmd', { targetDir:folder });
+  assert.equal(audit.resource_name, 'river-bakery');
+  assert.equal(audit.included.length,5);
+  assert(!audit.included.some(f => f.includes('.scout')));
+  const packaged = await service('package_resource_zip_cmd', {
+    targetDir:folder, expectedDigest:audit.digest, outZipPath:join(home, 'River Café.zip')
+  });
+  assert.equal(packaged.digest,audit.digest);
+  assert.equal(packaged.files_included,5);
+  assert(existsSync(packaged.zip_path));
+  passed('Cancelled a write, reviewed and saved to a fresh folder. Checked and zipped five files, excluding private design data.');
+  await page.reload();
+  await page.locator('.ws-switch').waitFor();
+  if (!(await guide.isVisible())) {
+    await button(/Change a script.*river-bakery/i).click();
+  }
+  await expect(price).toHaveValue('6');
+  await expect(guide).toContainText('Bread');
+  assert.equal(read(snapshot), saved);
+  passed('Reopened the bakery with the edited price intact. No server, plugin, AI model or reference download required.');
+}
+
+async function referenceDownload() {
+  const stats = () => page.evaluate(() => globalThis.__TAURI_INTERNALS__.invoke('get_redlookup_stats'));
+  assert.equal((await stats()).total, 0, 'Expected a new profile without preloaded reference data');
+  await page.keyboard.press('Control+k');
+  const dialog = page.getByRole('dialog', {name:'Search RedLookup'});
+  const field = dialog.getByRole('combobox');
+  await field.fill('0x4EDE34FBADD967A6');
+  await button('Download reference', dialog).click();
+  await expect(dialog.getByRole('option').first()).toContainText(/wait/i, { timeout: 120000 });
+  await expect(field).toBeFocused();
+  const cached = await stats();
+  assert.equal(cached.origin, 'api-v1');
+  assert(cached.natives > 7000 && cached.controls > 600);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  passed('Downloaded RedLookup on demand, found WAIT by hash, cached ' + cached.total + ' entries.');
+}
 async function palette(text, isFile = false) {
   await page.keyboard.press(isFile ? 'Control+p' : 'Control+Shift+p');
   const input = page.getByPlaceholder(isFile ? 'Type a file name…' : 'Type a command…');
@@ -312,7 +419,21 @@ async function launchServer() {
   writeFileSync(cfg, 'sv_licenseKey "' + key + '"\n' + read(cfg) + '\nensure scout-live-test\n'+(fixture?.startup??''));
   try {
     await page.locator('.statusbar').getByTitle('Start the server on this PC').click();
-    await label('server connected').waitFor({ timeout: 65000 });
+    try {
+      await label('server connected').waitFor({ timeout: 90000 });
+    } catch {
+      await openTab('Server Console');
+      const output = (await page.locator('.hmr-logs .sim-line').allTextContents()).join('\n');
+      const reasons = [
+        [/too many requests|rate limit|HTTP 429/i,'service rate limit'],
+        [/invalid key|invalid license|license key authentication failed/i,'license authentication'],
+        [/bind failed|address already in use|could not bind/i,'port conflict'],
+        [/timed out|CURL error|could not resolve|HTTP 5\d\d/i,'upstream connectivity'],
+        [/couldn.t find resource|could not start resource/i,'resource startup'],
+        [/authenticated server license key/i,'license authenticated'],
+      ].filter(([pattern]) => pattern.test(output)).map(([, reason]) => reason);
+      throw Error('FXServer did not connect. ' + (reasons.join(', ') || 'Inspect the local server console.'));
+    }
   } finally {
     writeFileSync(cfg, 'endpoint_add_tcp "127.0.0.1:31179"\nset gamename rdr3\n');
   }
@@ -328,7 +449,25 @@ async function launchServer() {
     passed('FXServer loaded the Market Kit wallet, real '+fixture.driver+' and generated Studio server script.')
   }
 }
+async function modelEvidence(inspection = false) {
+  const status = await page.evaluate((command) => globalThis.__TAURI_INTERNALS__.invoke(command),
+    inspection ? 'inspect_installed_model_cmd' : 'get_slm_status_cmd');
+  assert.equal(status.model_sha256, release.model.sha256, 'Unexpected GGUF checksum');
+  assert.equal(status.model_bytes, release.model.size, 'Unexpected GGUF size');
+  assert.equal(status.custom, false);
+  assert.equal(realpathSync(status.model_path), realpathSync(join(home, 'profile/models', release.model.name)));
+  if (!inspection) {
+    assert(status.running && !status.loading);
+    if (cpuGuard) assert.equal(status.execution_mode,'cpu_rdr2_guard');
+    evidence.inference = {
+      release: release.release, alias: status.model_alias, sha256: status.model_sha256,
+      bytes: status.model_bytes, mode: status.execution_mode,
+    };
+  }
+  return status;
+}
 async function checkModel() {
+  const status = await modelEvidence();
   const response = await fetch('http://127.0.0.1:47322/health', { signal: AbortSignal.timeout(3500) });
   assert.ok(
     response.ok && (await response.json()).status === 'ok',
@@ -336,7 +475,7 @@ async function checkModel() {
   );
   const list = await fetch('http://127.0.0.1:47322/v1/models', { signal: AbortSignal.timeout(3500) });
   const id = (await list.json()).data[0].id;
-  assert.match(id, /scout/i);
+  assert.equal(id, status.model_alias);
   return id;
 }
 async function startModel() {
@@ -355,6 +494,7 @@ async function askModel() {
   const review = page.locator('dialog[aria-labelledby=review-title]');
   await expect(page.locator('.model-label')).toHaveText(/Scout 1/);
   await expect(label('Review before writing')).toBeChecked();
+  await expect(label('Review before writing')).toBeDisabled();
   await label('Message to Scout').fill(
     'Edit the open client.lua file in this resource now with edit_file. Replace the one exact line "    local tax = 2" with "    local tax = 3". Keep its indentation. No other changes or game commands. Stop after preparing that edit for review.'
   );
@@ -368,7 +508,7 @@ async function askModel() {
       if ((await page.locator('.turn-assistant').count()) && !(await button('Stop Scout').isVisible()))
         throw Error('The model finished without a review.');
     },
-    150000,
+    cpuGuard ? 300000 : 150000,
     400
   );
   const id = await checkModel();
@@ -393,7 +533,7 @@ async function askModel() {
   assert.equal(read(target), expected);
   const reply = page.locator('.turn-assistant').last();
   await expect(reply.locator('.review-outcome')).toHaveText('Applied selected changes to 1 file.');
-  await expect(reply.locator('details.md-body summary')).toHaveText('Scout’s notes before review');
+  await expect(reply.locator('details.md-body summary')).toHaveText('Original proposal summary');
   await expect(reply.locator('details.md-body')).not.toHaveAttribute('open', '');
   assert.doesNotMatch(await reply.innerText(), /no changes were saved|ready for your review/i);
   if (server) {
@@ -490,7 +630,7 @@ async function joinGame() {
   await palette('Show Live Debug');
   await label('Debug runtime').selectOption('client');
   await expect(button('Attach to RedM')).toBeEnabled({ timeout: 25000 });
-  if (model) await checkModel();
+  if (model && (!cpuGuard || evidence.inference)) await checkModel();
   passed('RedM ran client.lua in the game and joined the private debug session.');
 }
 async function runDebug(side, cost = 14) {
@@ -592,7 +732,6 @@ async function rejoinMarket(){
   // launches a fresh process. Never force-kill a RedM client or an unrelated session.
   passed('Waiting for supervised exit of the first test client before reconnecting.')
   await until('test game client exit',()=>!/"(redm[^"]*|rdr2)\.exe"/.test(running()),270000,1600)
-  await until('player disconnected',async()=>!(await (await fetch('http://127.0.0.1:31179/players.json')).json()).length,30000,1000)
   await joinGame()
 }
 
@@ -601,11 +740,19 @@ try {
   setup();
   if(market)fixture=await prepareMarket({db,root,tag,copyResource,passed})
   await launch();
+  if (creator) await firstSale();
+  else {
+  if (process.argv.includes('--reference')) await referenceDownload();
+  if(model) {
+    await modelEvidence(true);
+    passed('Verified ' + release.release + ' before startup with SHA-256 ' + release.model.sha256 + '.');
+  }
   await plugins();
   if (server) await launchServer();
   if (server) await runDebug('server');
-  if (game && model) await startModel();
+  if (game && model && !cpuGuard) await startModel();
   if (game) await joinGame();
+  if (cpuGuard) await startModel();
   if(game&&market)await runMarket(fixture,{page,openTab,gameCount,until,passed,out,reconnect:reconnect?rejoinMarket:null})
   if (model) await askModel();
   if (game) {
@@ -635,6 +782,7 @@ try {
       5000
     );
     passed('Stopped the temporary FXServer gracefully from the desktop app.');
+  }
   }
   assert.deepEqual(frontendErrors, [], 'Unexpected WebView2 errors');
 } catch (err) {

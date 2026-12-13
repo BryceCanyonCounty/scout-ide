@@ -46,7 +46,8 @@ describe('friendlyWorkspaceName', () => {
 describe('parentPathHint', () => {
   it('shows the folder a workspace is in, with the home folder shortened', async () => {
     const ws = await load();
-    expect(ws.parentPathHint('C:\\Users\\Sam\\Dev\\bcc-shop')).toBe('~/Dev');
+    const home = 'C:\\Users\\Sam';
+    expect(ws.parentPathHint(home + '\\Dev\\bcc-shop')).toBe('~/Dev');
     expect(ws.parentPathHint('D:/Servers/Frontier/resources/')).toBe('D:/Servers/Frontier');
     expect(ws.parentPathHint('bcc-shop')).toBe('bcc-shop');
   });
