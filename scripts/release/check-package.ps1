@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$ReleaseDir = 'src-tauri/target/release')
+param([string]$ReleaseDir = 'src-tauri/target/release', [long]$SignedAppSize = 0)
 # Read-only. Never start an installer on the build machine.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -43,7 +43,8 @@ while ($null -ne ($row = $view.Fetch())) {
 }
 $view.Close()
 $notices = Get-Item -LiteralPath "$PSScriptRoot/../../src-tauri/resources/THIRD-PARTY-NOTICES.txt"
-if ($files.Count -ne 2 -or $files[$app.Name] -ne $app.Length -or $files[$notices.Name] -ne $notices.Length) {
+if (!$SignedAppSize) { $SignedAppSize = $app.Length }
+if ($files.Count -ne 2 -or $files[$app.Name] -ne $SignedAppSize -or $files[$notices.Name] -ne $notices.Length) {
     throw "Unexpected MSI files or sizes. Found $($files.Keys -join ', ')."
 }
 $nsi = Get-Content -LiteralPath "$root/nsis/x64/installer.nsi"
