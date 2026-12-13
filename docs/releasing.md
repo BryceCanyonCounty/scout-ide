@@ -18,6 +18,8 @@ Use a dedicated managed identity with the [Artifact Signing](https://learn.micro
 
 ## From a main build to an update
 
+The compiler wraps each executable's random AES key with RSA-OAEP (SHA-256) before setting the job output. Only the unwrap step receives the matching private key. Keep this pair separate from publisher, updater and symbol recovery keys. To provision or rotate it, wait for active builds to finish, generate a fresh 3072-bit RSA pair and set the repository variable `TRANSFER_PUBLIC_KEY` (SPKI PEM) and Actions secret `TRANSFER_PRIVATE_KEY` (PKCS#8 PEM) together. Use standard input for the secret. Rebuild any pending transfers after rotation. Never pass plaintext decryption keys through job outputs.
+
 Checks and release compilation start together on main. Rust dependencies for the optimized build use a separate cache. The compiler has read-only access and no signing permissions. For a signing run it transfers a sealed executable and separately encrypted crash symbols in a one-day artifact. The signing job requires both jobs to succeed and downloads the specific artifact by ID. If the transfer expires, rerun the whole workflow. A private push alone warms the release cache without requesting a signature.
 
 1. Run `npm run version:check` after `npm run version:set 0.2.0`. Review [notes](releases/0.2.0.md), licenses, reference permissions, branding, history and existing artifacts before public access. Expire or remove private candidates before making the repository public.
