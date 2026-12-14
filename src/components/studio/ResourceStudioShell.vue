@@ -177,17 +177,20 @@ function shortPath(p: string): string {
 }
 
 const fileNotice = ref<InstanceType<typeof GeneratedFilesNotice> | null>(null)
+// The timestamp belongs to this session. A clean Studio design loaded from disk
+// is already saved, even before the user makes the first edit in this session.
+const importedWithoutSave = computed(() => resourceIsExisting.value && !lastSavedAt.value);
 const statusLabel = computed(() => {
   if (props.saving) return 'Saving…'
   if (!resourcePath.value) return 'Draft';
   if (fileNotice.value?.needsReview) return hasUnsavedChanges.value ? 'Unsaved · Check files' : 'Check files'
   if (hasUnsavedChanges.value) return 'Unsaved changes';
-  if (!lastSavedAt.value) return resourceIsExisting.value ? 'Existing resource' : 'Not saved';
+  if (importedWithoutSave.value) return 'Existing resource';
   return 'Saved';
 });
 const statusTone = computed(() => {
   if (!resourcePath.value) return 'tone-draft';
-  if (props.saving || fileNotice.value?.needsReview || !lastSavedAt.value || hasUnsavedChanges.value) return 'tone-pending';
+  if (props.saving || fileNotice.value?.needsReview || importedWithoutSave.value || hasUnsavedChanges.value) return 'tone-pending';
   return 'tone-ok';
 });
 const statusTitle = computed(() => {
