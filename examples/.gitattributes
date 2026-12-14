@@ -1,0 +1,4 @@
+# Studio records fingerprints of the saved runtime files.
+river-bakery/** text eol=lf
+# Preserve the final blank line written by Studio.
+river-bakery/server/main.lua whitespace=-blank-at-eof

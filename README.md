@@ -51,6 +51,8 @@ npm.cmd ci
 
 ## Try it with a resource
 
+To open a finished shop, copy the [editable River Bakery example](examples/README.md). To build one from scratch, follow these steps.
+
 1. Choose **Create something**, name your draft `river-bakery` and select **Shop**. Keep **Standalone** and choose **Design in Studio**. You can start without a server folder.
 2. Change a product price and look at the player menu. Choose **Try a purchase** to run a simulated order in Scout Desktop. Try **Full bag** and check the result.
 3. Follow [Build your first resource](docs/first-resource.md) to save a copy, inspect the Lua and package the script. For an existing resource use **Change a script** and make a practice copy first.

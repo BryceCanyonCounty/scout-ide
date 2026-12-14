@@ -74,11 +74,14 @@ test('tag promotion accepts only the checked signed archive and matching release
     add(name, files[format].data)
     put(name + '.sig', files[format].signature)
   }
-  add('river-bakery-' + version + '.zip', 'example')
   put('latest.json', JSON.stringify(feed))
   put('SHA256SUMS.txt', sums.join(''))
   const check = () => checkAssets(dir, 'Test release', key)
   check()
+  const sample = 'river-bakery-' + version + '.zip'
+  put(sample, 'example')
+  assert.throws(check, /inventory/)
+  rmSync(join(dir, sample))
   assert.throws(() => checkAssets(dir, 'Different notes', key))
   put('SHA256SUMS.txt', '')
   assert.throws(check)

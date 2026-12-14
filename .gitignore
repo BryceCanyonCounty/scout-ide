@@ -50,3 +50,6 @@ scout-study*.json
 server.cfg
 secrets.cfg
 .scout/
+!/examples/river-bakery/.scout/
+/examples/river-bakery/.scout/*
+!/examples/river-bakery/.scout/studio.json

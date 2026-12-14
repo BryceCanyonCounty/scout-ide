@@ -1,7 +1,5 @@
 // Accept only the freshly built installer pair and their updater signatures.
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import { bakery, sampleName } from './bakery.mjs'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { assets, manifest, validateFeed, version } from './channel.mjs'
@@ -39,9 +37,6 @@ for (const [format, name] of Object.entries(files)) {
   writeFileSync(join(output, name + '.sig'), signature, { flag: 'wx' })
   sums.push(feed.platforms['windows-x86_64-' + format].sha256 + '  ' + name)
 }
-const sample = await bakery()
-writeFileSync(join(output, sampleName), sample, { flag: 'wx' })
-sums.push(createHash('sha256').update(sample).digest('hex') + '  ' + sampleName)
 writeFileSync(join(output, 'SHA256SUMS.txt'), sums.join('\n') + '\n', { flag: 'wx' })
 if (!candidate) writeFileSync(join(output, 'latest.json'), JSON.stringify(feed, null, 2) + '\n', { flag: 'wx' })
 console.log('Verified both updater signatures.')

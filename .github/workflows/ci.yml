@@ -94,7 +94,7 @@ jobs:
       - name: Exercise generated actions, rollback and receipt recovery
         run: npm run test:interactions
 
-      - name: Generate and reopen the editable bakery
+      - name: Open and verify the River Bakery example
         run: npm run sample:bakery
 
       - name: Verify independent practice workspaces

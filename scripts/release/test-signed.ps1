@@ -15,7 +15,7 @@ $root = Join-Path $env:RUNNER_TEMP 'candidate'
 $folder = Join-Path $env:RUNNER_TEMP 'Scout café test'
 $profileDir = "$env:LOCALAPPDATA\scout-ide"
 $version = (Get-Content -Raw "$PSScriptRoot/../../package.json" | ConvertFrom-Json).version
-$sample = "$root/river-bakery-$version.zip"
+$sample = "$PSScriptRoot/../../examples/river-bakery"
 $project = Join-Path $env:RUNNER_TEMP 'My bakery'
 $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Scout IDE'
 foreach ($item in $folder,$project,$profileDir,$entry,"$env:ProgramFiles\Scout IDE") {
@@ -33,7 +33,8 @@ function Invoke-Setup($file,$options) {
     $p = Start-Process -FilePath $file -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
 }
-Expand-Archive -LiteralPath $sample -DestinationPath $project
+Copy-Item -LiteralPath $sample -Destination $project -Recurse -Force
+if (!(Test-Path -LiteralPath "$project/.scout/studio.json" -PathType Leaf)) { throw 'Missing bakery design.' }
 $manifest = Get-ChildItem $project -Recurse -Filter fxmanifest.lua -File
 if (@($manifest).Count -ne 1) { throw 'Missing bakery sample.' }
 function Get-ProjectDigest {
