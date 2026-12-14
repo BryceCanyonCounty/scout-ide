@@ -24,7 +24,7 @@ The signed installers include Scout. You don't need Node, Rust or Visual Studio 
 
 ## Your first ten minutes
 
-1. Choose **Create something**, enter `river-bakery`, choose **Shop**, keep **Standalone** and select **Design in Studio**. You can also extract `river-bakery-0.2.0.zip` from the release and open the folder containing `fxmanifest.lua`. Keep its hidden `.scout` folder for editing.
+1. Choose **Create something**, enter `river-bakery`, choose **Shop**, keep **Standalone** and select **Design in Studio**. To start from the finished shop, follow the [River Bakery example instructions](../examples/README.md).
 2. Choose **Try a purchase** for Bread. A simulated buyer should go from $5 to $0 with one loaf in their bag. **Try $1 short** should leave them with $4 and no loaf. Change the price, then rerun both tests.
 3. **Review and save**, inspect the proposed files and save to a new folder. Reopen it with **Change a script**. To share the runtime files, use **Check for Problems** and **Create Zip** in the release pane. See the [bakery walkthrough](first-resource.md).
 

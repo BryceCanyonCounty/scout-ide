@@ -29,7 +29,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:ui": "playwright test",
-    "sample:bakery": "node scripts/release/bakery.mjs",
+    "sample:bakery": "node scripts/check-bakery.mjs",
     "study:prepare": "node scripts/prepare-study.mjs",
     "study:verify": "node scripts/prepare-study.mjs --verify",
     "test:desktop": "node scripts/test-desktop.mjs",

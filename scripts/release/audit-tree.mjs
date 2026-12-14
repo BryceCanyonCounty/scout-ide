@@ -29,7 +29,11 @@ const signatures = [
 ]
 const inventory = (hash, name) => {
   if (/^(?:packages\/slm-training\/|train-slm\.ps1$)/.test(name)) training.add(name)
-  if (/(?:^|\/)(?:\.env(?:\.[^/]+)?|server\.cfg|secrets\.cfg|scout-study[^/]*\.json|\.scout|\.venv|\.work|__pycache__|output|tmp|node_modules|target|[^/]*\.(?:sqlite3|p12|p8|p7b|jks|keystore|dpapi|db|gguf|safetensors|exe|msi|dll|pem|pfx|key|sqlite|log|pdb|dmp|zip|bin))(?=\/|$)/i.test(name)) {
+  // Only the public Studio design and its directory may appear in the inventory.
+  // The design still goes through every content check.
+  const example = name === 'examples/river-bakery/.scout/studio.json' ||
+    (history && name === 'examples/river-bakery/.scout')
+  if (!example && /(?:^|\/)(?:\.env(?:\.[^/]+)?|server\.cfg|secrets\.cfg|scout-study[^/]*\.json|\.scout|\.venv|\.work|__pycache__|output|tmp|node_modules|target|[^/]*\.(?:sqlite3|p12|p8|p7b|jks|keystore|dpapi|db|gguf|safetensors|exe|msi|dll|pem|pfx|key|sqlite|log|pdb|dmp|zip|bin))(?=\/|$)/i.test(name)) {
     flags.push({ name, kind: 'private or build path', hash })
   }
   objects.set(hash, name)

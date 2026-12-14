@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "layout": "full",
+  "activity": {
+    "version": 1,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "recipe": "shop",
+    "title": "River Bakery",
+    "locationId": "00000000-0000-4000-8000-000000000002",
+    "promptId": "00000000-0000-4000-8000-000000000003",
+    "callback": "selectItem",
+    "products": [
+      {
+        "id": "00000000-0000-4000-8000-000000000004",
+        "label": "Bread",
+        "item": "bread",
+        "price": 5,
+        "quantity": 1,
+        "stock": null
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000005",
+        "label": "Coffee",
+        "item": "coffee",
+        "price": 2,
+        "quantity": 1,
+        "stock": null
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000006",
+        "label": "Apple pie",
+        "item": "apple_pie",
+        "price": 8,
+        "quantity": 1,
+        "stock": null
+      }
+    ],
+    "hours": {
+      "open": 0,
+      "close": 0
+    },
+    "role": "",
+    "receipt": "local",
+    "startingCash": 50,
+    "shopId": "",
+    "minutes": 10,
+    "message": "Welcome to Valentine. Enjoy your stay!",
+    "ingredient": "flour",
+    "units": 2,
+    "appearance": {
+      "anchor": "center",
+      "accent": "#ed9c7c",
+      "lang": "en",
+      "width": 440,
+      "safe": 5,
+      "button": ""
+    },
+    "tests": [
+      "exact",
+      "low",
+      "full",
+      "duplicate",
+      "receipt",
+      "queue",
+      "offer",
+      "changed"
+    ]
+  },
+  "identity": {
+    "author": "Scout Creator",
+    "description": "Built with Scout IDE",
+    "framework": "standalone",
+    "dbDriver": "oxmysql",
+    "includeMap": true,
+    "includeFlowSql": true,
+    "includeNui": true,
+    "includePrompts": true
+  },
+  "prompts": {
+    "title": "River Bakery",
+    "style": "native",
+    "items": [
+      {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "label": "Browse goods",
+        "keyHint": "G",
+        "controlName": "INPUT_INTERACT_OPTION1",
+        "controlHash": "0x760A9C6F",
+        "holdMs": 850,
+        "mode": "hold",
+        "locationId": "00000000-0000-4000-8000-000000000002",
+        "action": "menu"
+      }
+    ]
+  },
+  "logic": {
+    "nodes": [],
+    "edges": []
+  },
+  "database": {
+    "tables": []
+  },
+  "interface": {
+    "widgets": []
+  },
+  "map": {
+    "features": [
+      {
+        "id": "00000000-0000-4000-8000-000000000002",
+        "kind": "blip",
+        "role": "location",
+        "label": "River Bakery",
+        "sprite": "blip_shop_store",
+        "color": "#e8a277",
+        "x": -324.72,
+        "y": 803.2,
+        "z": 117.88,
+        "heading": 0,
+        "radius": 2.5
+      }
+    ]
+  },
+  "written": {
+    "fxmanifest.lua": "447:1d078410:34a23f5e",
+    "config.lua": "2362:da777623:61bcf3e3",
+    "client/main.lua": "10416:3ec87211:410eabb5",
+    "server/main.lua": "25114:be75a75c:3ecaea22",
+    "html/index.html": "15299:3f18ea66:b8d1716a"
+  }
+}
