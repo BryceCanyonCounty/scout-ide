@@ -421,7 +421,7 @@ export interface AgentTurnRequest {
   selected_text?: string | null;
   redlookup_mcp_url?: string | null;
   session_id?: string | null;
-  execution_mode?: 'build' | 'plan';
+  execution_mode?: 'build' | 'plan' | 'auto';
   thinking_mode?: 'fast' | 'deep';
   enabled_skills?: string[] | null;
   attached_context?: AttachedContext[] | null;

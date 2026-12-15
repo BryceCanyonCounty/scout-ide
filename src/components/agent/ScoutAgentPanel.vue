@@ -18,13 +18,19 @@ import ActionEvidence from './ActionEvidence.vue'
 import ActivityEvidence from './ActivityEvidence.vue'
 import { activityRevision, type ActivityProof } from '@/core/agent/activityProof'
 import ActionObservations from './ActionObservations.vue'
+import { useCheckpointHistory } from '@/composables/useCheckpointHistory';
+import { checkpointRows, historyTime } from '@/core/workspace/history';
+import ChatHistory from './ChatHistory.vue';
+import ScoutModePicker from './ScoutModePicker.vue';
+import { useWorkspaceMode, type ScoutMode } from '@/composables/useWorkspaceMode';
+import { chats, type SavedTurn } from '@/core/agent/chats';
 import { reviewKey } from '@/core/workspace/review';
 import { inject, computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   ArrowUp,
   Settings,
-  Plus,
+  SquarePen,
   ChevronDown,
   ChevronRight,
   CheckCircle2,
@@ -36,7 +42,7 @@ import {
   RefreshCw,
   FileCode2,
   Sparkles,
-  Hammer,
+  History,
   Compass,
   Cpu,
   KeyRound,
@@ -138,6 +144,7 @@ const emit = defineEmits<{
 }>();
 
 interface ChatItem {
+  mode?: 'plan' | 'build' | 'auto';
   metrics?:RunRecord
   proof?:Proof;
   explanation?: ActivityExplanation
@@ -224,7 +231,10 @@ const answeringApproval = ref<string | null>(null);
 /** Changes from a turn that finished after New Chat was pressed, so they can still be undone. */
 const orphanChanges = ref<CheckpointSummary[]>([]);
 /** Recent changes Scout made in this app session (newest first), for the list on the welcome screen. */
-const recentChanges = ref<CheckpointSummary[]>([]);
+const { items: checkpointList, refresh: refreshRecentChanges } = useCheckpointHistory();
+const recentChanges = computed(() => props.workspaceRoot
+  ? checkpointRows(checkpointList.value, props.workspaceRoot).filter(({ cp }) => SCOUT_CHANGE_TOOLS.has(cp.tool)).slice(0, 20)
+  : []);
 const recentOpen = ref(false);
 const orphanLabel = computed(() => {
   const files = [...new Set(orphanChanges.value.map((c) => c.path))];
@@ -304,6 +314,14 @@ const {project,loading:loadingProject,warning:projectWarning,parts,sentParts,inc
 }))
 const allTools=ref(false)
 const scopeId = computed(() => JSON.stringify([targetId.value, contextEnabled.value]))
+const historyOpen = ref(false);
+const chatScope = computed(() => ({
+  scope: scopeId.value,
+  workspaceRoot: props.workspaceRoot,
+  local: agentConfig.mode === 'slm',
+}));
+// reviewRoot is the open workspace. workspaceRoot may point at a single resource.
+const { mode, selectMode, storageError } = useWorkspaceMode(() => props.reviewRoot);
 const archives=new Map<string,{chat:ChatItem[];id:string;draft:string;attachments:Attachment[];budget:ContextBudgetInfo;file:string|null}>()
 const pinnedFile=ref<string|null>(null)
 const fileChanged=computed(()=>contextEnabled.value&&promptText.value.length>0&&pinnedFile.value!==props.activeFilePath&&includeFile.value)
@@ -314,6 +332,7 @@ function undoDraftEdit(){
   finally{draftUndo.value=null}
 }
 watch(scopeId,(key,old)=>{
+  historyOpen.value = false;
   if(sending.value)void stopRun()
   archives.set(old,{chat:chat.value,id:sessionId.value,draft:promptText.value,attachments:attachedItems.value,budget:budget.value,file:pinnedFile.value})
   const previous=archives.get(key)
@@ -353,7 +372,8 @@ function runsMatch(item:ChatItem){
   if(item.checkpoints?.length)return item.proof.revision===revision(JSON.stringify([current.scripts.client,current.scripts.server]))
   return item.proof.source===current.revision
 }
-async function structuredTurn(text:string,session:string,build:boolean):Promise<ChatItem|undefined>{
+async function structuredTurn(text:string,session:string,mode: ScoutMode):Promise<ChatItem|undefined>{
+  const build = mode !== 'plan'
   const make=(content:string):ChatItem=>({role:'assistant',id:'check-'+Date.now(),content,provider:'Studio'})
   const active=()=>session===sessionId.value&&!stopping.value
   if(props.visual&&!props.fullScope){
@@ -441,7 +461,7 @@ async function structuredTurn(text:string,session:string,build:boolean):Promise<
   if(index.plan.dirty.length){answer.content='The checks include unsaved changes. Save or discard those edits before applying this proposal.';return answer}
   const verify=async()=>active()&&(await readProject())?.revision===index.revision&&active()
   if(!await verify())throw new Error('The script changed during verification. Please retry.')
-  const approved=await review(proof.edits,props.reviewRoot,'Scout',{proof,verify})
+  const approved=await review(proof.edits,props.reviewRoot,'Scout',{proof,verify,automatic:mode==='auto'})
   answer.checkpoints=approved
   answer.reviewOutcome=approved.length?'Applied the checked changes together.':'Discarded. No files changed.'
   return answer
@@ -975,7 +995,7 @@ function executePlanFromReply(item:ChatItem) {
     emit('toast','This plan belongs to an earlier revision. Ask for a fresh check first.')
     return
   }
-  agentConfig.executionMode = 'build';
+  if (mode.value === 'plan') selectMode('build');
   if (item.replayRequest) {
     void sendPrompt(item.replayRequest, true)
     return
@@ -1088,6 +1108,8 @@ watch(
   () => props.workspaceRoot,
   (ws) => {
     refreshMemoryAndSkills(ws);
+    recentOpen.value = false;
+    void refreshRecentChanges();
   }
 );
 
@@ -1105,7 +1127,7 @@ watch(
 function scrollToBottom() {
   nextTick(() => {
     if (chatScrollEl.value) {
-      chatScrollEl.value.scrollTop = chatScrollEl.value.scrollHeight;
+      chatScrollEl.value.scrollTop = chat.value.length ? chatScrollEl.value.scrollHeight : 0;
     }
   });
 }
@@ -1233,18 +1255,12 @@ function openModelSetup() {
 const SCOUT_CHANGE_TOOLS = new Set(['edit_file', 'write_file', 'review']);
 
 /** Keep the cards and the recent-changes list in step with the undo copies the app holds. */
-async function refreshRecentChanges() {
-  try {
-    const all = await backend.listCheckpoints();
-    recentChanges.value = all.filter((c) => SCOUT_CHANGE_TOOLS.has(c.tool)).slice(0, 20);
-    const undone = all.filter((c) => c.undone).map((c) => c.id);
-    if (undone.some((id) => !revertedIds.value.has(id))) {
-      revertedIds.value = new Set([...revertedIds.value, ...undone]);
-    }
-  } catch {
-    // The list is a convenience; the cards in the chat still work.
+watch(checkpointList, all => {
+  const undone = all.filter(c => c.undone).map(c => c.id);
+  if (undone.some(id => !revertedIds.value.has(id))) {
+    revertedIds.value = new Set([...revertedIds.value, ...undone]);
   }
-}
+}, { immediate: true });
 
 /** Files this reply changed that are still changed and would reload a script, unless Scout already reloaded one in this reply. */
 function reloadablePaths(item: ChatItem): string[] {
@@ -1275,7 +1291,12 @@ function claimsReload(item: ChatItem): boolean {
 }
 
 function isUndone(cp: CheckpointSummary): boolean {
-  return revertedIds.value.has(cp.id);
+  return !!cp.undone || revertedIds.value.has(cp.id);
+}
+
+// Session-only checkpoint stores can reuse numeric IDs after a restart.
+function checkpointKey(cp: CheckpointSummary) {
+  return JSON.stringify([cp.id, cp.timestamp, cp.path]);
 }
 
 /**
@@ -1326,11 +1347,6 @@ async function answerApproval(id: string, allow: boolean) {
   }
 }
 
-function formatChangeTime(ts: string): string {
-  const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-
 async function compactNow() {
   if (chat.value.length < 2 || sending.value) return;
   const session = sessionId.value;
@@ -1371,29 +1387,40 @@ async function stopRun() {
   }
 }
 
-async function startNewSession() {
-  if (chat.value.length || sending.value) {
-    const answer = await askUser({
-      title: 'Start a new chat?',
-      message: sending.value
-        ? 'Scout will stop what it is doing and this chat will be cleared. Files it has already changed stay changed, and you can still undo them from the new chat.'
-        : 'This chat will be cleared. Files Scout changed stay changed, and you can still undo them from Recent Changes.',
-      buttons: [
-        { id: 'cancel', label: 'Cancel' },
-        { id: 'new', label: 'New Chat', kind: 'primary' },
-      ],
-    });
-    if (answer !== 'new') return;
-  }
-  if (sending.value) void stopRun();
+function startNewSession() {
+  if (sending.value) return;
+  historyOpen.value = false;
   chat.value = [];
+  promptText.value = '';
+  attachedItems.value = [];
+  pinnedFile.value = props.activeFilePath;
+  draftUndo.value = null;
   liveSteps.value = [];
   pendingApprovals.value = [];
   void refreshRecentChanges();
-  sessionId.value = `session-${Date.now()}`;
-  budget.value = { estimated_tokens: 0, max_tokens: budget.value.max_tokens, usage_pct: 0, compacted: false };
+  sessionId.value = 'session-' + crypto.randomUUID();
+  updateBudget();
+  void nextTick(() => composerEl.value?.focus());
 }
 
+async function resumeSession(id: string, turns: SavedTurn[]) {
+  const scope = scopeId.value;
+  const session = sessionId.value;
+  const checkpoints = await backend.listCheckpoints().catch(() => []) ?? [];
+  if (!historyOpen.value || scopeId.value !== scope || sending.value || session !== sessionId.value) return;
+  const byId = new Map(checkpoints.map(cp => [checkpointKey(cp), cp]));
+  startNewSession();
+  sessionId.value = id;
+  chat.value = turns.flatMap<ChatItem>((turn, i) => [
+    { id: id + '-u-' + i, role: 'user', content: turn.prompt },
+    {
+      id: id + '-a-' + i, role: 'assistant', content: turn.reply,
+      provider: turn.provider, reviewOutcome: turn.outcome, mode: turn.mode,
+      checkpoints: (turn.checkpoints ?? []).flatMap(key => byId.get(key) ?? []),
+    },
+  ]);
+  scrollToBottom();
+}
 let startedAt=0
 let firstUsefulMs:number|undefined
 
@@ -1442,8 +1469,20 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
   const manual=chatOnly ? [] : [...attachedItems.value]
   const sentAttachments = [...manual,...sentParts.value];
   attachedItems.value = [];
-  const sentMode = chatOnly ? 'plan' : agentConfig.executionMode;
-  const reviewRoot = sentMode === 'build' && review ? props.reviewRoot : null;
+  const sentMode = chatOnly ? 'plan' : mode.value;
+  const reviewRoot = sentMode !== 'plan' && review ? props.reviewRoot : null;
+  const scope = chatScope.value;
+  async function saveReply(item: ChatItem) {
+    if (stopping.value || session !== sessionId.value) return;
+    try {
+      await chats.save(scope, session, {
+        prompt: text, reply: item.content, provider: item.provider ?? provider, mode: sentMode,
+        checkpoints: item.checkpoints?.map(checkpointKey) ?? [], outcome: item.reviewOutcome,
+      });
+    } catch (error) {
+      emit('toast', 'Chat history could not be saved. ' + friendlyError(error));
+    }
+  }
 
   chat.value.push({
     id: `u-${Date.now()}`,
@@ -1467,11 +1506,13 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
   try {
     if(typed){
       liveStatus.value='Checking the selected resource…'
-      const result=await structuredTurn(text,session,sentMode==='build')
+      const result=await structuredTurn(text,session,sentMode)
       if(session!==sessionId.value||stopping.value)return
       if(result){
+        result.mode = sentMode
         result.metrics={...metrics,model:'Studio',scope:'structured',elapsedMs:Math.round(performance.now()-startedAt)}
         chat.value.push(result)
+        await saveReply(result)
         scrollToBottom()
         void refreshRecentChanges()
         return
@@ -1479,7 +1520,7 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
       if(!activeModelConfigured.value)throw new Error('This request needs a model. Choose one in Settings.')
     }
     if (structuredOnly) throw new Error('The checked plan no longer applies. Ask for a new preview.');
-    if (sentMode === 'build' && targetRoot && !reviewRoot)
+    if (sentMode !== 'plan' && targetRoot && !reviewRoot)
       throw new Error('Open a workspace with change review before requesting a file edit.');
     if (!sameDestination()) throw new Error('The selected model changed. Check the destination and send again.');
     if (provider === 'slm' && choosingLocalModel.value) throw new Error('Wait for the model file check to finish.');
@@ -1537,15 +1578,19 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
     metrics.firstUsefulMs=firstUsefulMs
     let reviewOutcome: string | undefined;
     if (res.proposed?.length && review && reviewRoot && session === sessionId.value && !stopping.value) {
-      const guard=sourceProject?{
-        verify:async()=>session===sessionId.value&&!stopping.value&&(await readProject())?.revision===sourceProject.revision&&session===sessionId.value,
-        recheck:activeTest ? (edits:typeof res.proposed)=>recheckAction(sourceProject,activeTest,edits??[]) : undefined,
-      }:undefined
+      const guard = {
+        automatic: sentMode === 'auto',
+        verify: async () => {
+          const active = () => session === sessionId.value && !stopping.value && sameDestination();
+          return active() && (!sourceProject || (await readProject())?.revision === sourceProject.revision) && active();
+        },
+        recheck:sourceProject && activeTest ? (edits:typeof res.proposed)=>recheckAction(sourceProject,activeTest,edits??[]) : undefined,
+      }
       const approved = await review(res.proposed, reviewRoot, 'Scout',guard);
       res.checkpoints = approved;
       res.edited_files = approved.map((cp) => cp.path);
       reviewOutcome = approved.length
-        ? `Applied selected changes to ${approved.length} ${approved.length === 1 ? 'file' : 'files'}.`
+        ? `${sentMode === 'auto' ? 'Auto saved' : 'Applied selected changes to'} ${approved.length} ${approved.length === 1 ? 'file' : 'files'}.`
         : 'Proposal discarded. No files changed.';
     }
 
@@ -1555,8 +1600,7 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
     }
     refreshMemoryAndSkills(props.workspaceRoot);
     void refreshRecentChanges();
-    // "New chat" was pressed while Scout worked: this answer belongs to a chat that is gone,
-    // but the changes it made can still be undone from the new chat.
+    // A workspace change may have switched chats while the commit was finishing.
     if (session !== sessionId.value) {
       if (res.checkpoints.length) orphanChanges.value = [...orphanChanges.value, ...res.checkpoints];
       return;
@@ -1571,6 +1615,7 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
       id: `a-${Date.now()}`,
       role: 'assistant',
       content: res.reply,
+      mode: sentMode,
       modelNotes: res.model_notes,
       metrics,
       reviewOutcome,
@@ -1580,6 +1625,7 @@ async function sendPrompt(overrideText?: string, structuredOnly=false) {
       tracesExpanded: false,
       wasPlanMode: !chatOnly && sentMode === 'plan' && !stopping.value,
     });
+    await saveReply(chat.value[chat.value.length - 1]);
     scrollToBottom();
   } catch (err) {
     if (session !== sessionId.value) return;
@@ -1665,7 +1711,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="agent-shell" @keydown.escape="onPanelEscape">
-    <!-- Minimal Modern Single-Row Header (Cursor / Claude Code / Zed style) -->
+
     <header class="agent-header">
       <div class="header-left">
         <span
@@ -1675,7 +1721,7 @@ onBeforeUnmount(() => {
           :aria-label="isReady ? 'Ready to answer' : 'Not ready yet'"
           :title="isReady ? 'Ready to answer' : 'Not ready yet'"
         ></span>
-        <span class="header-title">{{ modelStateLabel }}</span>
+        <span class="header-title" :title="modelStateLabel">{{ modelStateLabel }}</span>
       </div>
       <div class="header-actions">
         <button
@@ -1686,10 +1732,13 @@ onBeforeUnmount(() => {
           aria-label="Summarize this chat to free up room"
           @click="compactNow"
         >
-          <Minimize2 :size="13" />
+          <Minimize2 :size="15" />
         </button>
-        <button class="hdr-btn" title="New Chat" aria-label="New chat" @click="startNewSession">
-          <Plus :size="14" />
+        <button class="hdr-btn" title="Chat history" aria-label="Chat history" :disabled="sending" @click="historyOpen = true">
+          <History :size="15" /><span class="history-label">History</span>
+        </button>
+        <button class="hdr-btn" title="New Chat" aria-label="New chat" :disabled="sending" @click="startNewSession">
+          <SquarePen :size="16" />
         </button>
         <button
           class="hdr-btn"
@@ -1697,13 +1746,22 @@ onBeforeUnmount(() => {
           aria-label="Scout settings"
           @click="emit('open-settings', 'ai')"
         >
-          <Settings :size="13" />
+          <Settings :size="16" />
         </button>
       </div>
     </header>
 
+    <ChatHistory v-if="historyOpen" :scope="chatScope" :current="sessionId"
+      @close="historyOpen = false" @resume="resumeSession"
+      @deleted="id => { if (id === sessionId) { startNewSession(); historyOpen = true } }"
+      @inspect="cp => { historyOpen = false; emit('inspect-checkpoint-diff', cp) }" />
     <details class="agent-target" v-if="workspaceRoot || draft || visual">
-      <summary :title="workspaceRoot||'Visual draft'">{{ draft?'Draft · '+draft:resource?.name||'Whole folder' }} · {{ loadingProject?'Indexing…':sentParts.length+' context items' }}</summary>
+      <summary :title="workspaceRoot || 'Visual draft'">
+        <Folder :size="14" aria-hidden="true" />
+        <strong>{{ draft ? 'Draft · ' + draft : resource?.name || 'Whole folder' }}</strong>
+        <span>{{ loadingProject ? 'Indexing…' : sentParts.length + (sentParts.length === 1 ? ' context item' : ' context items') }}</span>
+        <ChevronDown :size="14" aria-hidden="true" />
+      </summary>
       <div class="agent-settings">
         <label v-if="targetName && !draft"><input type="checkbox" :checked="fullScope" :disabled="sending" @change="emit('scope',!fullScope)"> Use the whole server folder</label>
         <label v-if="contextEnabled"><input type="checkbox" v-model="allTools" :disabled="sending"> Offer all tools from the first step</label>
@@ -1736,26 +1794,19 @@ onBeforeUnmount(() => {
 
       <!-- Empty Welcome State -->
       <div v-if="chat.length === 0" class="empty-state">
-        <Scout :size="44" :mood="sending ? 'fetching' : 'idle'" />
-        <h3 class="empty-title">{{ visualChat ? 'Ask about '+activityInput?.design.title : !contextEnabled ? 'Chat only' : 'What are we building, partner?' }}</h3>
-        <p v-if="activeModelConfigured" class="empty-sub">
-          <strong>{{ activeModelDisplayName }}</strong> · {{ enabledSkillNames.length }} {{ enabledSkillNames.length === 1 ? 'skill' : 'skills' }} · {{ memories.length }} {{ memories.length === 1 ? 'note' : 'notes' }}
-        </p>
-        <p v-else-if="visualChat" class="empty-sub">Use Studio checks without a model. For other questions, choose a model in Settings.</p>
-        <div v-else class="setup-card">
-          <KeyRound :size="15" class="setup-ico" />
+        <Scout :size="38" :mood="sending ? 'fetching' : 'idle'" />
+        <h3 class="empty-title">{{ visualChat ? 'Ask about '+activityInput?.design.title : !contextEnabled ? 'Chat only' : activeModelConfigured ? 'How can I help?' : 'Get started with Scout' }}</h3>
+        <p v-if="!activeModelConfigured && visualChat" class="empty-sub">Use Studio checks without a model. For other questions, choose a model in Settings.</p>
+        <div v-else-if="!activeModelConfigured" class="setup-card">
           <div class="setup-text">
             <template v-if="slmInstall.running">
               <strong>Installing the built-in model…</strong>
               <span>{{ installProgressLine }}</span>
             </template>
-            <template v-else>
-              <strong>{{ anyModelConfigured ? 'Pick a model to start' : 'Scout needs a model first' }}</strong>
-              <span>{{ anyModelConfigured ? 'Use the model menu below the message box.' : 'Install the built-in Scout model or add your own API key.' }}</span>
-            </template>
+            <span v-else>{{ anyModelConfigured ? 'Choose a model below the message box.' : 'Choose a local model or connect a provider to start chatting.' }}</span>
           </div>
           <button v-if="slmInstall.running" class="setup-btn" @click="openModelSetup">View</button>
-          <button v-else-if="!anyModelConfigured" class="setup-btn" @click="openModelSetup">Set Up</button>
+          <button v-else-if="!anyModelConfigured" class="setup-btn" @click="openModelSetup">Set up a model</button>
         </div>
 
         <div v-if="visualChat" class="starter-list">
@@ -1772,7 +1823,7 @@ onBeforeUnmount(() => {
             <div><strong>Try a new price</strong><span>Enter a price and check the proposed sale</span></div>
           </button>
         </div>
-        <div v-else-if="contextEnabled" class="starter-list">
+        <div v-else-if="contextEnabled && activeModelConfigured" class="starter-list script-starters">
           <button
             class="starter-card"
             :disabled="!activeModelConfigured || !activeFilePath"
@@ -1781,7 +1832,7 @@ onBeforeUnmount(() => {
           >
             <ShieldCheck :size="14" class="starter-icon" />
             <div>
-              <strong>Check This File</strong>
+              <strong>Check this file</strong>
               <span>{{ activeFilePath ? 'Find bugs, slow loops and missing cleanup' : 'Open a file to use this' }}</span>
             </div>
           </button>
@@ -1792,8 +1843,8 @@ onBeforeUnmount(() => {
           >
             <Sparkles :size="14" class="starter-icon" />
             <div>
-              <strong>Add a Hold Prompt</strong>
-              <span>Scout writes it and tests it in the simulator</span>
+              <strong>Add a hold prompt</strong>
+              <span>Write and test it in the simulator</span>
             </div>
           </button>
           <button
@@ -1804,8 +1855,8 @@ onBeforeUnmount(() => {
           >
             <Compass :size="14" class="starter-icon" />
             <div>
-              <strong>Learn My Server</strong>
-              <span>{{ workspaceRoot ? 'Scout reads your resources and saves notes about them' : 'Open a folder to use this' }}</span>
+              <strong>Learn my server</strong>
+              <span>{{ workspaceRoot ? 'Save notes about your resources' : 'Open a folder to use this' }}</span>
             </div>
           </button>
         </div>
@@ -1815,31 +1866,31 @@ onBeforeUnmount(() => {
           <button class="recent-toggle" :aria-expanded="recentOpen" @click="recentOpen = !recentOpen">
             <ChevronDown v-if="recentOpen" :size="12" />
             <ChevronRight v-else :size="12" />
-            Recent Changes by Scout ({{ recentChanges.length }})
+            Recent changes by Scout ({{ recentChanges.length }})
           </button>
           <div v-if="recentOpen" class="recent-list">
-            <div v-for="cp in recentChanges" :key="cp.id" class="edit-card">
-              <FileCode2 :size="12" class="ok" />
+            <div v-for="{ cp, relative } in recentChanges" :key="cp.id" class="edit-card">
+              <FileCode2 :size="15" />
               <button class="edit-name" :title="cp.path" @click="emit('open-file', cp.path)">
-                {{ cp.path.split(/[\\/]/).pop() }}
+                {{ relative }}
               </button>
-              <span class="edit-tag">{{ isUndone(cp) || cp.undone ? 'Undone' : formatChangeTime(cp.timestamp) }}</span>
+              <span class="edit-tag">{{ historyTime(cp.timestamp) }}</span>
               <button
-                v-if="!(isUndone(cp) || cp.undone)"
+                v-if="!isUndone(cp)"
                 class="revert-btn"
                 title="Put this file back the way it was before this change. Later changes Scout made to it are undone too."
                 @click="revertCheckpoint(cp)"
               >
-                <Undo2 :size="11" /> Undo
+                <Undo2 :size="13" /> Undo
               </button>
             </div>
           </div>
         </div>
 
         <div class="empty-links">
-          <button @click="emit('open-settings', 'memory')">Notes</button>
+          <button @click="emit('open-settings', 'memory')">Notes{{ memories.length ? ' (' + memories.length + ')' : '' }}</button>
           <span>·</span>
-          <button @click="emit('open-settings', 'skills')">Skills ({{ enabledSkillNames.length }})</button>
+          <button @click="emit('open-settings', 'skills')">Skills{{ enabledSkillNames.length ? ' (' + enabledSkillNames.length + ')' : '' }}</button>
           <span>·</span>
           <button @click="emit('open-settings', 'ai')">Models</button>
         </div>
@@ -1864,23 +1915,23 @@ onBeforeUnmount(() => {
           <!-- Collapsible Tool-Call Activity Bar (Claude Code / Cursor style) -->
           <div v-if="item.traces?.length" class="tool-accordion">
             <button class="tool-summary" :aria-expanded="Boolean(item.tracesExpanded)" @click="item.tracesExpanded = !item.tracesExpanded">
-              <ChevronDown v-if="item.tracesExpanded" :size="13" />
-              <ChevronRight v-else :size="13" />
               <AlertCircle v-if="item.traces.some((t) => !t.ok)" :size="12" class="err" />
               <CheckCircle2 v-else :size="12" class="ok" />
               <span>{{ item.reviewOutcome && item.traces.length === 1 ? 'Prepared proposal' : summarizeTraces(item.traces) }}</span>
+              <ChevronDown v-if="item.tracesExpanded" :size="15" />
+              <ChevronRight v-else :size="15" />
             </button>
             <div v-if="item.tracesExpanded" class="tool-timeline">
               <div v-for="(tr, ti) in item.traces" :key="ti" class="tl-step">
-                <CheckCircle2 v-if="tr.ok" :size="11" class="ok" />
-                <AlertCircle v-else :size="11" class="err" />
+                <CheckCircle2 v-if="tr.ok" :size="14" class="ok" />
+                <AlertCircle v-else :size="14" class="err" />
                 <span class="tl-name">{{ !tr.ok && ['edit_file','write_file'].includes(tr.tool)?'Could not apply':toolLabel(tr.tool) }}</span>
-                <span class="tl-msg">{{ tr.summary }}
+                <div class="tl-msg">{{ tr.summary }}
                   <details v-if="tr.observation">
                     <summary>{{ tr.observation.source===project?.plan.revision?'Action output':'Earlier revision' }} · {{ tr.observation.side }}</summary>
                     <pre class="action-data">{{ JSON.stringify(tr.observation,null,2) }}</pre>
                   </details>
-                </span>
+                </div>
               </div>
             </div>
           </div>
@@ -1943,31 +1994,37 @@ onBeforeUnmount(() => {
 
           <!-- Inline Checkpoint File Cards (1-Click Open / Revert) -->
           <div v-if="item.checkpoints?.length" class="edit-cards">
-            <button class="revert-btn undo-turn" v-if="item.checkpoints.length > 1 && item.checkpoints.some(cp=>!isUndone(cp))" :disabled="sending" @click="undoAll(item.checkpoints)">Undo this turn</button>
+            <div class="edit-heading">
+              <strong>Changes ({{ item.checkpoints.length }})</strong>
+              <button v-if="item.checkpoints.length > 1 && item.checkpoints.some(cp=>!isUndone(cp))"
+                class="revert-btn" :disabled="sending" @click="undoAll(item.checkpoints)">
+                <Undo2 :size="13" /> Undo this turn
+              </button>
+            </div>
             <div v-for="cp in item.checkpoints" :key="cp.id" class="edit-card">
-              <FileCode2 :size="12" class="ok" />
-              <button class="edit-name" @click="emit('open-file', cp.path)">
+              <FileCode2 :size="15" />
+              <button class="edit-name" :title="cp.path" @click="emit('open-file', cp.path)">
                 {{ cp.path.split(/[\\/]/).pop() }}
               </button>
               <span class="edit-tag">{{ isUndone(cp) ? 'Undone' : cp.existed ? 'Edited' : 'Created' }}</span>
-              <button
-                v-if="!isUndone(cp)"
-                class="diff-cp-btn"
-                title="See what Scout changed in this file"
-                @click="emit('inspect-checkpoint-diff', cp)"
-              >
-                <Diff :size="11" /> See Changes
-              </button>
-              <button
-                v-if="!isUndone(cp)"
-                class="revert-btn"
-                :title="cp.existed
-                  ? 'Put this file back the way it was before this change. Later changes Scout made to it are undone too.'
-                  : 'Remove this file, which Scout created. Later changes Scout made to it are undone too.'"
-                @click="revertCheckpoint(cp)"
-              >
-                <Undo2 :size="11" /> Undo
-              </button>
+              <div v-if="!isUndone(cp)" class="edit-actions">
+                <button
+                  class="diff-cp-btn"
+                  title="See what Scout changed in this file"
+                  @click="emit('inspect-checkpoint-diff', cp)"
+                >
+                  <Diff :size="13" /> See Changes
+                </button>
+                <button
+                  class="revert-btn"
+                  :title="cp.existed
+                    ? 'Put this file back the way it was before this change. Later changes Scout made to it are undone too.'
+                    : 'Remove this file, which Scout created. Later changes Scout made to it are undone too.'"
+                  @click="revertCheckpoint(cp)"
+                >
+                  <Undo2 :size="13" /> Undo
+                </button>
+              </div>
             </div>
             <p v-if="!sending && runEvidence(item)" class="reload-note">
               {{ runEvidence(item) }}
@@ -1999,6 +2056,14 @@ onBeforeUnmount(() => {
 
       <!-- Live Streaming Activity Card -->
       <div v-if="sending" class="live-card" role="status" aria-live="polite">
+        <div v-if="liveSteps.length" class="tool-timeline">
+          <div v-for="(ev, idx) in liveSteps" :key="idx" class="tl-step">
+            <CheckCircle2 v-if="ev.ok !== false" :size="14" class="ok" />
+            <AlertCircle v-else :size="14" class="err" />
+            <span v-if="ev.tool" class="tl-name">{{ toolLabel(ev.tool) }}</span>
+            <span class="tl-msg">{{ ev.message }}</span>
+          </div>
+        </div>
         <div class="live-top">
           <Scout :size="20" mood="fetching" />
           <span class="live-label">{{ liveStatus || 'Scout is working…' }}</span>
@@ -2014,7 +2079,7 @@ onBeforeUnmount(() => {
           role="alertdialog"
           :aria-label="ask.message"
         >
-          <ShieldCheck :size="13" class="approval-ico" aria-hidden="true" />
+          <strong><ShieldCheck :size="16" class="approval-ico" aria-hidden="true" />Permission needed</strong>
           <span class="approval-text">{{ ask.message }}</span>
           <div class="approval-actions">
             <button class="approval-deny" :disabled="answeringApproval === ask.id" @click="answerApproval(ask.id, false)">
@@ -2025,19 +2090,13 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <div v-if="liveSteps.length" class="tool-timeline">
-          <div v-for="(ev, idx) in liveSteps" :key="idx" class="tl-step">
-            <CheckCircle2 v-if="ev.ok !== false" :size="11" class="ok" />
-            <AlertCircle v-else :size="11" class="err" />
-            <span v-if="ev.tool" class="tl-name">{{ toolLabel(ev.tool) }}</span>
-            <span class="tl-msg">{{ ev.message }}</span>
-          </div>
-        </div>
       </div>
     </div>
 
-    <!-- Modern Elevated Pill Composer (Cursor / Claude Code / Codex style) -->
+
     <div class="composer-wrap">
+      <ScoutModePicker v-if="contextEnabled" :mode="mode" :disabled="sending"
+        :storage-error="storageError" @select="selectMode" />
       <div
         class="composer-card"
         :class="{ 'drop-ready': dropActive }"
@@ -2169,43 +2228,26 @@ onBeforeUnmount(() => {
           class="composer-input"
           aria-label="Message to Scout"
           :placeholder="
-            !contextEnabled ? 'Ask a question using only this chat.' : agentConfig.executionMode === 'plan'
-              ? 'Ask Scout for a plan. Type @ to attach a script, folder or file.'
-              : 'Ask Scout to write, change or fix something. Type @ to attach files.'
+            !contextEnabled ? 'Ask without project access…' : mode === 'plan'
+              ? 'What should we plan?'
+              : 'Ask Scout anything…'
           "
           @input="onComposerInput"
           @keydown.enter.exact.prevent="sendPrompt()"
         ></textarea>
 
         <!-- Integrated Bottom Control Bar Inside Composer -->
-        <label v-if="contextEnabled && review && workspaceRoot && agentConfig.executionMode==='build'" class="review-toggle">
-          <input type="checkbox" aria-label="Review before writing" aria-describedby="review-required" checked disabled>
-          Review before writing <span id="review-required">· Required in beta</span>
-        </label>
         <div class="composer-bar">
           <div class="bar-left">
             <!-- @ Context Mention Button -->
             <button v-if="contextEnabled"
-              class="pill-ctl"
+              class="pill-ctl attach-ctl" aria-label="Attach"
               title="Attach a whole script, a folder, files or a native. You can also drag files here from the file list."
               :aria-expanded="mentionMenuOpen"
               @click.stop="mentionMenuOpen ? (mentionMenuOpen = false) : openMentionMenu('quick')"
             >
-              <AtSign :size="11" />
+              <AtSign :size="15" />
               <span>Attach</span>
-            </button>
-
-            <!-- Build / Plan Single Toggle Pill -->
-            <button v-if="contextEnabled"
-              class="pill-ctl"
-              :class="{ plan: agentConfig.executionMode === 'plan' }"
-              title="Build: Scout edits your files. Plan: Scout only suggests."
-              :aria-label="agentConfig.executionMode === 'build' ? 'Build mode: Scout edits your files. Switch to Plan.' : 'Plan mode: Scout only suggests. Switch to Build.'"
-              @click="agentConfig.executionMode = agentConfig.executionMode === 'build' ? 'plan' : 'build'"
-            >
-              <Hammer v-if="agentConfig.executionMode === 'build'" :size="11" />
-              <Compass v-else :size="11" />
-              <span>{{ agentConfig.executionMode === 'build' ? 'Build' : 'Plan' }}</span>
             </button>
 
             <!-- Unified Model Picker Popover Trigger -->
@@ -2327,7 +2369,7 @@ onBeforeUnmount(() => {
               aria-label="Send"
               @click="sendPrompt()"
             >
-              <ArrowUp :size="15" />
+              <ArrowUp :size="18" />
             </button>
           </div>
         </div>
@@ -2338,18 +2380,33 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .action-data{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
-.run-evidence{font-size:12px;overflow-wrap:anywhere;margin:4px 0 8px}
-.run-evidence summary{cursor:pointer;color:var(--text)}
+.run-evidence { font:400 12px/1.55 var(--sans); overflow-wrap:anywhere; color:var(--text2); margin:4px 0; }
+.run-evidence summary { cursor:pointer; padding:6px 0; color:var(--text); font-weight:550; }
 .run-evidence p{margin:6px 0;white-space:pre-wrap}
 .run-evidence button{display:block;max-width:100%;text-align:left;color:var(--accent);padding-block:4px;cursor:pointer;overflow-wrap:anywhere}
 .agent-target,.agent-changed{font-size:12px;line-height:1.45;padding:7px 12px;flex:none;max-height:35%;overflow:auto;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
-.agent-target summary{cursor:pointer;padding-block:3px}
-.agent-settings{display:grid;gap:6px}
+.agent-target summary { cursor:pointer; padding-block:3px; }
+.agent-target > summary { display:flex; align-items:center; gap:7px; min-height:24px; color:var(--text3); }
+.agent-target > summary strong { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:550; color:var(--text2); }
+.agent-target > summary span { font-size:11px; }
+.agent-target[open] > summary svg:last-child { transform: rotate(180deg); }
+.agent-target[open] > summary { margin-bottom:8px; }
+.agent-settings { display:grid; grid-template-columns:minmax(0,1fr); gap:4px; padding-bottom:6px; }
+.agent-settings details { border-top:1px solid var(--line); }
+.agent-settings summary { padding:7px 0; color:var(--text2); }
+.agent-settings summary:hover { color:var(--text); }
+.agent-settings input { accent-color:var(--acc); margin:0; flex:none; }
+.agent-settings [role="status"] { color:var(--warn); margin:6px 0; }
+.agent-settings label { padding:5px 0; cursor:pointer; }
 .agent-settings label{display:flex;gap:6px;align-items:center}
-.agent-settings pre{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
-.agent-settings button,.agent-changed button{background:none;color:var(--acc);text-align:left;font-size:inherit;cursor:pointer;white-space:normal}
+.agent-settings pre { font:11px/1.55 var(--mono); background:var(--code); border-radius:8px; padding:9px; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
+.agent-settings button,.agent-changed button { padding:6px 0; background:none; color:var(--accent-ink); text-align:left; font-size:inherit; cursor:pointer; white-space:normal; }
+.agent-settings button:hover,.agent-changed button:hover { text-decoration:underline; }
+.undo-turn { align-self:flex-end; margin:8px 12px; color:var(--text); background:var(--chip); border-radius:8px; padding:7px 10px; cursor:pointer; }
 
+.agent-shell :is(button,summary):focus-visible { outline:2px solid var(--accent-ink); outline-offset:-2px; }
 .agent-shell {
+  container-type:inline-size;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -2357,171 +2414,133 @@ onBeforeUnmount(() => {
   background: var(--bar);
 }
 
-/* Minimal 36px Header */
+.agent-header, .header-left, .header-actions, .hdr-btn {
+  display:flex;
+  align-items:center;
+}
 .agent-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 36px;
-  padding: 0 10px 0 12px;
-  border-bottom: 1px solid var(--line);
-  flex-shrink: 0;
+  justify-content:space-between;
+  min-height:44px;
+  padding:0 8px 0 14px;
+  gap:6px;
 }
-.header-left {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--faint);
-  flex-shrink: 0;
-}
-.status-dot.ready {
-  background: var(--ok);
-  box-shadow: 0 0 6px var(--ok);
-}
+.header-left { gap:8px; min-width:0; }
+.status-dot { width:7px; height:7px; border-radius:50%; background:var(--faint); flex-shrink:0; }
+.status-dot.ready { background:var(--ok); }
 .header-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text);
+  font-size:13px;
+  font-weight:600;
+  color:var(--text);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
 }
-.header-sub {
-  font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
+.header-actions { gap:2px; }
 .hdr-btn {
-  width: 26px;
-  height: 26px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
+  min-width:30px;
+  height:30px;
+  gap:5px;
+  padding:0 7px;
+  border:none;
+  border-radius:8px;
+  background:transparent;
+  color:var(--text3);
+  font-size:12px;
+  justify-content:center;
+  cursor:pointer;
 }
-.hdr-btn:hover {
-  background: var(--subtle);
-  color: var(--text);
+.hdr-btn:enabled:hover { background:var(--chip); color:var(--text); }
+.hdr-btn:enabled:active { background:var(--line2); }
+@container (max-width: 275px) {
+  .history-label { display:none; }
 }
 
-/* Breathable Thread */
 .thread {
-  flex: 1;
-  overflow-y: auto;
-  padding: 14px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+  padding:12px 14px;
+  display:flex;
+  flex-direction:column;
+  gap:18px;
+  overflow-wrap:anywhere;
 }
-
 .empty-state {
-  margin: auto 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 10px;
-  padding: 8px 4px;
+  margin:auto;
+  width:min(100%, 380px);
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  text-align:center;
+  gap:8px;
+  padding-block:10px;
 }
 .empty-title {
-  margin: 2px 0 0;
-  font-family: var(--fell);
-  font-style: italic;
-  font-weight: 400;
-  font-size: 17px;
-  color: var(--text);
+  margin:4px 0 0;
+  font:630 18px/1.3 var(--sans);
+  letter-spacing:-.025em;
+  text-wrap:balance;
+  color:var(--text);
 }
-.empty-sub {
-  margin: 0;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-.starter-list {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
-}
+.empty-sub { margin:0; font-size:12px; color:var(--text3); }
+.starter-list { width:100%; display:grid; gap:2px; margin-top:10px; }
 .starter-card {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 9px 11px;
-  border-radius: 10px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 140ms, background 140ms;
+  display:flex;
+  align-items:flex-start;
+  gap:11px;
+  padding:10px;
+  border-radius:10px;
+  background:transparent;
+  border:none;
+  color:var(--text);
+  text-align:left;
+  cursor:pointer;
 }
-.starter-card:hover {
-  border-color: var(--acc-border);
-  background: var(--subtle);
-}
-.starter-icon {
-  color: var(--acc);
-  margin-top: 2px;
-  flex-shrink: 0;
-}
-.starter-card strong {
-  display: block;
-  font-size: 12px;
-  font-weight: 600;
-}
-.starter-card span {
-  display: block;
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 1px;
+.starter-card:enabled:hover { background:var(--subtle); }
+.starter-card:enabled:active { background:var(--chip); }
+.starter-icon { color:var(--accent-ink); margin-top:2px; flex-shrink:0; }
+.starter-card strong { display:block; font-size:13px; font-weight:600; }
+.starter-card span { display:block; font-size:12px; line-height:1.45; color:var(--text3); margin-top:3px; }
+@container (max-width: 320px) {
+  .starter-card { align-items:center; padding:10px 6px; }
+  .script-starters span { display:none; }
+  .starter-icon { margin-top:0; }
 }
 .empty-links {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--faint);
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  flex-wrap:wrap;
+  gap:3px;
+  margin-top:4px;
+  color:var(--faint);
 }
 .empty-links button {
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  font-size: 11px;
-  cursor: pointer;
-  padding: 2px 4px;
+  border:none;
+  border-radius:6px;
+  background:transparent;
+  color:var(--text3);
+  font-size:12px;
+  cursor:pointer;
+  padding:6px;
 }
-.empty-links button:hover {
-  color: var(--acc);
+.empty-links button:hover { background:var(--subtle); color:var(--text); }
+@media (max-height: 780px) {
+  .thread { padding-block:8px; }
+  .empty-state { gap:6px; padding-block:2px; }
+  .starter-list { margin-top:6px; }
+  .starter-card { padding-block:7px; }
 }
-
 /* User Message */
 .turn-user {
-  align-self: flex-end;
-  max-width: 92%;
-  padding: 9px 12px;
-  border-radius: 12px 12px 4px 12px;
-  background: var(--surface);
-  border: 1px solid var(--line2);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
+  align-self:flex-end;
+  max-width:92%;
+  padding:10px 13px;
+  border-radius:16px 16px 5px 16px;
+  background:var(--chip);
+  display:flex;
+  flex-direction:column;
+  gap:5px;
 }
 .turn-ctx {
   display: inline-flex;
@@ -2532,7 +2551,7 @@ onBeforeUnmount(() => {
   color: var(--acc);
 }
 .turn-user-text {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.45;
   color: var(--text);
   white-space: pre-wrap;
@@ -2552,55 +2571,49 @@ onBeforeUnmount(() => {
   border: 1px solid var(--line);
   overflow: hidden;
 }
+.turn-user, .turn-assistant, .live-card { flex:none; min-width:0; }
 .tool-summary {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 9px;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  font-size: 11.5px;
-  cursor: pointer;
-  text-align: left;
+  display:grid;
+  grid-template-columns:16px minmax(0, 1fr) 16px;
+  width:100%;
+  align-items:center;
+  gap:6px;
+  padding:10px;
+  border:0;
+  background:none;
+  color:var(--text2);
+  font:500 12px/1.5 var(--sans);
+  text-align:left;
+  cursor:pointer;
 }
-.tool-summary:hover {
-  color: var(--text);
-}
-.tool-timeline {
-  padding: 6px 10px 8px;
-  border-top: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
+.tool-summary:hover { color:var(--text); background:var(--subtle); }
+.tool-timeline { padding:0 11px; }
+.tool-accordion .tool-timeline { border-top:1px solid var(--line); }
 .tl-step {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
+  display:grid;
+  grid-template-columns:14px minmax(0,1fr);
+  column-gap:9px;
+  padding:9px 0;
+  text-align:left;
+  font:400 12px/1.5 var(--sans);
 }
-.tl-name {
-  font-family: var(--mono);
-  color: var(--text);
-  flex-shrink: 0;
-}
-.tl-msg {
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.tl-step + .tl-step { border-top:1px solid var(--line); }
+.tl-step > svg { margin-top:2px; }
+.tl-name { color:var(--text); font-weight:600; }
+.tl-msg { grid-column:2; color:var(--text3); white-space:pre-wrap; user-select:text; }
+.tl-msg details { margin-top:6px; white-space:normal; }
+.tl-msg summary { cursor:pointer; color:var(--text2); }
+.action-data { max-height:240px; overflow:auto; padding:8px; font:11px/1.55 var(--mono); background:var(--bg); border-radius:6px; }
 
 .review-outcome {
   margin: 0;
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.55;
 }
 .md-body > summary {
-  color: var(--muted);
+  padding:4px 0;
+  color: var(--text3);
   cursor: pointer;
   font-size: 11.5px;
 }
@@ -2611,7 +2624,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.55;
   color: var(--text2);
 }
@@ -2701,64 +2714,62 @@ onBeforeUnmount(() => {
 }
 
 /* Checkpoint File Edit Cards */
-.edit-cards {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
+.edit-cards, .recent-list {
+  display:flex;
+  flex-direction:column;
+  background:var(--surface);
+  border:1px solid var(--line);
+  border-radius:12px;
+  padding:0 11px;
 }
-.undo-turn { align-self: flex-end; }
+.edit-heading, .edit-actions { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
+.edit-heading { justify-content:space-between; min-height:40px; padding:5px 0; font-size:12px; }
 .edit-card {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px;
-  padding: 6px 9px;
-  border-radius: 8px;
-  background: var(--surface);
-  border: 1px solid var(--line2);
-  font-size: 11.5px;
+  display:grid;
+  grid-template-columns:16px minmax(0,1fr) auto;
+  align-items:center;
+  gap:6px;
+  padding:10px 0;
+  color:var(--text3);
 }
+.edit-cards .edit-card, .edit-card + .edit-card { border-top:1px solid var(--line); }
 .edit-name {
-  min-width: 0;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  text-align: left;
-  border: none;
-  background: transparent;
-  color: var(--text);
-  font-family: var(--mono);
-  font-size: 11.5px;
-  cursor: pointer;
-  padding: 0;
+  overflow-wrap:anywhere;
+  text-align:left;
+  border:0;
+  background:none;
+  color:var(--text);
+  font:550 12px/1.5 var(--mono);
+  cursor:pointer;
+  padding:2px 0;
 }
-.edit-name:hover { color: var(--acc); text-decoration: underline; }
-.edit-tag {
-  font-family: var(--mono);
-  font-size: 10px;
-  color: var(--ok);
-  margin-left: auto;
+.edit-name:hover { text-decoration:underline; }
+.edit-tag { font:400 11.5px/1.45 var(--sans); color:var(--text3); }
+.edit-actions { grid-column:1 / -1; }
+.diff-cp-btn, .revert-btn {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:6px 8px;
+  min-height:29px;
+  border-radius:7px;
+  border:0;
+  background:var(--chip);
+  color:var(--text2);
+  font:550 11.5px var(--sans);
+  cursor:pointer;
 }
-.diff-cp-btn,
-.revert-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 5px;
-  border: 1px solid var(--line2);
-  background: var(--subtle);
-  color: var(--muted);
-  font-size: 10.5px;
-  cursor: pointer;
-}
-.reload-note { margin: 2px 0 0; font-size: 11px; color: var(--muted); }
+.revert-btn { background:none; }
+.revert-btn:enabled:hover { background:var(--warn-bg); color:var(--warn); }
+.diff-cp-btn:hover { color:var(--text); background:var(--line2); }
+.reload-note { margin:0; padding:10px 0; border-top:1px solid var(--line); font:400 12px/1.5 var(--sans); color:var(--text3); }
 .reload-game-btn {
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  margin-top: 2px;
-  padding: 4px 9px;
+  margin: 4px 0 10px;
+  padding: 7px 9px;
   border-radius: 6px;
   border: 1px solid var(--acc-border);
   background: var(--acc-soft);
@@ -2769,53 +2780,35 @@ onBeforeUnmount(() => {
 }
 .reload-game-btn:hover { background: var(--acc); color: var(--on-acc); }
 .reload-game-btn:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
-.diff-cp-btn:hover {
-  border-color: var(--acc-border);
-  color: var(--acc);
-}
-.revert-btn:hover {
-  border-color: var(--warn-line);
-  color: var(--warn);
-}
 
-/* Live Working Card */
 .live-card {
-  padding: 9px 11px;
-  border-radius: 10px;
-  background: var(--surface);
-  border: 1px solid var(--acc-border);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  background:var(--surface);
+  border:1px solid var(--line2);
+  border-radius:12px;
 }
-.live-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.live-label {
-  font-size: 12px;
-  color: var(--acc);
-}
+.live-top { display:flex; align-items:center; gap:7px; padding:10px; }
+.tool-timeline + .live-top { border-top:1px solid var(--line); }
+.live-label { min-width:0; flex:1; font:500 12px/1.5 var(--sans); color:var(--text2); }
 
-/* Floating Modern Pill Composer */
+/* Composer */
 .composer-wrap {
-  padding: 8px 10px 10px;
+  padding: 8px 12px 12px;
   flex-shrink: 0;
 }
 .composer-card {
-  position: relative;
-  border-radius: 12px;
-  background: var(--surface);
-  border: 1px solid var(--line2);
-  padding: 8px 9px 7px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  transition: border-color 140ms;
+  position:relative;
+  border-radius:16px;
+  background:var(--surface);
+  border:1px solid var(--line2);
+  padding:11px 10px 8px;
+  display:flex;
+  flex-direction:column;
+  gap:9px;
+  box-shadow:var(--hairline);
 }
 .composer-card:focus-within {
-  border-color: var(--acc);
+  border-color:var(--accent-ink);
+  box-shadow:0 0 0 2px color-mix(in oklch, var(--acc) 15%, transparent);
 }
 .ctx-chips {
   display: flex;
@@ -2823,6 +2816,8 @@ onBeforeUnmount(() => {
   gap: 5px;
 }
 .ctx-chip {
+  max-width:100%;
+  overflow-wrap:anywhere;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -2839,21 +2834,25 @@ onBeforeUnmount(() => {
   border-color: var(--acc-border);
   color: var(--acc);
 }
+.composer-input::placeholder { color:var(--muted); opacity:1; }
 .composer-input {
+  padding:2px 3px;
+  min-height:46px;
+  max-height:18vh;
+  field-sizing:content;
   width: 100%;
   resize: none;
   border: none;
   background: transparent;
   color: var(--text);
   font-family: var(--sans);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.45;
   outline: none;
 }
 .cloud-scope {padding: 6px 10px 4px; font-size:12px; line-height:1.45; overflow-wrap:anywhere}
 .cloud-scope label {display:flex; gap:6px; align-items:center; font-weight:600}
 .cloud-scope p {color:var(--muted); margin:3px 0 0}
-.review-toggle { display:flex; align-items:center; gap:6px; font-size:12px; padding:4px 8px; }
 .composer-bar {
   display: flex;
   align-items: center;
@@ -2868,37 +2867,30 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 5px;
 }
-/* Narrow panel: the pills wrap onto a second line instead of being cut off. */
-.composer-bar { flex-wrap: wrap; row-gap: 5px; }
-.bar-left { flex: 1 1 0; min-width: 0; flex-wrap: wrap; row-gap: 5px; }
-.bar-right { flex-shrink: 0; }
+.bar-left { flex:1; min-width:0; gap:2px; }
+.bar-right { flex-shrink:0; }
 .pill-ctl {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--subtle);
-  color: var(--text2);
-  font-size: 11px;
-  cursor: pointer;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  height:30px;
+  padding:0 7px;
+  border-radius:8px;
+  border:none;
+  background:transparent;
+  color:var(--text2);
+  font-size:12px;
+  cursor:pointer;
 }
-.pill-ctl:hover {
-  border-color: var(--acc-border);
-  color: var(--text);
+.pill-ctl:hover, .pill-ctl[aria-expanded="true"] { background:var(--chip); color:var(--text); }
+.pill-ctl svg { flex-shrink:0; }
+.model-ctl { min-width:0; max-width:100%; }
+.picker-anchor { min-width:0; display:flex; }
+@container (max-width: 340px) {
+  .attach-ctl span { display:none; }
+  .pill-ctl { padding:0 5px; }
 }
-.pill-ctl.plan {
-  background: var(--info-bg);
-  border-color: var(--info-line);
-  color: var(--info);
-}
-.model-ctl {
-  max-width: 190px;
-  min-width: 0;
-  flex: 0 1 auto;
-}
-.picker-anchor { min-width: 0; display: flex; }
 .model-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2911,9 +2903,9 @@ onBeforeUnmount(() => {
   color: var(--faint);
 }
 .send-circle {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
   border: none;
   background: var(--acc);
   color: var(--on-acc);
@@ -2922,6 +2914,7 @@ onBeforeUnmount(() => {
   justify-content: center;
   cursor: pointer;
 }
+.send-circle:enabled:hover { filter:brightness(1.08); }
 .send-circle:disabled {
   opacity: 0.35;
   cursor: default;
@@ -2931,7 +2924,9 @@ onBeforeUnmount(() => {
   color: var(--bg, var(--surface));
 }
 .live-stop {
-  margin-left: auto;
+  flex:none;
+  white-space:nowrap;
+  min-height:30px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -2949,7 +2944,16 @@ onBeforeUnmount(() => {
 .live-stop:disabled { opacity: 0.6; }
 
 /* A step waiting for the user's Allow or Deny */
-.approval-card,
+.approval-card {
+  display:grid;
+  gap:10px;
+  padding:12px;
+  font:400 12px/1.55 var(--sans);
+  color:var(--text2);
+  border-top:1px solid var(--line);
+}
+.approval-card strong { display:flex; align-items:center; gap:6px; color:var(--text); font-size:13px; }
+.approval-text { white-space:pre-wrap; user-select:text; }
 .orphan-card {
   display: flex;
   align-items: center;
@@ -2964,7 +2968,6 @@ onBeforeUnmount(() => {
 }
 .approval-ico,
 .orphan-ico { color: var(--warn); flex-shrink: 0; }
-.approval-text,
 .orphan-text { flex: 1 1 160px; line-height: 1.4; }
 .approval-actions,
 .orphan-actions { display: flex; gap: 6px; margin-left: auto; }
@@ -2979,7 +2982,9 @@ onBeforeUnmount(() => {
   font-weight: 600;
   cursor: pointer;
 }
-.approval-allow,
+.approval-actions button { min-height:32px; padding:6px 14px; font-size:12px; border-radius:8px; }
+.approval-actions .approval-allow { background:var(--acc); color:var(--on-acc); border-color:var(--acc); }
+.approval-actions button:enabled:hover { box-shadow:0 0 0 1px var(--accent-ink); }
 .orphan-undo { border-color: var(--acc-border) !important; color: var(--acc) !important; }
 .approval-actions button:disabled { opacity: 0.5; cursor: default; }
 .orphan-card { margin-bottom: 8px; }
@@ -2987,19 +2992,21 @@ onBeforeUnmount(() => {
 /* Changes from earlier chats, still undoable */
 .recent-changes { width: 100%; display: flex; flex-direction: column; gap: 6px; }
 .recent-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  align-self: flex-start;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  font-size: 11.5px;
-  cursor: pointer;
-  padding: 2px 0;
+  display:flex;
+  align-items:center;
+  gap:6px;
+  border:none;
+  border-radius:8px;
+  background:none;
+  color:var(--text2);
+  font:500 12px var(--sans);
+  cursor:pointer;
+  padding:9px;
 }
-.recent-toggle:hover { color: var(--text); }
-.recent-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.recent-toggle:hover { background:var(--chip); }
+.recent-list { max-height:240px; overflow:auto; text-align:left; }
+.recent-list .edit-name { grid-column:2 / -1; }
+.recent-list .edit-tag { grid-column:2; }
 .starter-card:disabled { opacity: 0.5; cursor: default; }
 .hdr-btn:disabled { opacity: 0.4; cursor: default; }
 
@@ -3156,42 +3163,28 @@ onBeforeUnmount(() => {
 }
 .pop-empty strong { font-size: 12px; color: var(--text); }
 .pop-empty span { font-size: 11px; line-height: 1.45; color: var(--muted); }
-.pill-ctl.attention {
-  border-color: var(--acc-border);
-  background: var(--acc-soft);
-  color: var(--acc);
-}
-
-/* First-run: say plainly that a model is missing, with the one action that fixes it */
+.pill-ctl.attention { color:var(--accent-ink); }
 .setup-card {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--acc-border);
-  background: var(--acc-soft);
-  text-align: left;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  gap:15px;
+  max-width:30ch;
 }
-.setup-ico { flex-shrink: 0; color: var(--acc); }
-.setup-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.setup-text strong { font-size: 12px; color: var(--text); }
-.setup-text span { font-size: 11px; line-height: 1.4; color: var(--muted); }
+.setup-text { display:grid; gap:4px; color:var(--text3); font-size:13px; line-height:1.5; text-wrap:balance; }
+.setup-text strong { font-weight:600; color:var(--text); }
 .setup-btn {
-  flex-shrink: 0;
-  height: 26px;
-  padding: 0 11px;
-  border: none;
-  border-radius: 7px;
-  background: var(--acc);
-  color: var(--on-acc);
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
+  min-height:32px;
+  padding:0 15px;
+  border:none;
+  border-radius:9px;
+  background:var(--acc);
+  color:var(--on-acc);
+  font-size:12px;
+  font-weight:600;
+  cursor:pointer;
 }
-.setup-btn:hover { filter: brightness(1.08); }
-
+.setup-btn:hover { filter:brightness(1.08); }
 .ok { color: var(--ok); flex-shrink: 0; }
 .err { color: var(--err); flex-shrink: 0; }
 
@@ -3292,24 +3285,19 @@ onBeforeUnmount(() => {
   margin-top: 8px;
 }
 .plan-exec-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 11px;
-  border-radius: 7px;
-  border: 1px solid rgba(235, 111, 108, 0.45);
-  background: rgba(235, 111, 108, 0.14);
-  color: var(--acc);
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  padding:9px 13px;
+  border-radius:9px;
+  border:1px solid var(--line2);
+  background:var(--chip);
+  color:var(--text);
+  font:600 12px var(--sans);
+  cursor:pointer;
 }
-.plan-exec-btn:hover {
-  background: rgba(235, 111, 108, 0.24);
-}
-.composer-card {
-  position: relative;
-}
+.plan-exec-btn:enabled:hover { background:var(--line2); }
+.plan-exec-btn:disabled { opacity:.55; cursor:default; }
 .mention-popover {
   position: absolute;
   left: 8px;

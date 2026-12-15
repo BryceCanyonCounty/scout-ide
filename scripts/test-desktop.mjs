@@ -518,8 +518,7 @@ async function askModel() {
   const expected = original.replace('local tax = 2', 'local tax = 3');
   const review = page.locator('dialog[aria-labelledby=review-title]');
   await expect(page.locator('.model-label')).toHaveText(/Scout 1/);
-  await expect(label('Review before writing')).toBeChecked();
-  await expect(label('Review before writing')).toBeDisabled();
+  await expect(page.getByRole('group', { name: 'Scout mode' }).getByRole('button', { name: 'Build' })).toHaveAttribute('aria-pressed', 'true');
   await label('Message to Scout').fill(
     'Edit the open client.lua file in this resource now with edit_file. Replace the one exact line "    local tax = 2" with "    local tax = 3". Keep its indentation. No other changes or game commands. Stop after preparing that edit for review.'
   );

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HistorySettings from '@/components/agent/HistorySettings.vue';
 import SupportReport from './SupportReport.vue';
 import { refreshReferenceCatalog, referenceBusy as syncing, referenceError } from '@/composables/useReferenceCatalog';
 import LocalModelChoice from './LocalModelChoice.vue';
@@ -94,7 +95,6 @@ import {
   gitRemoteState,
   type GitSetupInfo,
   isTauriRuntime,
-  type SessionSummary,
   type ResourceInfo,
   type HmrStatus,
   type RedLookupStats,
@@ -688,64 +688,12 @@ async function createSkill() {
   }
 }
 
-/** When a past chat was last used, in the user's own date format. Empty if the date cannot be read. */
 const historyScope = ref('')
 const historyRoot = computed(() => historyScope.value || props.workspaceRoot)
-const historyEnabled = ref<boolean | null>(null)
-const confirmingClear = ref(false)
-const historyBusy = ref(false)
-const sessions = ref<SessionSummary[]>([])
-const historyNote = ref('')
-let historyGeneration = 0
-async function historyAction(action?: 'toggle' | 'clear') {
-  const id = ++historyGeneration
-  const root = historyRoot.value
-  const enabled = historyEnabled.value
-  historyBusy.value = true
-  confirmingClear.value = false
-  historyNote.value = ''
-  sessions.value = []
-  try {
-    const removed = action === 'clear' ? await backend.clearLocalHistory(root) : null
-    const active = await backend.chatHistoryEnabled(root, action === 'toggle' ? !enabled : undefined)
-    const rows = active ? await backend.listEpisodicSessions(root) : []
-    if (id !== historyGeneration || root !== historyRoot.value) return
-    historyEnabled.value = active
-    sessions.value = rows
-    if (removed !== null) historyNote.value = 'Cleared '+removed+' saved turns. Older project files were left in place.'
-  } catch (e) {
-    if (id === historyGeneration) {
-      historyEnabled.value = null
-      historyNote.value = friendlyError(e)
-    }
-  } finally {
-    if (id === historyGeneration) historyBusy.value = false
-  }
-}
-
 watch(() => props.workspaceRoot, () => { historyScope.value = '' })
 watch(() => props.resources, resources => {
   if (!resources?.some(r => r.path === historyScope.value)) historyScope.value = ''
 })
-watch([section,historyRoot], () => {
-  historyGeneration++
-  historyEnabled.value = null
-  sessions.value = []
-  confirmingClear.value = false
-  if (section.value === 'memory' && isTauriRuntime()) void historyAction()
-}, {immediate:true})
-
-function sessionDate(updatedAt: string) {
-  const when = new Date(updatedAt);
-  if (Number.isNaN(when.getTime())) return '';
-  return when.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
-}
-
-/** Each saved turn is one message from the user and one reply from Scout. */
-function sessionMessages(turns: number) {
-  const n = turns * 2;
-  return `${n} ${n === 1 ? 'message' : 'messages'}`;
-}
 
 async function reloadRedLookupData() {
   const next = await refreshReferenceCatalog();
@@ -1351,33 +1299,13 @@ onMounted(() => {
 
           <section v-if="isTauriRuntime()" class="card" aria-label="Local chat history">
             <h3>Past chats</h3>
-            <label>History for
-              <select v-model="historyScope" class="input" :disabled="historyBusy">
+            <label class="history-scope">History for
+              <select v-model="historyScope" class="input">
                 <option value="">{{ workspaceRoot ? 'Whole folder · '+folderName : 'No folder' }}</option>
                 <option v-for="r in resources?.filter(r=>r.path!==workspaceRoot)" :key="r.path" :value="r.path">{{ r.name }} · {{ r.path }}</option>
               </select>
             </label>
-            <label class="row-actions">
-              <input type="checkbox" :checked="historyEnabled===true" :disabled="historyBusy||historyEnabled===null" @change="historyAction('toggle')" />
-              Save and recall model chats on this device
-            </label>
-            <p class="sub">Build replies stay in Scout’s local database. Turning this off also hides older chats from this folder’s .scout/sessions files. It leaves open chats and saved notes alone.</p>
-            <div class="row-actions">
-              <button v-if="!confirmingClear" type="button" class="btn-ghost" :disabled="historyBusy" @click="confirmingClear=true">Clear local history</button>
-              <template v-else>
-                <span>Remove saved turns for {{ historyRoot || 'chats without a folder' }} from this device?</span>
-                <button type="button" class="btn-ghost" @click="confirmingClear=false">Keep</button>
-                <button type="button" class="btn-primary" @click="historyAction('clear')">Remove local turns</button>
-              </template>
-            </div>
-            <p v-if="historyNote" role="status" class="sub">{{ historyNote }}</p>
-            <div v-if="sessions.length" class="session-list">
-              <div v-for="s in sessions" :key="s.id" class="session-row">
-                <span class="session-date">{{ sessionDate(s.updated_at) || 'Earlier chat' }}</span>
-                <span class="muted flex1">{{ s.preview }}</span>
-                <span class="pill">{{ sessionMessages(s.turns) }}</span>
-              </div>
-            </div>
+            <HistorySettings :root="historyRoot" show-sessions />
           </section>
         </template>
 
@@ -2457,17 +2385,8 @@ details.card.advanced { display: block; }
 .icon-del:hover { color: var(--err); }
 .empty-note { font-size: 12px; color: var(--muted); padding: 8px 0; }
 
-.session-list { display: flex; flex-direction: column; gap: 6px; }
-.session-date { flex-shrink: 0; color: var(--text2); white-space: nowrap; }
-.session-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
-  border-radius: 7px;
-  background: var(--subtle);
-  font-size: 12px;
-}
+.history-scope { display:grid; gap:6px; color:var(--text3); font-size:12px; }
+.history-scope select { width:100%; min-width:0; text-overflow:ellipsis; }
 
 .skills-grid {
   display: grid;

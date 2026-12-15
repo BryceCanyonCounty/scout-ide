@@ -24,5 +24,5 @@ Read the [security policy](../SECURITY.md) before sharing diagnostics. [Report a
 | Set up a development checkout | [Contributing](../CONTRIBUTING.md) and [architecture](../ARCHITECTURE.md) |
 | Understand what has been tested | [Implementation and verification](implementation.md) |
 | Run a moderated first-shop study | [Offline study kit](usability/README.md) |
-| Review changes for this beta | [0.2.0 release notes](releases/0.2.0.md) |
+| Review changes for this beta | [0.2.1 release notes](releases/0.2.1.md) |
 | Maintain the project | [Repository settings](repository-settings.md) and [Windows releases](releasing.md) |

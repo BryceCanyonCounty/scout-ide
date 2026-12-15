@@ -8,6 +8,7 @@ import {
   type CheckpointSummary,
 } from '@/composables/useBackend';
 import { renameEdits, reviewKey, type Location } from '@/core/workspace/review';
+import CheckpointHistory from './CheckpointHistory.vue';
 import DebugReplay from './DebugReplay.vue';
 import LiveDebugger from './LiveDebugger.vue';
 
@@ -38,7 +39,6 @@ const options = ['Symbols', 'History', 'Activity', 'Debug', 'Live Debug', 'Termi
 const mode = ref('Symbols');
 const query = ref('');
 const status = ref('');
-const history = ref<CheckpointSummary[]>([]);
 const locations = ref<Location[]>([]);
 const target = ref('');
 const running = ref(false);
@@ -55,22 +55,6 @@ const token = computed(() => {
   const pos = props.position.col - 1;
   return (text.slice(0, pos).match(/[\w]+$/)?.[0] ?? '') + (text.slice(pos).match(/^\w+/)?.[0] ?? '');
 });
-async function loadHistory() {
-  try {
-    const root = props.root?.replaceAll('\\', '/').toLowerCase().replace(/\/$/, '');
-    history.value = (await backend.listCheckpoints()).filter(
-      (cp) =>
-        !cp.undone &&
-        (!root ||
-          cp.path
-            .replaceAll('\\', '/')
-            .toLowerCase()
-            .startsWith(root + '/'))
-    );
-  } catch (e) {
-    status.value = friendlyError(e);
-  }
-}
 async function symbols(rename = false) {
   const root = props.root;
   const file = props.file;
@@ -138,13 +122,11 @@ watch(
   () => {
     locations.value = [];
     shell.value = 0;
-    history.value = [];
   }
 );
 watch([mode, () => props.visible, () => props.root], () => {
   if (!props.visible) return;
   status.value = '';
-  if (mode.value === 'History') void loadHistory();
 });
 watch(
   () => props.action,
@@ -228,13 +210,7 @@ watch(
           }}
         </button>
       </template>
-      <template v-if="mode === 'History'">
-        <button @click="loadHistory">Refresh history</button>
-        <p v-if="!history.length">No restorable saves yet.</p>
-        <button v-for="cp in history" :key="cp.id" class="row" @click="emit('inspect', cp)">
-          {{ new Date(cp.timestamp).toLocaleString() }} · {{ cp.tool }} · {{ cp.path }}
-        </button>
-      </template>
+      <CheckpointHistory v-if="mode === 'History' && visible" :root="root" @inspect="emit('inspect', $event)" />
       <template v-if="mode === 'Activity'">
         <p v-if="!activity.length">Workspace notifications will appear here.</p>
         <p v-for="(item, i) in activity" :key="i">{{ item }}</p>
@@ -265,7 +241,7 @@ nav {
   overflow: auto;
   padding: 8px 12px;
 }
-.tools :deep(button),
+.tools :deep(button:not(:where(.checkpoints button))),
 input {
   padding: 4px 8px;
   border: 1px solid var(--line);
@@ -273,7 +249,7 @@ input {
   color: inherit;
   background: transparent;
 }
-.tools :deep(button:hover),
+.tools :deep(button:hover:not(:where(.checkpoints button))),
 button[aria-pressed='true'] {
   background: var(--hover, #ffffff12);
 }

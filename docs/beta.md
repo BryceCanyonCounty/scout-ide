@@ -1,6 +1,6 @@
-# Scout IDE 0.2.0 beta
+# Scout IDE 0.2.1 beta
 
-Use Windows 10 or 11 x64 with WebView2. When published, get the **0.2.0 beta** from [Scout releases](https://github.com/BryceCanyonCounty/scout-ide/releases). Choose the setup EXE for your Windows account or the MSI for a managed installation. Use the same format for upgrades. Back up existing work first.
+Use Windows 10 or 11 x64 with WebView2. Get the **0.2.1 beta** from [Scout releases](https://github.com/BryceCanyonCounty/scout-ide/releases). Choose the setup EXE for your Windows account or the MSI for a managed installation. Use the same format for upgrades. Back up existing work first.
 
 ## Before you install
 
@@ -19,7 +19,7 @@ The signed installers include Scout. You don't need Node, Rust or Visual Studio 
 - The beta targets Windows x64. Clean Windows desktop coverage is still being expanded. macOS, Linux and native ARM64 installers are outside this beta.
 - The bakery uses a simulated wallet and bag. Passing both buyers says nothing about your server's permissions, database or inventory configuration.
 - A first reference download, model installation and update check require network access. Existing local projects can be opened offline. Remote map tiles and images may be missing.
-- A model suggestion can invent a native or change the wrong code. Review every changed file, run checks and test on a copy.
+- Scout remembers [Plan, Build or Auto](workbench.md) for each workspace. Build asks you to review edits. Auto can save checked changes immediately. Review changed files and test on a copy. Use **History → File changes** to compare a checkpoint with the current file.
 - A signed beta build can precede the update feed. If you see no update, compare your version with the published releases before troubleshooting.
 
 ## Your first ten minutes

@@ -889,6 +889,7 @@ function openAsFiles() {
             ref="diskEditorRef"
             v-model="activeDiskContent"
             :file-path="activeDiskFilePath"
+            :workspace-root="workspaceRoot"
             :diagnostics="diskDiagnostics"
             :symbols="diskSymbols"
             :word-wrap="true"

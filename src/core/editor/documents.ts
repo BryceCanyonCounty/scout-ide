@@ -1,6 +1,8 @@
 import { EditorState, type EditorStateConfig } from '@codemirror/state';
 import { historyField, isolateHistory } from '@codemirror/commands';
 import type { EditorView } from '@codemirror/view';
+import { invoke } from '@tauri-apps/api/core';
+import { isTauriRuntime } from '@/composables/useBackend';
 
 const fields = { history: historyField };
 type Snapshot = { state: ReturnType<EditorState['toJSON']>; top: number; left: number };
@@ -48,6 +50,9 @@ export function createDocument(path: string, text: string, config: EditorStateCo
 
 export function forgetDocument(path: string) {
   documents.delete(keyOf(path));
+  // Switching tabs keeps the unsaved buffer available for cross-file analysis.
+  if (isTauriRuntime() && /\.lua$/i.test(path))
+    void invoke('lua_close_document', { path }).catch(() => {});
 }
 
 export function documentSnapshot(path: string): Snapshot | undefined {

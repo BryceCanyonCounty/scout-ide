@@ -1,7 +1,7 @@
 {
   "name": "scout-ide",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Scout IDE (by BCC Scripts · RedLookup Family) — RedM-first AI IDE, Visual Studios, HMR Workbench, and Cfx.re Agent Harness",
   "homepage": "https://github.com/BryceCanyonCounty/scout-ide",
   "repository": {

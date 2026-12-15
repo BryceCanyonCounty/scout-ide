@@ -19,9 +19,15 @@ test.beforeEach(async ({ page }) => {
         unregisterCallback: () => {},
         invoke: async (
           cmd: string,
-          args: { edits?: { expected: string; content: string }[]; snapshot?: string; rename?: string } = {}
+          args: { edits?: { expected: string; content: string }[]; snapshot?: string; rename?: string; root?: string; path?: string; text?: string } = {}
         ) => {
           switch (cmd) {
+            case 'lua_semantic_tokens':
+              if (args.root !== root || args.path !== path) return null;
+              return {
+                legend: { tokenTypes: ['variable', 'function'], tokenModifiers: [] },
+                data: [2, 6, 4, args.text?.includes('function()') ? 1 : 0, 0],
+              };
             case 'launch_folder_cmd':
               return root;
             case 'list_directory':
@@ -102,6 +108,16 @@ test.beforeEach(async ({ page }) => {
   await page.goto('/');
   await page.getByText('sample.lua', { exact: true }).first().click({ timeout: 8000 });
   await expect(page.locator('.cm-content').first()).toContainText('local item');
+});
+test('semantic highlighting recolors references after an unsaved edit', async ({ page }) => {
+  const editor = page.locator('.cm-content').first();
+  await expect(editor.locator('[data-lua-token="variable"]')).toHaveText('item');
+  await editor.focus();
+  await page.keyboard.press('Control+a');
+  await page.keyboard.insertText('local item = function() end\nprint("separator")\nprint(item)');
+  const ref = editor.locator('[data-lua-token="function"]');
+  await expect(ref).toHaveText('item');
+  await expect(ref).toHaveCSS('color', 'rgb(220, 220, 170)');
 });
 test('cancel close keeps the draft and save on close writes once', async ({ page }) => {
   const editor = page.locator('.cm-content').first();

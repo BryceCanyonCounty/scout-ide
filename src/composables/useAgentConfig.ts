@@ -92,7 +92,6 @@ interface PersistedConfig {
   byokModels: Partial<Record<ByokProvider, string>>;
   customBaseUrl: string;
   mcpUrl: string;
-  executionMode: 'build' | 'plan';
   thinkingMode: 'fast' | 'deep';
   disabledSkills: string[];
 }
@@ -105,7 +104,6 @@ const defaultPersisted: PersistedConfig = {
   byokModels: {},
   customBaseUrl: '',
   mcpUrl: 'http://localhost:3001/mcp',
-  executionMode: 'build',
   thinkingMode: 'fast',
   disabledSkills: [],
 };
@@ -124,7 +122,6 @@ function loadConfig(): PersistedConfig {
     };
     fallBack('mode', cfg.mode === 'slm' || cfg.mode === 'byok');
     fallBack('slmModel', cfg.slmModel === 'scout-1' || cfg.slmModel === 'scout-1-lite');
-    fallBack('executionMode', cfg.executionMode === 'build' || cfg.executionMode === 'plan');
     fallBack('thinkingMode', cfg.thinkingMode === 'fast' || cfg.thinkingMode === 'deep');
     fallBack('customBaseUrl', typeof cfg.customBaseUrl === 'string');
     fallBack('mcpUrl', typeof cfg.mcpUrl === 'string');
@@ -278,7 +275,6 @@ watch(
     byokModels: agentConfig.byokModels,
     customBaseUrl: agentConfig.customBaseUrl,
     mcpUrl: agentConfig.mcpUrl,
-    executionMode: agentConfig.executionMode,
     thinkingMode: agentConfig.thinkingMode,
     disabledSkills: agentConfig.disabledSkills,
   }),

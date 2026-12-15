@@ -1,7 +1,7 @@
 [package]
 name = "scout-ide"
 default-run = "scout-ide"
-version = "0.2.0"
+version = "0.2.1"
 description = "Scout IDE (by BCC Scripts · RedLookup Family) — RedM-first AI IDE, HMR Workbench, and Cfx.re Agent Harness"
 authors = ["BCC Scripts / BryceCanyonCounty"]
 homepage = "https://github.com/BryceCanyonCounty/scout-ide"

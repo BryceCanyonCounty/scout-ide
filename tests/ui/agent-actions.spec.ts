@@ -204,15 +204,23 @@ test.beforeEach(async ({ page }) => {
           context: p.includes('/server') ? 'server' : 'client',
         }))
       const historyEnabled = new Map<string, boolean>()
+      const checkpoints = new Map<string, { id: string; path: string; expected: string | null; undone: boolean; tool: string; timestamp: string }>()
       const removed = new Set<string>()
       let id = 0
       Object.assign(window, {
         __TAURI_INTERNALS__: {
           metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
-          transformCallback: () => ++id,
+          transformCallback: (callback: unknown) => {
+            Reflect.set(window, 'trial-callback-' + ++id, callback)
+            return id
+          },
           unregisterCallback: () => {},
           invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
             switch (cmd) {
+              case 'plugin:event|listen':
+                if (args.event === 'scout-agent-event')
+                  Reflect.set(window, 'trial-scout-event', Reflect.get(window, 'trial-callback-' + args.handler))
+                return args.handler
               case 'launch_folder_cmd':
                 return root
               case 'scan_workspace':
@@ -244,7 +252,20 @@ test.beforeEach(async ({ page }) => {
                   .filter((f) => f.path.startsWith(path(String(args.rootPath)) + '/'))
                   .map((f) => ({ ...f, name: f.path.split('/').pop() }))
               case 'list_checkpoints_cmd':
-                return history.map((h) => ({ id: h.id, path: h.paths[0], tool: 'studio', undone: false }))
+                return [...checkpoints.values(), ...history.map((h) => ({ id: h.id, path: h.paths[0], tool: 'studio', undone: false }))]
+              case 'get_checkpoint_diff_cmd': {
+                const cp = checkpoints.get(String(args.checkpointId))!
+                return { ...cp, before_content: cp.expected ?? '', after_content: files[cp.path] }
+              }
+              case 'revert_checkpoint_cmd':
+              case 'undo_scout_change_cmd': {
+                const cp = checkpoints.get(String(args.checkpointId))!
+                if (cp.expected === null) delete files[cp.path]
+                else files[cp.path] = cp.expected
+                cp.undone = true
+                persist()
+                return cmd === 'revert_checkpoint_cmd' ? cp.path : { path: cp.path, undone_ids: [cp.id] }
+              }
               case 'undo_studio_cmd': {
                 const batch = history[0]
                 if (
@@ -363,6 +384,11 @@ test.beforeEach(async ({ page }) => {
                     after: Object.fromEntries(edits.map((e) => [path(e.path), e.content])),
                   })
                 }
+                const timestamp = new Date().toISOString()
+                if (args.reviewKind === 'scout') edits.forEach((edit, i) => {
+                  const id = 'cp-' + i
+                  checkpoints.set(id, { id, path: edit.path, expected: edit.expected, undone: false, tool: 'review', timestamp })
+                })
                 for (const e of edits) files[path(e.path)] = e.content
                 disk.commits.push(edits.map((e) => path(e.path)))
                 persist()
@@ -371,8 +397,27 @@ test.beforeEach(async ({ page }) => {
                   id: 'cp-' + i,
                   existed: e.expected !== null,
                   tool: 'review',
-                  timestamp: new Date().toISOString(),
+                  timestamp,
                 }))
+              }
+              case 'manage_chat': {
+                if (historyEnabled.get(String(args.workspaceRoot)) === false) return null
+                const key = 'chats-' + args.scope
+                const records = JSON.parse(sessionStorage.getItem(key) || '{}')
+                const action = args.action as { action: string; id: string; prompt: string; title: string; search: string }
+                const { id } = action
+                if (action.action === 'open') return records[id].turns
+                if (action.action === 'list') return Object.keys(records).map(id => ({
+                  id, preview: records[id].title, turns: records[id].turns.length, updated_at: new Date().toISOString(),
+                })).filter(r => r.preview.includes(action.search))
+                if (action.action === 'save') {
+                  records[id] ??= { title: action.prompt, turns: [] }
+                  records[id].turns.push(action)
+                }
+                if (action.action === 'delete') delete records[id]
+                if (action.action === 'rename') records[id].title = action.title
+                sessionStorage.setItem(key, JSON.stringify(records))
+                return true
               }
               case 'chat_history_preference_cmd': {
                 const key = String(args.workspaceRoot)
@@ -435,11 +480,10 @@ test.beforeEach(async ({ page }) => {
 test.afterEach(() => {
   if (tmp) rmSync(tmp, { recursive: true, force: true, maxRetries: 6 })
 })
-const ask = async (page: Page, text: string, mode: 'Build' | 'Plan') => {
+const ask = async (page: Page, text: string, mode: 'Build' | 'Plan' | 'Auto') => {
   const box = page.getByLabel('Message to Scout')
   await expect(box).toBeVisible()
-  const control = page.getByRole('button', { name: /^(?:Build|Plan) mode:/ })
-  if (!(await control.getAttribute('aria-label'))?.startsWith(mode)) await control.click()
+  await page.getByRole('group', { name: 'Scout mode' }).getByRole('button', { name: mode, exact: true }).click()
   await box.fill(text)
   await page.getByRole('button', { name: 'Send', exact: true }).click()
 }
@@ -465,7 +509,7 @@ if (liveModel)
     const path = root + '/tax-office/client.lua'
     await open(page, 'tax-office · client.lua')
     const before = (await disk(page)).files
-    await expect(page.getByLabel('Review before writing')).toBeChecked()
+    await expect(page.getByRole('group', { name: 'Scout mode' }).getByRole('button', { name: 'Build' })).toHaveAttribute('aria-pressed', 'true')
     await expect(page.getByLabel('Message to Scout')).toBeVisible()
     const expectedBuild =
       buildMatch === 'v5'
@@ -517,6 +561,173 @@ if (liveModel)
     expect(result.evidence.checks.map((c) => c.passed)).toEqual([true])
     await captureStep(page, 'model-applied-' + (buildMatch || 'local'))
   })
+
+for (const [theme, width] of [['light', 240], ['dark', 380]] as const) {
+  test(`Scout composer fits the ${width}px ${theme} dock`, async ({ page }) => {
+    await page.addInitScript(({ theme, width }) => {
+      localStorage.setItem('scout-ide:prefs:v1', JSON.stringify({ theme }))
+      localStorage.setItem('scout_ide_layout_v1', JSON.stringify({ rightDockWidth: width }))
+      window.panelTrial = async () => ({ reply: 'Ready', traces: [], checkpoints: [], edited_files: [] })
+    }, { theme, width })
+    await page.reload()
+    await open(page, 'bakery · client.lua')
+    const picker = page.getByRole('group', { name: 'Scout mode' })
+    await expect(picker.getByText('Build')).toHaveAttribute('aria-pressed', 'true')
+    await picker.getByText('Auto').focus()
+    await page.keyboard.press('Space')
+    await expect(picker.getByText('Auto')).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.locator('.model-label')).toContainText('Scout 1')
+    const panel = page.locator('.agent-shell')
+    expect(Math.abs((await panel.boundingBox())!.width - width)).toBeLessThan(4)
+    await expect(panel.getByRole('heading', { name: 'How can I help?' })).toBeInViewport()
+    await expect(panel.locator('.thread')).toHaveJSProperty('scrollTop', 0)
+    await expect(panel.locator('.empty-links')).toBeInViewport({ ratio: 1 })
+    await expect(panel.locator('.agent-target > summary')).toContainText('context')
+    for (const part of ['.agent-header', '.mode-picker', '.composer-card', '.composer-bar', '.thread']) {
+      expect(await panel.locator(part).evaluate(el => el.scrollWidth - el.clientWidth), part).toBeLessThanOrEqual(1)
+    }
+    if (process.env.SCOUT_SCREENSHOTS)
+      await panel.screenshot({ path: `output/playwright/creator/scout-panel-${theme}.png`, animations: 'disabled' })
+  })
+}
+
+test('Scout keeps long tool results and permission controls readable in a narrow dock', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('scout_ide_layout_v1', JSON.stringify({ rightDockWidth: 240 }))
+    localStorage.setItem('scout-ide:prefs:v1', JSON.stringify({ theme: 'light' }))
+    window.panelTrial = async () => {
+      const send = Reflect.get(window, 'trial-scout-event')
+      const trace = { tool: 'read_file', ok: true, summary: 'Read the purchase handler in bakery/server/transactions/checkout.lua' }
+      send({ payload: { kind: 'tool_done', ...trace, message: trace.summary } })
+      send({ payload: { kind: 'approval', tool: 'reload', message: 'Reload bakery on the test server?' } })
+      const allowed = await new Promise(resolve => Reflect.set(window, 'finishPermission', resolve))
+      return { reply: allowed ? 'Allowed' : 'Denied', traces: [trace], checkpoints: [], edited_files: [] }
+    }
+  })
+  await page.reload()
+  await open(page, 'bakery · client.lua')
+  await page.evaluate(() => {
+    const api = Reflect.get(window, '__TAURI_INTERNALS__')
+    const original = api.invoke
+    api.invoke = (cmd: string, args: Record<string, unknown>) => {
+      if (cmd !== 'answer_scout_approval_cmd') return original(cmd, args)
+      Reflect.get(window, 'finishPermission')(args.allow)
+      return true
+    }
+  })
+  await ask(page, 'Check the checkout handler', 'Build')
+  const approval = page.getByRole('alertdialog')
+  await expect(approval.getByText('Allow', { exact: true })).toBeInViewport({ ratio: 1 })
+  await expect(page.locator('.live-stop')).toBeInViewport({ ratio: 1 })
+  await captureStep(page, 'scout-permission')
+  await approval.getByText('Deny', { exact: true }).click()
+  await expect(page.getByText('Denied', { exact: true })).toBeVisible()
+  await page.locator('.tool-summary').click()
+  const result = page.locator('.tl-msg')
+  await expect(result).toContainText('transactions/checkout.lua')
+  expect(await result.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  expect(await page.locator('.thread').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+})
+
+test('Workspace restores Auto and Plan across restarts and keeps Auto across scripts', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.panelTrial = async request => {
+      const { execution_mode, history } = request as { execution_mode: string; history: { content: string }[] }
+      const path = Object.keys(window.trialDisk.files).find(p => p.endsWith('/counter/button.lua'))!
+      return {
+        proposed: execution_mode === 'auto' ? [{ path, expected: window.trialDisk.files[path], content: 'if then' }] : [],
+        edited_files: [], checkpoints: [], traces: [], provider_used: 'fixture',
+        reply: history.length ? 'Resumed ' + history[0].content : 'First answer',
+      }
+    }
+  })
+  await page.reload()
+  await open(page, 'counter · button.lua')
+  await ask(page, 'Prepare an edit to button.lua', 'Auto')
+  await expect(page.locator('.turn-assistant').last()).toContainText('Auto stopped before saving')
+  expect((await disk(page)).commits).toEqual([])
+  await page.reload()
+  await open(page, 'counter · button.lua')
+  const modes = page.getByRole('group', { name: 'Scout mode' })
+  await expect(modes.getByText('Auto')).toHaveAttribute('aria-pressed', 'true')
+  await open(page, 'bakery · client.lua')
+  await expect(modes.getByText('Auto')).toHaveAttribute('aria-pressed', 'true')
+  await captureStep(page, 'scout-auto')
+  await open(page, 'counter · button.lua')
+  await ask(page, 'Explain this button', 'Plan')
+  await expect(page.locator('.turn-assistant').last()).toContainText('First answer')
+  await page.reload()
+  await open(page, 'counter · button.lua')
+  await page.getByLabel('Chat history', { exact: true }).click()
+  await page.getByRole('dialog', { name: 'Chat history' }).getByText('Explain this button').click()
+  await expect(modes.getByText('Plan')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('.turn-assistant').last()).toContainText('First answer')
+  await ask(page, 'Continue', 'Plan')
+  await expect(page.locator('.turn-assistant').last()).toContainText('Resumed Explain this button')
+})
+
+test('Restoring from a comparison also updates the active Scout turn', async ({ page }) => {
+  await open(page, 'bakery · client.lua')
+  const before = (await disk(page)).files
+  await ask(page, 'Change bread to $3 everywhere. Leave coffee the same.', 'Auto')
+  await page.getByText('See Changes', { exact: true }).first().click()
+  await captureStep(page, 'scout-compare')
+  await page.getByRole('button', { name: 'Revert Changes', exact: true }).click()
+  await expect(page.locator('.edit-tag')).toHaveText(['Undone', 'Edited'])
+  await expect(page.getByText('See Changes', { exact: true })).toHaveCount(1)
+  await page.getByText('Undo this turn').click()
+  await expect(page.locator('.edit-tag')).toHaveText(['Undone', 'Undone'])
+  expect((await disk(page)).files).toEqual(before)
+})
+
+test('Auto saves a checked batch and reopens its undo cards from chat history', async ({ page }) => {
+  await open(page, 'bakery · client.lua')
+  const before = (await disk(page)).files
+  await ask(page, 'Change bread to $3 everywhere. Leave coffee the same.', 'Auto')
+  await expect(page.getByText('Undo this turn')).toBeVisible()
+  await captureStep(page, 'scout-checkpoints')
+  await expect(review(page)).toHaveCount(0)
+  expect((await disk(page)).commits[0]).toHaveLength(2)
+  await page.getByLabel('New chat', { exact: true }).click()
+  await page.getByLabel('Chat history', { exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: /^(Chat history|File history|History settings)$/ })
+  await captureStep(page, 'chat-history')
+  await dialog.getByRole('button', { name: 'File changes' }).click()
+  const changes = dialog.getByRole('region', { name: 'File checkpoints' })
+  await expect(changes.getByText('config.lua')).toBeVisible()
+  await expect(changes.getByText('client.lua')).toBeVisible()
+  await captureStep(page, 'scout-file-history')
+  await changes.getByLabel('Search file changes').fill('CONFIG')
+  await expect(changes.getByText('client.lua')).toHaveCount(0)
+  await changes.getByText('config.lua').click()
+  await expect(page.getByText('Before this change', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Back to Editor' }).click()
+  await page.getByLabel('Chat history', { exact: true }).click()
+  await dialog.getByRole('button', { name: /^Rename Change bread/ }).click()
+  await dialog.getByLabel('Chat title').fill('Bread prices')
+  await dialog.getByText('Save', { exact: true }).click()
+  await dialog.getByLabel('Search chats').fill('Bread')
+  await dialog.getByText('Bread prices').click()
+  await page.getByText('Undo this turn').click()
+  await expect(page.locator('.edit-tag')).toHaveText(['Undone','Undone'])
+  expect((await disk(page)).files).toEqual(before)
+  await page.getByLabel('Chat history', { exact: true }).click()
+  await dialog.getByRole('button', { name: 'File changes' }).click()
+  await expect(dialog).toContainText('No restorable saves yet')
+  await dialog.getByRole('button', { name: 'Chats', exact: true }).click()
+  await dialog.getByRole('button', { name: 'History settings', exact: true }).click()
+  await expect(dialog).toContainText(root + '/bakery')
+  await captureStep(page, 'scout-history-settings')
+  await dialog.getByRole('checkbox').uncheck()
+  await dialog.getByText('Back to chats').click()
+  await expect(dialog).toContainText('Saving and recall are off')
+  await dialog.getByRole('button', { name: 'History settings', exact: true }).click()
+  await dialog.getByRole('checkbox').check()
+  await dialog.getByText('Back to chats').click()
+  await dialog.getByLabel('Delete Bread prices').click()
+  await dialog.getByText('Delete chat', { exact: true }).click()
+  await expect(dialog).toContainText('No saved chats')
+})
 
 for (const [script, item] of [
   ['bakery', 'bread'],
@@ -646,6 +857,7 @@ test('Scout fixes a named event check through a reviewed one-line edit', async (
 })
 test('Review retests selected hunks and rejects a later dependency change', async ({ page }) => {
   await page.addInitScript(() => {
+    localStorage.setItem('scout-ide:prefs:v1', JSON.stringify({ theme: 'light' }))
     window.panelTrial = async (request) => {
       const history = (request as { history?: unknown[] }).history
       if (history?.length) {
@@ -701,6 +913,7 @@ test('Review retests selected hunks and rejects a later dependency change', asyn
   await check.click()
   await expect(dlg).toContainText('Lua file checks passed')
   await expect(dlg).toContainText('Check failed or unavailable')
+  await captureStep(page, 'review-checks-light')
   await expect(dlg.getByRole('button', { name: 'Apply despite warnings to 1 file' })).toBeVisible()
   await hunks.first().check()
   await hunks.last().uncheck()
