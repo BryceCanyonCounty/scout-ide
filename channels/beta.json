@@ -1,22 +1,22 @@
 {
-  "version": "0.2.0",
-  "notes": "# Scout IDE 0.2.0 beta for Windows x64\r\n\r\nBuild a shop in Guided Studio, test both buyers locally and review the generated files before saving. Find the editable [River Bakery example](https://github.com/BryceCanyonCounty/scout-ide/tree/main/examples) in the repository. Use the setup EXE for a per-user installation or the MSI for managed deployment.\r\n\r\nThis beta adds client and server debugging, workspace plugin permissions, purchase recovery, optional Studio v5 installation with rollback, and a downloadable RedLookup cache. AI edits require review. Test changes on a private server with backups. Framework integrations depend on your installed versions.\r\n\r\n[Setup, compatibility and troubleshooting](https://github.com/BryceCanyonCounty/scout-ide/blob/main/docs/beta.md)",
-  "pub_date": "2026-12-13T23:12:33.347Z",
+  "version": "0.2.1",
+  "notes": "# Scout IDE 0.2.1 beta for Windows x64\r\n\r\nThis patch improves Lua highlighting and makes Scout edits easier to inspect and undo.\r\n\r\n- **Lua highlighting** distinguishes functions, parameters, globals and fields as you type. Scout uses a compatible local Lua Language Server when available and keeps built-in coloring otherwise.\r\n- **Plan, Build and Auto** replace the locked review checkbox. Plan is read-only. Build opens a review before saving. Auto can save checked edits immediately with rollback checkpoints. Each workspace remembers your choice and starts in Build by default.\r\n- **History** lets you search, resume, rename and delete saved chats. Switch to **File changes** to compare a checkpoint with the current file. Deleting a chat leaves your files and checkpoints intact.\r\n- **Change review** shows selected lines, Lua checks and simulation results together. Tool output wraps in narrow panels. You can undo individual files or a whole turn.\r\n\r\nUse the setup EXE for a per-user installation or the MSI for managed deployment. Keep the same installer type when upgrading.\r\n\r\n[Setup guide](https://github.com/BryceCanyonCounty/scout-ide/blob/v0.2.1/docs/beta.md) · [Editor and Scout guide](https://github.com/BryceCanyonCounty/scout-ide/blob/v0.2.1/docs/workbench.md)",
+  "pub_date": "2026-12-15T06:28:27.520Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURDVLVlBPajdONFIvNEV5Zkl6SStLczNvUDk3QXQ4Sm0xZTQyMmFIYStjNm5tTXc1ZFcxalpZVGJ0MlhWQ1pGQVp3QUlnTG1EWTJYWXExTFIwSTM3ejRyYU9rMWF0aWdnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MjAzNTUwCWZpbGU6U2NvdXQgSURFXzAuMi4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMAo3VGUxaTh0cXNDbkxIQlZRSDBiUlJJQno1SityeVV4NjRkaHZZT3BOK3hKM3JHcHRXWHBuRzZCUDZ3WTN4SjVQSE05eHRZZGx5VDhWRVUzSjBYM2VBUT09Cg==",
-      "url": "https://github.com/BryceCanyonCounty/scout-ide/releases/download/v0.2.0/Scout.IDE_0.2.0_x64-setup.exe",
-      "sha256": "91574b3cee4bd8b940ee7f41591e703d0a5906546aef36329c3e965858711bc5"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURDVLVlBPajdONGJ5elYvanVNQmQwUTM4bnhqNE1obU5SeWY5TG5sTW1lWjBJdisvWFFYeEUyMW95WFRmVGNSSHAyaU53Yk9qTlZsczFlVWpNTDBLbE9pd2JZa0E3Z2dFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzE2MTA1CWZpbGU6U2NvdXQgSURFXzAuMi4xX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMQpXY01tbG9GSnRCU1pCaGQyNzhFQlVsNitJb3kwTmw1TnpqUDZkb29YWWgwVUZpV2dzOEY2cTRMZVRoMUdvRlBTdFYzei9yWW1zejZMZVgzcjhqYzNCZz09Cg==",
+      "url": "https://github.com/BryceCanyonCounty/scout-ide/releases/download/v0.2.1/Scout.IDE_0.2.1_x64-setup.exe",
+      "sha256": "0d06a3680fad5f65922964db545642409988f5f85ee4e6888e8dcb711b3f35b4"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURDVLVlBPajdONFIvNEV5Zkl6SStLczNvUDk3QXQ4Sm0xZTQyMmFIYStjNm5tTXc1ZFcxalpZVGJ0MlhWQ1pGQVp3QUlnTG1EWTJYWXExTFIwSTM3ejRyYU9rMWF0aWdnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MjAzNTUwCWZpbGU6U2NvdXQgSURFXzAuMi4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMAo3VGUxaTh0cXNDbkxIQlZRSDBiUlJJQno1SityeVV4NjRkaHZZT3BOK3hKM3JHcHRXWHBuRzZCUDZ3WTN4SjVQSE05eHRZZGx5VDhWRVUzSjBYM2VBUT09Cg==",
-      "url": "https://github.com/BryceCanyonCounty/scout-ide/releases/download/v0.2.0/Scout.IDE_0.2.0_x64-setup.exe",
-      "sha256": "91574b3cee4bd8b940ee7f41591e703d0a5906546aef36329c3e965858711bc5"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURDVLVlBPajdONGJ5elYvanVNQmQwUTM4bnhqNE1obU5SeWY5TG5sTW1lWjBJdisvWFFYeEUyMW95WFRmVGNSSHAyaU53Yk9qTlZsczFlVWpNTDBLbE9pd2JZa0E3Z2dFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzE2MTA1CWZpbGU6U2NvdXQgSURFXzAuMi4xX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMQpXY01tbG9GSnRCU1pCaGQyNzhFQlVsNitJb3kwTmw1TnpqUDZkb29YWWgwVUZpV2dzOEY2cTRMZVRoMUdvRlBTdFYzei9yWW1zejZMZVgzcjhqYzNCZz09Cg==",
+      "url": "https://github.com/BryceCanyonCounty/scout-ide/releases/download/v0.2.1/Scout.IDE_0.2.1_x64-setup.exe",
+      "sha256": "0d06a3680fad5f65922964db545642409988f5f85ee4e6888e8dcb711b3f35b4"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURDVLVlBPajdONGRvOU9OT1F1NzhLQWJNMjhPRlFURmR4eVRFZzJBUmNENTFYZjM1MVNJS2FFZ0w4amlEdEN4ak52NGliT24vR3ZlM2NlNDJQWEx1azlaNm53R3BVT0FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MjAzNTUwCWZpbGU6U2NvdXQgSURFXzAuMi4wX3g2NF9lbi1VUy5tc2kJdmVyc2lvbjowLjIuMAoxN3hzdW9QQTV2cWRvKzNKZXF2N1VpTDdQNk5qZVhSSmtEL1NrSXlYN0dnWXJxRlRhTDI3MlFlb3dVQzFnMzFSYm5LRDhpa3VpcVJzbmFVcjBXa0tDQT09Cg==",
-      "url": "https://github.com/BryceCanyonCounty/scout-ide/releases/download/v0.2.0/Scout.IDE_0.2.0_x64_en-US.msi",
-      "sha256": "c20fc74b065e9db1e49763e3f484be169cae61195a2b74be18cef5b7ead4fb17"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURDVLVlBPajdONFZuUTMySFE3R1NId3l6NmxWUjBlRjhJalgvRHVvWGE4VFRqMEVnUmFDcVQvZEliZlk4OWZjNTR6YXdPQVZlOWc3ejBCbTN5T043a2xXUU9hbDdiSUFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzE2MTA1CWZpbGU6U2NvdXQgSURFXzAuMi4xX3g2NF9lbi1VUy5tc2kJdmVyc2lvbjowLjIuMQo5UStYSFNjZ041TXFlaVB1cDNuMkhZdC82dWJTbVl0VmUxZVhyQ1E3MnBCUG5VKzU5a1lnaGNyRFlKeTBieGhGWkFkMlMwRHltYURGV3FCcU9OVThCQT09Cg==",
+      "url": "https://github.com/BryceCanyonCounty/scout-ide/releases/download/v0.2.1/Scout.IDE_0.2.1_x64_en-US.msi",
+      "sha256": "e30df23a77ded835fa6e68ce672ab95eb7ae54a43130b08a76966abacdb44d98"
     }
   }
 }
