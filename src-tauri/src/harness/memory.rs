@@ -1,3 +1,4 @@
+pub mod chats;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -478,7 +479,7 @@ impl MemoryEngine {
                 SELECT session_id, MAX(recorded_at) AS stamp, COUNT(*) AS turns, MIN(seq) AS first
                 FROM chat_turns WHERE workspace_key=?1 GROUP BY session_id ORDER BY stamp DESC LIMIT ?2
             )
-            SELECT g.session_id,g.stamp,g.turns,substr(json_extract(c.body,'$.prompt'),1,90)
+            SELECT g.session_id,g.stamp,g.turns,coalesce(json_extract(c.body,'$.title'),substr(json_extract(c.body,'$.prompt'),1,90))
             FROM groups_by_id g JOIN chat_turns c ON c.seq=g.first")?;
         let rows = sql.query_map(
             params![Self::workspace_key(workspace_root), limit as i64],
@@ -552,7 +553,7 @@ impl MemoryEngine {
         {
             let conn = self.conn.lock().unwrap();
             let Ok(mut sql) = conn.prepare(
-                "SELECT body FROM chat_turns WHERE workspace_key=?1 AND
+                "SELECT body FROM chat_turns WHERE workspace_key=?1 AND coalesce(json_extract(body,'$.mode'),'build') != 'plan' AND
                  (instr(lower(json_extract(body,'$.prompt')),?2)>0 OR instr(lower(json_extract(body,'$.reply')),?2)>0)
                  ORDER BY seq DESC LIMIT ?3") else { return vec![] };
             let Ok(rows) = sql.query_map(

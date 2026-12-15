@@ -82,39 +82,36 @@ async function save() {
   </details>
 </template>
 <style scoped>
-.example {
-  margin-top: 8px;
-  font-size: 12px;
-  line-height: 1.5;
+.example { font:400 12px/1.5 var(--sans); color:var(--text2); }
+summary { padding:7px 0; cursor:pointer; color:var(--text3); }
+summary:hover { color:var(--text); }
+label { display:block; margin:12px 0; }
+label:has(input) { display:flex; gap:8px; align-items:flex-start; cursor:pointer; }
+input { flex:none; accent-color:var(--acc); margin:3px 0 0; }
+p { margin:4px 0; color:var(--text3); }
+textarea, select, button, pre {
+  display:block;
+  width:100%;
+  margin-top:6px;
+  padding:8px;
+  color:var(--text);
+  background:var(--surface);
+  border:1px solid var(--line2);
+  border-radius:8px;
+  font:inherit;
 }
-summary {
-  cursor: pointer;
-  color: var(--text-2);
-}
-label {
-  display: block;
-  margin: 8px 0;
-}
-textarea,
-select,
-button {
-  display: block;
-  width: 100%;
-  padding: 5px;
-  color: var(--text-1);
-  background: var(--bg-0);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-}
-button:disabled {
-  opacity: 0.5;
-}
+textarea { resize:vertical; min-height:72px; }
+select, button { cursor:pointer; }
+button { font-weight:550; background:var(--chip); }
+button:enabled:hover { border-color:var(--accent-ink); }
+button:disabled { opacity:.5; cursor:default; }
 pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  max-height: 240px;
-  overflow: auto;
-  padding: 6px;
-  background: var(--bg-0);
+  white-space:pre-wrap;
+  user-select:text;
+  max-height:220px;
+  overflow:auto;
+  background:var(--code);
+  font:11px/1.55 var(--mono);
 }
+:focus-visible { outline:2px solid var(--accent-ink); outline-offset:1px; }
 </style>

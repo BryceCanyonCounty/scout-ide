@@ -161,7 +161,8 @@ function lineCount(n: number, what: string) {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  padding: 7px 14px;
+  padding: 10px 14px;
+  flex-wrap: wrap;
   background: var(--bar);
   border-bottom: 1px solid var(--line);
 }
@@ -171,7 +172,10 @@ function lineCount(n: number, what: string) {
   align-items: center;
   gap: 8px;
 }
-.diff-icon { color: var(--acc); }
+.diff-left { flex-wrap:wrap; min-width:0; }
+.diff-left strong, .diff-labels { overflow-wrap:anywhere; }
+.diff-actions { margin-left:auto; flex-wrap:wrap; }
+.diff-icon { color:var(--text3); }
 .diff-labels {
   display: inline-flex;
   align-items: center;
@@ -205,9 +209,9 @@ function lineCount(n: number, what: string) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 10px;
-  border-radius: 7px;
-  font-size: 11.5px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
@@ -221,7 +225,8 @@ function lineCount(n: number, what: string) {
   border: 1px solid var(--line2);
   color: var(--text);
 }
-.btn-back:hover { border-color: var(--acc-border); }
+.btn-back:hover { background:var(--chip); }
+.btn-revert:hover { border-color:var(--warn); }
 .btn-revert:focus-visible,
 .btn-back:focus-visible {
   outline: 2px solid var(--acc);
@@ -248,8 +253,8 @@ function lineCount(n: number, what: string) {
   padding: 0 12px 0 6px;
   white-space: pre;
 }
-.row-add { background: rgba(111, 185, 138, 0.14); }
-.row-del { background: rgba(240, 138, 138, 0.14); }
+.row-add { background:var(--ok-bg); }
+.row-del { background:var(--err-bg); }
 .ln {
   text-align: right;
   padding-right: 10px;
@@ -264,6 +269,6 @@ function lineCount(n: number, what: string) {
 }
 .row-add .sig { color: var(--ok); }
 .row-del .sig { color: var(--err); }
-.code { color: var(--text); }
+.code { color:var(--text); user-select:text; }
 .mono { font-family: var(--mono); font-size: 12.5px; }
 </style>

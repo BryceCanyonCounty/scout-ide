@@ -1,4 +1,4 @@
-Scout IDE · Windows · 0.2.0
+Scout IDE · Windows · 0.2.1
 MIT License
 
 Copyright (c) 2026 BCC Scripts / BryceCanyonCounty

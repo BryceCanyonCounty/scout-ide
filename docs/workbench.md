@@ -4,6 +4,8 @@ Open a workspace in the Windows app. Press **Ctrl+Shift+P** to find commands. Tr
 
 ## Work on a Lua resource
 
+The desktop editor starts the local Lua Language Server (LuaLS) when you open a Lua file in a workspace. The main editor, split pane and Studio disk editor use its classifications for functions, parameters, globals, fields and annotated types. After a short typing pause, Scout sends your unsaved buffer to the same local process used for references and rename. Browser sessions and desktop sessions without a compatible server keep the built-in syntax colors.
+
 1. Use **Show Symbols** to search indexed functions, events, SQL and native calls. The index uses source patterns, manifest metadata and a local cache. It skips files over 300,000 bytes. Changes in the workspace refresh the index. If a dirty file also changes on disk, Scout asks which version to keep.
 2. Place the cursor on an identifier for **Find Lua References**. Save all files before **Rename Lua Symbol**. Scout looks for Lua Language Server at `SCOUT_LUA_LS`, on `PATH`, then in installed VS Code extensions. Set the environment variable to the absolute executable path outside your workspace and restart Scout to override discovery.
 3. Review the changes. Clear a checkbox to omit a hunk. **Check selected Lua** tests the selected result before **Apply** writes files. After a partial rename, check for remaining uses of the old name. A file that changed since the preview needs a fresh review.
@@ -36,7 +38,9 @@ Scout scopes drafts and evidence to the selected resource. Open the context deta
 
 Try asking “Change bread to $3 everywhere. Leave coffee the same.” For a recognized quote, Scout checks the display and reply, then changes a temporary setting to check the link. For “Exactly $5 gets rejected” look for the $4, $5 and $6 results with the same quote. These guided checks use local operations where the script shape is recognized. They do not measure the language model's general accuracy. See the [evaluation record](evaluation/README.md).
 
-In a workspace, Build mode enables **Review before writing** by default. Proposed file writes stay in memory until you apply them. Scout reads the proposed version during the turn and preserves the original for comparison. Cancel or discard to skip the writes. Live actions that depend on pending files must wait until those files are saved.
+Choose a mode in the message box. **Plan** leaves files unchanged. **Build** opens the proposed changes for review so you can apply or discard them. **Auto** saves the full batch after Lua checks and any applicable F5 expectation pass. Failed checks, unsaved conflicts and stale files stop the write. Scout remembers your selection on this device for each workspace folder, including Auto. Switching scripts or reopening the folder keeps that choice. A new workspace starts in Build. Live actions still need their usual permissions.
+
+Use **See Changes** or **Undo** on a file card. **Undo this turn** restores multiple files in reverse order. Undoing an older edit also reverts later Scout edits to that file. Scout checks the disk copy before restoring it. Deleting a conversation leaves its file changes and rollback checkpoints intact.
 
 Local checks report Lua parsing, diagnostics, native checks and simulator results. Review failures before applying. Simulator success cannot establish that your framework exports, inventory, actual database or server behaved correctly. For game testing, use the companion and verify the expected result in the appropriate client or server log.
 
@@ -52,7 +56,11 @@ In **Settings → Models**, open **File details** and choose **Check installed f
 
 ### Manage saved chats
 
-In **Settings → Past chats**, choose the exact folder or script under **History for**. **Save and recall model chats on this device** controls Build history in Scout’s local database. Turning it off hides earlier turns, including legacy history in that folder. **Clear local history → Remove local turns** removes saved database turns for that selection. It leaves open conversations, notes and old project files alone. Keeping a chat is separate from exporting a training example.
+Use **Chat history** beside **New chat** in the Scout panel to search, rename, delete or resume a saved conversation. Select the same folder or resource, model destination and project access setting to find its conversations. Scout saves completed messages and file checkpoint references locally. Attachments and unsent drafts are not restored. The browser preview keeps chats only until reload.
+
+In the desktop app, switch to **File changes** in Chat history to search restorable checkpoints by file, folder or source. Pick one to compare it with the current file on disk. **Tools → History** shows checkpoints across the workspace.
+
+Open **History settings** from Chat history to manage the current folder or script across all models and modes. In **Settings → Notes → Past chats**, choose the exact folder or script under **History for**. **Save and recall model chats on this device** controls all three modes. Turning it off hides earlier turns, including legacy history in that folder. **Clear local history → Remove local turns** removes saved database turns for that selection. It leaves open conversations, notes and old project files alone. Keeping a chat is separate from exporting a training example.
 
 **Settings → Notes** stores your facts and preferences in Scout’s local database. It also writes up to 100 project notes to `.scout/memory/MEMORY.md` in the selected folder. Scout updates an existing copy only if it still matches the database contents from before your change. If you edit that file by hand, Scout preserves it and continues saving the notes in the app. To resume automatic updates, move your edited copy to a safe location before the next project note change. Use `SCOUT.md` for instructions to be read on every chat.
 
@@ -104,5 +112,5 @@ Build `scout-verifier` through `test:templates` first. The agent panel tests use
 The [full desktop check](live-debugging.md#reproduce-the-desktop-test) adds a real RedM client, a separate local FXServer and Scout 1. The browser suite uses Chrome locally and Playwright Chromium in CI. It runs the built frontend with a simulated desktop connection. The template suite invokes generated callbacks with mocks through the Rust verifier. To also exercise a real installed LuaLS and an interactive Windows pseudoconsole, run the following command.
 
 ```powershell
-cargo test --locked --manifest-path src-tauri/Cargo.toml --features verifier --lib -- --ignored local_luals_references_and_rename real_shell_reads_workspace_and_resizes
+cargo test --locked --manifest-path src-tauri/Cargo.toml --features verifier --lib -- --ignored local_luals_references_and_rename local_luals_semantic_tokens real_shell_reads_workspace_and_resizes
 ```

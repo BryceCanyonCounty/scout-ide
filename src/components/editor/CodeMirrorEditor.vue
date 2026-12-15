@@ -46,17 +46,15 @@ import {
   type CompletionContext,
 } from '@codemirror/autocomplete';
 import {
-  StreamLanguage,
-  syntaxHighlighting,
-  HighlightStyle,
   bracketMatching,
   foldGutter,
   foldKeymap,
   indentOnInput,
 } from '@codemirror/language';
-import { lua } from '@codemirror/legacy-modes/mode/lua';
+import { luaLang } from './luaLanguage';
+import { luaSemantics } from './luaSemantics';
 import { setDiagnostics, lintGutter, type Diagnostic as CmDiagnostic } from '@codemirror/lint';
-import { tags as t } from '@lezer/highlight';
+import { syntaxExtForTheme } from './syntaxTheme';
 import type { Diagnostic, RedLookupEntry, SymbolResolution } from '@/composables/useBackend';
 import { prefs } from '@/composables/usePreferences';
 import { getShortcutKeys } from '@/composables/useKeybindings';
@@ -65,6 +63,7 @@ const props = withDefaults(
   defineProps<{
     modelValue: string;
     filePath: string;
+    workspaceRoot?: string | null;
     diagnostics: Diagnostic[];
     symbols: SymbolResolution[];
     wordWrap?: boolean;
@@ -112,6 +111,7 @@ const hostEl = ref<HTMLElement | null>(null);
 let view: EditorView | null = null;
 const langCompartment = new Compartment();
 const syntaxCompartment = new Compartment();
+const semanticsCompartment = new Compartment();
 const wrapCompartment = new Compartment();
 
 const setSymbolMapEffect = StateEffect.define<Map<string, RedLookupEntry | null>>();
@@ -329,40 +329,6 @@ function redmCompletionSource(context: CompletionContext) {
   };
 }
 
-const saloonDarkHighlight = HighlightStyle.define([
-  { tag: t.keyword, color: '#e76b6b', fontWeight: '600' },
-  { tag: [t.name, t.deleted, t.character, t.macroName, t.variableName, t.propertyName], color: '#ede8e1' },
-  { tag: [t.function(t.variableName), t.labelName], color: '#e0a44a' },
-  { tag: [t.color, t.constant(t.name), t.standard(t.name)], color: '#6fa8e8' },
-  { tag: [t.definition(t.name), t.separator, t.punctuation], color: '#d6d0c6' },
-  { tag: [t.typeName, t.className, t.number, t.changed, t.annotation, t.modifier, t.self, t.namespace], color: '#b48ce8' },
-  { tag: [t.operator, t.operatorKeyword], color: '#d6d0c6' },
-  { tag: [t.url, t.escape, t.regexp, t.link, t.special(t.string)], color: '#6fb98a' },
-  { tag: [t.meta, t.comment], color: '#8a837a', fontStyle: 'italic' },
-  { tag: t.string, color: '#9fd8ae' },
-  { tag: t.bool, color: '#e0a44a' },
-]);
-
-const parchmentLightHighlight = HighlightStyle.define([
-  { tag: t.keyword, color: '#b32d2d', fontWeight: '600' },
-  { tag: [t.name, t.deleted, t.character, t.macroName, t.variableName, t.propertyName], color: '#1e1b17' },
-  { tag: [t.function(t.variableName), t.labelName], color: '#8f5200', fontWeight: '500' },
-  { tag: [t.color, t.constant(t.name), t.standard(t.name)], color: '#1a569c' },
-  { tag: [t.definition(t.name), t.separator, t.punctuation], color: '#3d3730' },
-  { tag: [t.typeName, t.className, t.number, t.changed, t.annotation, t.modifier, t.self, t.namespace], color: '#6838a8' },
-  { tag: [t.operator, t.operatorKeyword], color: '#3d3730' },
-  { tag: [t.url, t.escape, t.regexp, t.link, t.special(t.string)], color: '#1d6b36' },
-  { tag: [t.meta, t.comment], color: '#6f675d', fontStyle: 'italic' },
-  { tag: t.string, color: '#1b6b38' },
-  { tag: t.bool, color: '#9c4e00', fontWeight: '600' },
-]);
-
-function syntaxExtForTheme(theme: 'dark' | 'light') {
-  return syntaxHighlighting(theme === 'light' ? parchmentLightHighlight : saloonDarkHighlight, {
-    fallback: true,
-  });
-}
-
 const scoutEditorTheme = EditorView.theme({
   '&': {
     height: '100%',
@@ -498,14 +464,6 @@ const scoutEditorTheme = EditorView.theme({
     backgroundImage: 'none !important',
     textDecoration: 'underline dotted var(--info)',
     textUnderlineOffset: '3px',
-  },
-});
-
-const luaLang = StreamLanguage.define({
-  ...lua,
-  languageData: {
-    commentTokens: { line: '--' },
-    closeBrackets: { brackets: ['(', '[', '{', "'", '"', '`'] },
   },
 });
 
@@ -851,6 +809,7 @@ onMounted(() => {
       highlightActiveLine(),
       highlightSelectionMatches(),
       syntaxCompartment.of(syntaxExtForTheme(prefs.theme)),
+      semanticsCompartment.of(luaSemantics(props.workspaceRoot, props.filePath)),
       wrapCompartment.of(props.wordWrap ? EditorView.lineWrapping : []),
       scoutEditorTheme,
       langCompartment.of(props.filePath.toLowerCase().endsWith('.lua')?luaLang:[]),
@@ -1044,6 +1003,11 @@ watch(
 );
 
 watch(()=>props.filePath,setLanguage);
+watch([() => props.workspaceRoot, () => props.filePath, () => prefs.theme], () => {
+  view?.dispatch({
+    effects: semanticsCompartment.reconfigure(luaSemantics(props.workspaceRoot, props.filePath)),
+  });
+});
 
 watch(
   () => prefs.theme,

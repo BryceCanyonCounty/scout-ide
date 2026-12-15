@@ -14,6 +14,7 @@ import { usePlugins } from '@/core/workspace/plugins';
 import { useLiveDebugger } from '@/core/workspace/live';
 import { forgetDocument } from '@/core/editor/documents';
 import { useWorkspaceWatch } from '@/core/workspace/watch';
+import { refreshCheckpoints } from '@/composables/useCheckpointHistory';
 import { useReview } from '@/core/workspace/useReview';
 import { useWorkspaceIndex } from '@/core/workspace/useIndex';
 import { defineAsyncComponent, computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
@@ -376,6 +377,7 @@ async function revertActiveCheckpointDiff() {
   try {
     const restoredPath = await backend.revertCheckpoint(cp.id);
     checkpointDiff.value = null;
+    void refreshCheckpoints();
     await reloadTabsFromDisk([restoredPath], 'Undoing the edit');
     await refreshWorkspace();
     showToast(`Put ${restoredPath.split(/[\\/]/).pop()} back the way it was.`);
@@ -5551,6 +5553,7 @@ onBeforeUnmount(() => {
                 ref="editorRef"
                 v-model="activeTab.content"
                 :file-path="activeTab.path"
+                :workspace-root="workspaceRoot"
                 :diagnostics="activeDiagnostics"
                 :symbols="activeSymbols"
                 :word-wrap="wordWrap"
@@ -5622,6 +5625,7 @@ onBeforeUnmount(() => {
                   :key="splitTab.id"
                   v-model="splitTab.content"
                   :file-path="splitTab.path"
+                  :workspace-root="workspaceRoot"
                   :diagnostics="[]"
                   :symbols="splitTab.id === activeTab.id ? activeSymbols : []"
                   :word-wrap="wordWrap"
@@ -6247,6 +6251,7 @@ onBeforeUnmount(() => {
       <div
         v-if="toastMsg"
         class="scout-toast"
+        :style="{ '--dock-space': rightDockOpen && rightTab === 'agent' && !mirrorLayout ? rightDockWidth + 'px' : '0px' }"
         :class="{ 'is-error': toastIsError }"
         :role="toastIsError ? 'alert' : 'status'"
         :aria-live="toastIsError ? 'assertive' : 'polite'"
@@ -7915,7 +7920,7 @@ onBeforeUnmount(() => {
 .scout-toast {
   position: fixed;
   bottom: 38px;
-  right: 18px;
+  right: calc(18px + var(--dock-space));
   left: auto;
   transform: none;
   display: inline-flex;
@@ -7930,7 +7935,7 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   z-index: 2600;
   pointer-events: none;
-  max-width: min(520px, calc(100vw - 36px));
+  max-width: min(520px, calc(100vw - 36px - var(--dock-space)));
 }
 .scout-toast span { overflow-wrap: anywhere; }
 .search-undo-row {

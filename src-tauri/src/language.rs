@@ -25,6 +25,7 @@ struct Server {
     messages: Receiver<Value>,
     sequence: i64,
     opened: HashSet<String>,
+    legend: Value,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -137,10 +138,24 @@ impl Server {
             _scratch: scratch,
             sequence: 0,
             opened: HashSet::new(),
+            legend: Value::Null,
         };
-        server.request("initialize",json!({"processId":std::process::id(),"rootUri":root_uri,
+        let init = server.request("initialize",json!({"processId":std::process::id(),"rootUri":root_uri,
             "workspaceFolders":[{"uri":root_uri,"name":"Scout"}],
-            "capabilities":{"workspace":{"workspaceEdit":{"documentChanges":false}},"general":{"positionEncodings":["utf-16"]}}}))?;
+            "capabilities":{
+                "workspace":{"workspaceEdit":{"documentChanges":false}},
+                "general":{"positionEncodings":["utf-16"]},
+                "textDocument":{"semanticTokens":{
+                    "requests":{"full":true},"formats":["relative"],
+                    "tokenTypes":["namespace","type","class","enum","interface","struct","typeParameter","parameter","variable","property","enumMember","event","function","method","macro","keyword","modifier","comment","string","number","regexp","operator","decorator"],
+                    "tokenModifiers":["declaration","definition","readonly","static","deprecated","abstract","async","modification","documentation","defaultLibrary","global"],
+                    "augmentsSyntaxTokens":true,"multilineTokenSupport":false,"overlappingTokenSupport":false
+                }}
+            }}))?;
+        let provider = &init["capabilities"]["semanticTokensProvider"];
+        if provider["full"] == true || provider["full"].is_object() {
+            server.legend = provider["legend"].clone();
+        }
         server.send(json!({"method":"initialized","params":{}}))?;
         server.send(json!({"method":"workspace/didChangeConfiguration","params":{"settings":{"Lua":{"runtime":{"version":"Lua 5.4"},"workspace":{"checkThirdParty":false},"telemetry":{"enable":false}}}}}))?;
         Ok(server)
@@ -171,14 +186,11 @@ impl Server {
             }
         }
     }
-    fn query(
-        &mut self,
-        path: PathBuf,
-        text: String,
-        position: Value,
-        rename: Option<String>,
-    ) -> Result<Value> {
-        if !path.starts_with(&self.root) || path.extension().and_then(|s| s.to_str()) != Some("lua")
+    fn sync_document(&mut self, path: PathBuf, text: String) -> Result<String> {
+        if !path.starts_with(&self.root)
+            || !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("lua"))
         {
             bail!("Open a Lua file inside the workspace.");
         }
@@ -188,6 +200,27 @@ impl Server {
         } else {
             self.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":self.sequence},"contentChanges":[{"text":text}]}}))?;
         }
+        Ok(uri)
+    }
+    fn semantic_tokens(&mut self, path: PathBuf, text: String) -> Result<Value> {
+        if self.legend.is_null() {
+            return Ok(Value::Null);
+        }
+        let uri = self.sync_document(path, text)?;
+        let result = self.request(
+            "textDocument/semanticTokens/full",
+            json!({"textDocument":{"uri":uri}}),
+        )?;
+        Ok(json!({"legend":self.legend,"data":result["data"]}))
+    }
+    fn query(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        position: Value,
+        rename: Option<String>,
+    ) -> Result<Value> {
+        let uri = self.sync_document(path, text)?;
         let mut params = json!({"textDocument":{"uri":uri},"position":position});
         let (method, field) = if let Some(name) = rename {
             params["newName"] = name.into();
@@ -236,6 +269,59 @@ impl Language {
     pub fn close(&self) {
         *self.0.lock().unwrap() = None;
     }
+    fn run(
+        &self,
+        root: String,
+        path: String,
+        query: impl FnOnce(&mut Server, PathBuf) -> Result<Value>,
+    ) -> Result<Value, String> {
+        let root = Path::new(&root).canonicalize().map_err(|e| e.to_string())?;
+        let path = Path::new(&path).canonicalize().map_err(|e| e.to_string())?;
+        if !path.starts_with(&root)
+            || !path.is_file()
+            || !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("lua"))
+        {
+            return Err("Open a Lua file inside the workspace.".into());
+        }
+        let mut slot = self.0.lock().unwrap();
+        if slot.as_ref().map(|s| &s.root) != Some(&root) {
+            *slot = Some(Server::open(root).map_err(|e| format!("{e:#}"))?);
+        }
+        let result = query(slot.as_mut().unwrap(), path);
+        if result.is_err() {
+            *slot = None;
+        }
+        result.map_err(|e| format!("{e:#}"))
+    }
+}
+#[tauri::command(async)]
+pub fn lua_close_document(state: State<'_, Language>, path: String) -> Result<(), String> {
+    let mut slot = state.0.lock().unwrap();
+    if let Some(server) = slot.as_mut() {
+        let path = Path::new(&path).canonicalize().map_err(|e| e.to_string())?;
+        let uri = uri(&path).map_err(|e| e.to_string())?;
+        if server.opened.remove(&uri) {
+            server
+                .send(
+                    json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+#[tauri::command(async)]
+pub fn lua_semantic_tokens(
+    state: State<'_, Language>,
+    root: String,
+    path: String,
+    text: String,
+) -> Result<Value, String> {
+    state.run(root, path, |server, file| {
+        server.semantic_tokens(file, text)
+    })
 }
 #[tauri::command(async)]
 pub fn lua_symbols(
@@ -246,20 +332,36 @@ pub fn lua_symbols(
     position: Value,
     rename: Option<String>,
 ) -> Result<Value, String> {
-    let mut slot = state.0.lock().unwrap();
-    let result = (|| -> Result<Value> {
-        let root = Path::new(&root).canonicalize()?;
-        if slot.as_ref().map(|s| &s.root) != Some(&root) {
-            *slot = Some(Server::open(root)?);
-        }
-        slot.as_mut()
-            .unwrap()
-            .query(Path::new(&path).canonicalize()?, text, position, rename)
-    })();
-    if result.is_err() {
-        *slot = None;
+    state.run(root, path, |server, file| {
+        server.query(file, text, position, rename)
+    })
+}
+#[test]
+#[ignore = "requires an installed Lua Language Server"]
+fn local_luals_semantic_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sample.lua");
+    std::fs::write(&file, "").unwrap();
+    let mut server = Server::open(dir.path().canonicalize().unwrap()).unwrap();
+    for (source, expected) in [
+        ("local value = 1\nprint(value)", "variable"),
+        (
+            "local function value(item) return item end\nprint(value)",
+            "function",
+        ),
+    ] {
+        let tokens = server
+            .semantic_tokens(file.canonicalize().unwrap(), source.into())
+            .unwrap();
+        let data = tokens["data"].as_array().expect("missing semantic tokens");
+        let token = data.chunks_exact(5).last().unwrap();
+        assert_eq!(
+            tokens["legend"]["tokenTypes"][token[3].as_u64().unwrap() as usize],
+            expected,
+            "{tokens}"
+        );
     }
-    result.map_err(|e| format!("{e:#}"))
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "");
 }
 #[test]
 #[ignore = "requires an installed Lua Language Server"]

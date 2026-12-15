@@ -10,6 +10,7 @@ export type RunRecord = {
   versions: Record<string, string>
 }
 export type TeachingTurn = {
+  mode?: 'plan' | 'build' | 'auto'
   content: string
   metrics?: RunRecord
   proof?: Proof
@@ -107,7 +108,7 @@ export function trainingExample(
     schema: 'scout-example/1',
     purpose: 'local-review',
     assessment,
-    mode: turn.wasPlanMode ? 'plan' : 'build',
+    mode: turn.mode ?? (turn.wasPlanMode ? 'plan' : 'build'),
     sourceRevision: safeId(m?.revision),
     scope: m?.scope,
     elapsedMs: m?.elapsedMs,

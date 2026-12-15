@@ -421,7 +421,9 @@ fn build_system_prompt(req: &AgentTurnRequest, services: &HarnessServices, is_su
     let slm = is_builtin_model(req);
     let mut sys = String::from(if slm { SCOUT_SLM_SYSTEM_PROMPT } else { SCOUT_SYSTEM_PROMPT });
     sys.push_str("\n\n");
-    if services.proposal.is_some() {
+    if services.proposal.is_some() && req.execution_mode.as_deref() == Some("auto") {
+        sys.push_str("Auto mode stages file edits with write_file and edit_file. After this turn Scout checks and applies the batch with undo checkpoints. read_file sees proposed text. Do not claim the edits are saved. Live commands and reloads are unavailable while changes are pending.\n\n");
+    } else if services.proposal.is_some() {
         sys.push_str("All file edits are proposals pending user review. Use write_file and edit_file to assemble them. read_file sees proposed text. Do not claim they are saved. Live commands and reloads are unavailable while changes are pending.\n\n");
     } else if slm && wants_game_tools(req) {
         sys.push_str(SCOUT_SLM_GAME_NOTE);
@@ -758,7 +760,9 @@ fn run_agent_loop(
     }
 
     // Persist Episodic Memory turn for primary sessions
-    if !is_subagent && req.execution_mode.as_deref()!=Some("plan") {
+    // The chat panel records the final outcome after review or automatic apply.
+    if !is_subagent && req.execution_mode.as_deref()!=Some("plan")
+        && !matches!(req.origin.as_deref(), Some("review-panel" | "panel")) {
         let session_id = req.session_id.as_deref().unwrap_or("default");
         let turn = EpisodicTurn {
             timestamp: Utc::now().to_rfc3339(),

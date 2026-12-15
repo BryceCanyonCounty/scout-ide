@@ -3,6 +3,7 @@ import { diffLines } from 'diff';
 import type { CheckpointSummary, FileEdit } from '@/composables/useBackend';
 
 export type ReviewGuard = {
+  automatic?: boolean
   proof?:import('@/core/agent/quote').Proof
   recheck?:(edits: FileEdit[])=>Promise<import('@/core/agent/recheck').ReviewResult>
   verify:()=>Promise<boolean>
